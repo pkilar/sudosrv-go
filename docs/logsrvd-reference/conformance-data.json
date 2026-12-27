@@ -716,10 +716,10 @@
   },
   {
    "id": "CONF-058",
-   "status": "MATCH",
-   "severity": "none",
-   "go_source": "internal/eventlog/, internal/connection/handler.go (emitEvent, emitExitEvent), internal/server/server.go:114-121",
-   "notes": ""
+   "status": "PARTIAL",
+   "severity": "low",
+   "go_source": "internal/eventlog/, internal/connection/handler.go (emitEvent, emitSessionEvent, emitExitEvent), internal/server/server.go:114-121",
+   "notes": "Sub-command accepts and rejects and alerts inside a session are logged, with the session's TSID and, for I/O sessions, C's @offset. Unlike C, an in-session alert carries the TSID. The exit record of a session resumed by RestartMessage carries only the TSID and the outcome: the accept's fields are not read back from the stored session, so it names no user or command."
   },
   {
    "id": "CONF-059",

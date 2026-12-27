@@ -54,6 +54,9 @@ type Event struct {
 	RunEnv    []string
 	SubmitEnv []string
 	TSID      string // the server's log ID for the session, C's iolog_file
+	// Offset is a sub-command's time since its session's I/O log began, C's
+	// iolog_offset. Zero or negative means none.
+	Offset    time.Duration
 	Reason    string // reject/alert text
 	ExitValue string
 	Signal    string
@@ -102,6 +105,22 @@ func escapeControl(s string) string {
 		b.WriteRune(r)
 	}
 	return b.String()
+}
+
+// offsetSuffix renders Offset after the TSID as new_logline does: "@seconds",
+// with two decimals when the fraction exceeds a hundredth of a second.
+func (e *Event) offsetSuffix() string {
+	if e.TSID == "" || e.Offset <= 0 {
+		return ""
+	}
+	seconds, nanos := e.Offset/time.Second, e.Offset%time.Second
+	switch {
+	case nanos > 10*time.Millisecond:
+		return fmt.Sprintf("@%d.%02d", seconds, nanos/(10*time.Millisecond))
+	case seconds != 0:
+		return fmt.Sprintf("@%d", seconds)
+	}
+	return ""
 }
 
 // quoteEscaper is C's LBUF_ESC_QUOTE.
@@ -160,7 +179,7 @@ func (e *Event) SudoLine() string {
 	add("PWD", e.RunCwd)
 	add("USER", e.RunUser)
 	add("GROUP", e.RunGroup)
-	add("TSID", e.TSID)
+	add("TSID", e.TSID+e.offsetSuffix())
 	if e.ExitValue != "" {
 		add("EXIT", e.ExitValue)
 	}
@@ -214,7 +233,13 @@ func (e *Event) JSONLine() string {
 			rec[k] = v
 		}
 	}
-	// Only strings and string slices, so marshalling cannot fail.
+	if e.Offset > 0 {
+		rec["iolog_offset"] = map[string]int64{
+			"seconds":     int64(e.Offset / time.Second),
+			"nanoseconds": int64(e.Offset % time.Second),
+		}
+	}
+	// Only strings, string slices and integers, so marshalling cannot fail.
 	b, _ := json.Marshal(rec)
 	return string(b)
 }

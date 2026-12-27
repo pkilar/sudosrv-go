@@ -119,6 +119,9 @@ local_storage:
 
 # sudo's event log: one audit line per command. Defaults to syslog/authpriv,
 # as sudo_logsrvd does. Set log_type: "none" to turn it off.
+# Sub-command accepts, rejects and alerts inside a session are logged too.
+# The exit of a resumed (restarted) session records the session ID and the
+# outcome, but no user or command.
 # Lines carry the command with its arguments. The json format also carries the
 # run and submit environments, which may hold secrets: restrict who reads it.
 # Over syslog, long sudo-format lines are split and each further message is
@@ -342,6 +345,10 @@ reason starting `session refused by log server: `. Watch for it: the command
 may still have run. sudo sends the accept of a command without I/O logging and
 does not wait for the answer, and by default it ignores log errors. The record
 follows `alert_priority`, so `none` there drops it.
+
+A sub-command inside a session is logged as accepted before it is stored. If
+storing it then fails, the alert follows that line: the command is in the event
+log but not in the session.
 
 ### A note on relay TLS verification
 

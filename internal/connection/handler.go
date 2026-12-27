@@ -39,9 +39,13 @@ type Handler struct {
 	// the command it belongs to. Written once at accept, read on exit, both from
 	// this connection's single goroutine.
 	acceptInfo *eventInfo
-	registry   *sessions.Registry // optional; nil when the management API is disabled
-	startedAt  time.Time          // server-side connection start time
-	isTLS      bool
+	// ioStart is the submit_time of the accept that opened this connection's
+	// I/O log. A sub-command's event records its offset from it. Nil for an
+	// event-only session, and after a restart.
+	ioStart   *pb.TimeSpec
+	registry  *sessions.Registry // optional; nil when the management API is disabled
+	startedAt time.Time          // server-side connection start time
+	isTLS     bool
 	// finished is set once a reject or alert that opened no session has been
 	// stored: C's FINISHED state, in which every further message is refused.
 	finished bool
@@ -561,9 +565,7 @@ func (h *Handler) dispatchMessage(clientMsg *pb.ClientMessage) (*pb.ServerMessag
 		if err := validateIoBuffer(clientMsg); err != nil {
 			return nil, err
 		}
-		if exit, ok := clientMsg.Type.(*pb.ClientMessage_ExitMsg); ok {
-			h.emitExitEvent(exit.ExitMsg)
-		}
+		h.emitSessionEvent(clientMsg)
 		return h.session.HandleClientMessage(clientMsg)
 	}
 
@@ -633,14 +635,46 @@ func (h *Handler) emitEvent(t eventlog.EventType, info *eventInfo, reason string
 	eventlog.Global.Log(e)
 }
 
+// emitSessionEvent records what a message inside a running session reports: a
+// sub-command's accept or reject, an alert, or the command's exit. C logs each
+// of them (logsrvd/logsrvd_local.c). It runs before the session stores the
+// message, so a failure to store does not lose the audit line too.
+func (h *Handler) emitSessionEvent(clientMsg *pb.ClientMessage) {
+	switch m := clientMsg.Type.(type) {
+	case *pb.ClientMessage_AcceptMsg:
+		h.emitSubCommandEvent(eventlog.Accept, m.AcceptMsg.GetInfoMsgs(), m.AcceptMsg.GetSubmitTime(), "")
+	case *pb.ClientMessage_RejectMsg:
+		h.emitSubCommandEvent(eventlog.Reject, m.RejectMsg.GetInfoMsgs(), m.RejectMsg.GetSubmitTime(), m.RejectMsg.GetReason())
+	case *pb.ClientMessage_AlertMsg:
+		h.emitEvent(eventlog.Alert, newEventInfo(m.AlertMsg.GetInfoMsgs()), m.AlertMsg.GetReason())
+	case *pb.ClientMessage_ExitMsg:
+		h.emitExitEvent(m.ExitMsg)
+	}
+}
+
+// emitSubCommandEvent is emitEvent for a command run within a session, which C
+// places in the session's I/O log by its time since the session began.
+func (h *Handler) emitSubCommandEvent(t eventlog.EventType, msgs []*pb.InfoMessage, submitted *pb.TimeSpec, reason string) {
+	e := newEventInfo(msgs).event(t)
+	e.Reason = reason
+	e.TSID = h.logID
+	if h.ioStart != nil && submitted != nil {
+		e.Offset = time.Unix(submitted.TvSec, int64(submitted.TvNsec)).
+			Sub(time.Unix(h.ioStart.TvSec, int64(h.ioStart.TvNsec)))
+	}
+	eventlog.Global.Log(e)
+}
+
 // emitExitEvent records a command's completion. The ExitMessage identifies
 // nothing by itself, so the command is recovered from the accept that opened
-// this connection; without one there is nothing meaningful to log.
+// this connection. A resumed session's accept arrived on an earlier one: its
+// record carries the log ID and the outcome alone.
 func (h *Handler) emitExitEvent(exitMsg *pb.ExitMessage) {
-	if h.acceptInfo == nil {
-		return
+	info := h.acceptInfo
+	if info == nil {
+		info = newEventInfo(nil)
 	}
-	e := h.acceptInfo.event(eventlog.Exit)
+	e := info.event(eventlog.Exit)
 	e.TSID = h.logID
 	e.ExitValue = fmt.Sprintf("%d", exitMsg.GetExitValue())
 	e.Signal = exitMsg.GetSignal()
@@ -1114,6 +1148,7 @@ func (h *Handler) handleAccept(acceptMsg *pb.AcceptMessage) (*pb.ServerMessage, 
 	default:
 		return nil, fmt.Errorf("unknown server mode: %s", h.config.Server.Mode)
 	}
+	h.ioStart = acceptMsg.GetSubmitTime()
 
 	// The first message to the session handler is the AcceptMessage itself
 	// to allow it to initialize and send back the initial log_id. The log_id
