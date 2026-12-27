@@ -8,11 +8,13 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"net"
 	"os"
 	"sudosrv/internal/config"
 	"sudosrv/internal/eventlog"
+	"sudosrv/internal/logsrvclient"
 	"sudosrv/internal/metrics"
 	"sudosrv/internal/protocol"
 	"sudosrv/internal/relay"
@@ -269,12 +271,26 @@ func (h *Handler) Handle() {
 		return
 	}
 
+	// Shutdown has to reach a handler waiting in a read as well, or its peer is
+	// only ever told by the connection closing when the process exits. Writes
+	// are not cancelled, since there is still something to say, but bounded.
+	stopWake := context.AfterFunc(h.ctx, func() {
+		if err := errors.Join(
+			h.conn.SetReadDeadline(time.Now()),
+			h.conn.SetWriteDeadline(time.Now().Add(shutdownWriteTimeout)),
+		); err != nil {
+			slog.Debug("Failed to set the deadlines for shutdown", "error", err, "remote_addr", h.conn.RemoteAddr())
+		}
+	})
+	defer stopWake()
+
 	// Main message loop
 	for {
 		// Check if context is cancelled
 		select {
 		case <-h.ctx.Done():
 			slog.Info("Connection handler stopping due to context cancellation", "remote_addr", h.conn.RemoteAddr())
+			h.announceShutdown()
 			return
 		default:
 		}
@@ -314,12 +330,22 @@ func (h *Handler) Handle() {
 			}
 		}
 
+		// The deadline just set would have replaced the one that shutdown sets.
+		if h.ctx.Err() != nil {
+			continue
+		}
+
 		clientMsg, err := h.processor.ReadClientMessage()
 		if err != nil {
 			// Check if the error is due to context cancellation
 			select {
 			case <-h.ctx.Done():
 				slog.Info("Connection handler stopping due to context cancellation during read", "remote_addr", h.conn.RemoteAddr())
+				// A client that ended its stream has had everything it sent
+				// read, so this close answers it.
+				if !errors.Is(err, io.EOF) {
+					h.announceShutdown()
+				}
 				return
 			default:
 				slog.Debug("Failed to read client message", "error", err, "remote_addr", h.conn.RemoteAddr())
@@ -334,6 +360,7 @@ func (h *Handler) Handle() {
 		// the handler past shutdown — see Server.Wait's bounded grace period.
 		if err := h.waitForRateToken(h.ctx); err != nil {
 			slog.Debug("Connection handler stopping while rate-limited", "remote_addr", h.conn.RemoteAddr(), "error", err)
+			h.announceShutdown()
 			return
 		}
 
@@ -353,6 +380,11 @@ func (h *Handler) Handle() {
 				errText = errRejectNotStored.Error()
 			} else if errors.Is(err, errAlertNotStored) {
 				errText = errAlertNotStored.Error()
+			}
+			// A failure caused by the shutdown itself says nothing against what
+			// was sent, and must not be taken for a refusal.
+			if h.ctx.Err() != nil && errText == "Internal Server Error" {
+				errText = logsrvclient.ShutdownReason
 			}
 			errMsg := &pb.ServerMessage{Type: &pb.ServerMessage_Error{Error: errText}}
 			_ = h.writeServerMessage(errMsg)
@@ -397,14 +429,36 @@ func (h *Handler) Handle() {
 	}
 }
 
+// shutdownWriteTimeout bounds the last message to a client at shutdown, so that
+// one that has stopped reading cannot hold the shutdown up.
+const shutdownWriteTimeout = time.Second
+
+// announceShutdown tells a client whose exchange is not finished that it is
+// being cut off. Without this the close looks like a server that took
+// everything, which for a session it never acknowledges is all a client has to
+// go on. C sends nothing here (logsrvd/logsrvd.c, server_shutdown).
+func (h *Handler) announceShutdown() {
+	if h.finished {
+		return
+	}
+	msg := &pb.ServerMessage{Type: &pb.ServerMessage_Error{Error: logsrvclient.ShutdownReason}}
+	if err := h.writeServerMessage(msg); err != nil {
+		slog.Debug("Failed to tell the client of the shutdown", "error", err, "remote_addr", h.conn.RemoteAddr())
+	}
+}
+
 // serverTimeoutContext derives a context bounded by server_timeout. A
 // non-positive server_timeout disables the bound, matching C's "A value of 0
 // will disable the timeout". The returned cancel must always be called.
 func (h *Handler) serverTimeoutContext() (context.Context, context.CancelFunc) {
+	return h.boundByServerTimeout(h.ctx)
+}
+
+func (h *Handler) boundByServerTimeout(parent context.Context) (context.Context, context.CancelFunc) {
 	if t := h.config.Server.ServerTimeout; t > 0 {
-		return context.WithTimeout(h.ctx, t)
+		return context.WithTimeout(parent, t)
 	}
-	return context.WithCancel(h.ctx)
+	return context.WithCancel(parent)
 }
 
 // writeServerMessage writes one ServerMessage, bounded by server_timeout.
@@ -417,7 +471,10 @@ func (h *Handler) serverTimeoutContext() (context.Context, context.CancelFunc) {
 //
 // Conformance: docs/logsrvd-reference/ ARCH-032, ARCH-045.
 func (h *Handler) writeServerMessage(msg *pb.ServerMessage) error {
-	ctx, cancel := h.serverTimeoutContext()
+	// Not cancelled by shutdown, which bounds the write through its deadline:
+	// the answer to a message already handled, or the news that the server is
+	// going, still has to be sent.
+	ctx, cancel := h.boundByServerTimeout(context.WithoutCancel(h.ctx))
 	defer cancel()
 	return h.processor.WriteServerMessageContext(ctx, msg)
 }

@@ -52,6 +52,24 @@ const DefaultResponseTimeout = 30 * time.Second
 // neither unlinked nor re-queued). Conformance: docs/logsrvd-reference/ RELAY-049.
 var ErrUpstreamRejected = errors.New("upstream rejected the session")
 
+// ShutdownReason is the text of the error message with which this project's
+// server cuts off an unfinished exchange because it is shutting down. C sends
+// nothing then (logsrvd/logsrvd.c, server_shutdown).
+const ShutdownReason = "server shutting down"
+
+// ErrServerShuttingDown reports an error message carrying ShutdownReason. It
+// says nothing against the session, which must be sent again, so it is not an
+// ErrUpstreamRejected.
+var ErrServerShuttingDown = errors.New("server is shutting down")
+
+// serverError is the error for an error message from a server.
+func serverError(reason string) error {
+	if reason == ShutdownReason {
+		return ErrServerShuttingDown
+	}
+	return fmt.Errorf("%w: %s", ErrUpstreamRejected, reason)
+}
+
 // Config holds everything Connect needs to reach one log server. It is a plain
 // value type rather than a pointer into internal/config so that callers with
 // unrelated configuration shapes -- a relay section, a logsh YAML file -- can
@@ -154,7 +172,16 @@ func Connect(ctx context.Context, cfg Config) (protocol.Processor, error) {
 		_ = proc.Close()
 		return nil, fmt.Errorf("failed to receive ServerHello: %w", err)
 	}
-	return &upstreamConn{Processor: proc, conn: conn, raw: raw}, nil
+	tcp := conn
+	if raw != nil {
+		tcp = raw.Conn
+	}
+	socket, ok := tcp.(*net.TCPConn)
+	if !ok {
+		_ = proc.Close()
+		return nil, fmt.Errorf("dialled a %T, not a TCP connection", tcp)
+	}
+	return &upstreamConn{Processor: proc, conn: conn, raw: raw, tcp: socket}, nil
 }
 
 func buildTLSConfig(cfg Config) (*tls.Config, error) {
@@ -245,7 +272,7 @@ func ReadCommitAtLeast(ctx context.Context, proc protocol.Processor, cfg Config,
 
 		switch m := srvMsg.Type.(type) {
 		case *pb.ServerMessage_Error:
-			return fmt.Errorf("%w: %s", ErrUpstreamRejected, m.Error)
+			return serverError(m.Error)
 		case *pb.ServerMessage_Abort:
 			return fmt.Errorf("%w (abort): %s", ErrUpstreamRejected, m.Abort)
 		case *pb.ServerMessage_CommitPoint:
@@ -286,7 +313,7 @@ func ReadAck(ctx context.Context, proc protocol.Processor, cfg Config, waitCommi
 			// parsed this session and said no, so every retry gets the same
 			// answer. ErrUpstreamRejected routes it to the dead-letter path
 			// instead of the retry loop. Conformance: RELAY-049.
-			return fmt.Errorf("%w: %s", ErrUpstreamRejected, m.Error)
+			return serverError(m.Error)
 		case *pb.ServerMessage_Abort:
 			return fmt.Errorf("%w (abort): %s", ErrUpstreamRejected, m.Abort)
 		case *pb.ServerMessage_CommitPoint:

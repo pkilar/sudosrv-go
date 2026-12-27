@@ -378,12 +378,28 @@ that cannot get that far is renamed and kept, and nothing retries or removes it:
   daemon is restarted, and repair the disk before restarting it.
 
 The upstream acknowledges nothing for an event-only session (one with I/O
-logging off), a reject or an alert. After sending one the relay half-closes the connection and waits
-up to `response_timeout` for the upstream to close it, and only a clean close
-deletes the journal. A reset, a timeout or, over TLS, a close without
-`close_notify` keeps it for another attempt, so the upstream can receive such a
-session twice. A TLS terminator in front of the upstream that drops connections
-without `close_notify` makes every such journal stay and be resent.
+logging off), a reject or an alert. After sending one the relay ends its side of
+the connection and waits up to `response_timeout` for the upstream to close it.
+The journal is deleted only if the close is clean and the upstream's TCP stack
+had acknowledged everything sent to it (read from `TCP_INFO`, so on Linux; on
+other systems the relay can only wait a second for a reset). A reset, a timeout,
+an upstream that had ended its side before the last record was sent, one that
+says it is shutting down or, over TLS, a close without `close_notify` keeps the
+journal for another attempt, so the upstream can receive such a session twice. A
+TLS terminator in front of the upstream that drops connections without
+`close_notify` makes every such journal stay and be resent.
+
+One limit remains, because the protocol has no acknowledgement for these
+sessions: an upstream that receives a record and then fails or dies before
+storing it, yet closes the connection normally, cannot be detected.
+
+A server of this project that shuts down (a relay is another one's upstream)
+tells every client whose exchange is unfinished `server shutting down` before it
+closes the connection, and a relay treats that as a reason to try again.
+`sudo_logsrvd` sends nothing then, and sudo treats the message as it does a lost
+connection. A relay built before this message existed takes it for a refusal and
+parks the journal as `*.log.rejected`, so upgrade relays no later than the
+servers they forward to.
 
 A panic while a journal is being forwarded does not stop the server. It is
 logged at `ERROR` with its stack, that journal stays in the cache directory, and

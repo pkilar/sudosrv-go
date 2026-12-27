@@ -1089,8 +1089,9 @@ func deadLetter(filePath, suffix, reason string) {
 //   - Event-only session (expect_iobufs=false): the upstream acknowledges
 //     nothing — handle_exit goes straight to FINISHED with the comment "No
 //     commit point to send to client, we are finished." There is no reply to
-//     wait for, but there may be a refusal, so the flush half-closes the
-//     connection and reads until the upstream closes it (AwaitClose).
+//     wait for, but there may be a refusal, so the flush ends its side of the
+//     connection, reads until the upstream closes it and checks that the
+//     upstream's TCP stack took everything (AwaitClose).
 //
 // An error or abort from the upstream, wherever it is read, fails the flush with
 // ErrUpstreamRejected and the caller parks the journal. A reset, a timeout or
