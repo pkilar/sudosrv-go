@@ -34,6 +34,10 @@ shells:
 # for LDAP/SSSD accounts: logsh is a static binary, so os/user cannot consult NSS
 # and would never match such an account by name.
 #
+# An entry matches the account's name or numeric uid. A name also matches every
+# other account with the same uid, so listing root records a second uid-0
+# account too.
+#
 # The key is required. To record nobody on purpose, write `record_users: []`; a
 # key with nothing after it is refused.
 record_users:
@@ -274,6 +278,15 @@ break_glass_marker: /etc/logsh/bypass
 # exactly as the certificate carried it.
 #strip_cert_realms:
 #  - CORP.EXAMPLE.COM
+
+# The user CAs whose certificates may name a person, in the format of sshd's
+# TrustedUserCAKeys (it can be the same file). Forced-command mode only. The
+# file and its directory must be root-owned and not writable by anyone else.
+#
+# Unset, no certificate names anybody: the session is recorded with
+# logsh_auth_method publickey-cert-unverified and the certificate's claims under
+# logsh_unverified_cert_* keys, and logged at crit.
+#trusted_user_ca_keys: /etc/ssh/trusted_user_ca_keys
 
 # Forced-command mode: sshd runs logsh via `ForceCommand /usr/sbin/logsh-entry`,
 # so a session authenticating AS root produces a transcript even though sudo is

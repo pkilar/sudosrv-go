@@ -108,6 +108,18 @@ Nested logsh sessions, such as a shell in each tmux window, follow the renewed
 deadline of the outer session, and a session started after an extension is
 accepted although its inherited certificate has expired.
 .PP
+A certificate names a person in the record only when one of the CA keys in the
+file set by
+.I trusted_user_ca_keys
+signed it. Without the setting, the session is recorded as
+.B publickey\-cert\-unverified
+and attributed to nobody.
+.PP
+An entry in
+.I record_users
+matches an account name or uid; a name also matches every other account with
+the same uid.
+.PP
 An account that is not listed in
 .I record_users
 gets its real shell with no recording and no log entry, which is what makes it

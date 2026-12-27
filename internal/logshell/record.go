@@ -279,8 +279,9 @@ func accountName(claimed string, uid int) string {
 	return claimed
 }
 
-// ApplyAuthInfo records what sshd reported and, for a certificate, names the
-// human in submituser.
+// ApplyAuthInfo records what sshd reported and, for a verified certificate,
+// names the human in submituser. An unverified certificate names nobody: the
+// record carries its claims under logsh_unverified_* keys only.
 //
 // The same correction ApplyNesting makes under sudo, for the same reason: the
 // session RUNS as root, but a person authenticated it, and a record naming root
@@ -305,9 +306,47 @@ func (m *SessionMeta) ApplyAuthInfo(info SessionInfo, stripRealms []string) {
 	// Only submituser is shortened. m.Info keeps the key ID exactly as the
 	// certificate carried it, so logsh_cert_keyid still reports the realm and
 	// nothing about the authenticated identity becomes unrecoverable.
-	if info.Auth.Method == AuthMethodCert && info.Auth.KeyID != "" {
+	if info.Auth.Method == AuthMethodCert && info.Auth.Verified && info.Auth.KeyID != "" {
 		m.SubmitUser = stripRealm(info.Auth.KeyID, stripRealms)
 	}
+}
+
+// authInfoMessages describes the session's credential. An unverified
+// certificate is only a claim, so its key ID, serial and CA are sent under
+// names that no reader can take for attribution.
+func authInfoMessages(a AuthInfo) []*pb.InfoMessage {
+	if a.Method == "" {
+		return nil
+	}
+	method, prefix := a.Method, "logsh_cert_"
+	unverified := a.Method == AuthMethodCert && !a.Verified
+	if unverified {
+		method, prefix = AuthMethodCertUnverified, "logsh_unverified_cert_"
+	}
+	msgs := []*pb.InfoMessage{strInfo("logsh_auth_method", method)}
+	if a.KeyID != "" {
+		msgs = append(msgs, strInfo(prefix+"keyid", a.KeyID))
+	}
+	if a.Serial != 0 {
+		// A string, not a numval: serials are uint64 and numInfo takes int64, so
+		// a serial past 2^63 would silently wrap into a negative number.
+		msgs = append(msgs, strInfo(prefix+"serial", strconv.FormatUint(a.Serial, 10)))
+	}
+	if a.CAFingerprint != "" {
+		msgs = append(msgs, strInfo(prefix+"ca", a.CAFingerprint))
+	}
+	if unverified {
+		return msgs
+	}
+	if a.KeyFingerprint != "" {
+		msgs = append(msgs, strInfo("logsh_auth_key", a.KeyFingerprint))
+	}
+	if len(a.Principals) > 0 {
+		msgs = append(msgs, &pb.InfoMessage{Key: "logsh_cert_principals", Value: &pb.InfoMessage_Strlistval{
+			Strlistval: &pb.InfoMessage_StringList{Strings: a.Principals},
+		}})
+	}
+	return msgs
 }
 
 // stripRealm removes a trailing Kerberos realm from a certificate key ID when
@@ -445,28 +484,7 @@ func (m SessionMeta) InfoMessages() []*pb.InfoMessage {
 	// Attribution. Each key is OMITTED when unset, for the same reason `source`
 	// is: the server copies every key it receives into log.json, so an empty
 	// value asserts "determined to be nothing" rather than "not determined".
-	if m.Info.Auth.Method != "" {
-		msgs = append(msgs, strInfo("logsh_auth_method", m.Info.Auth.Method))
-	}
-	if m.Info.Auth.KeyID != "" {
-		msgs = append(msgs, strInfo("logsh_cert_keyid", m.Info.Auth.KeyID))
-	}
-	if m.Info.Auth.Serial != 0 {
-		// A string, not a numval: serials are uint64 and numInfo takes int64, so
-		// a serial past 2^63 would silently wrap into a negative number.
-		msgs = append(msgs, strInfo("logsh_cert_serial", strconv.FormatUint(m.Info.Auth.Serial, 10)))
-	}
-	if m.Info.Auth.CAFingerprint != "" {
-		msgs = append(msgs, strInfo("logsh_cert_ca", m.Info.Auth.CAFingerprint))
-	}
-	if m.Info.Auth.KeyFingerprint != "" {
-		msgs = append(msgs, strInfo("logsh_auth_key", m.Info.Auth.KeyFingerprint))
-	}
-	if len(m.Info.Auth.Principals) > 0 {
-		msgs = append(msgs, &pb.InfoMessage{Key: "logsh_cert_principals", Value: &pb.InfoMessage_Strlistval{
-			Strlistval: &pb.InfoMessage_StringList{Strings: m.Info.Auth.Principals},
-		}})
-	}
+	msgs = append(msgs, authInfoMessages(m.Info.Auth)...)
 	if m.Info.SSHCommand != "" {
 		msgs = append(msgs, strInfo("logsh_ssh_command", m.Info.SSHCommand))
 	}

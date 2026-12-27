@@ -17,7 +17,7 @@ import (
 // warns and proceeds: an unattributed recording is enormously better than a
 // refused login, and putting a file sshd wrote on the critical path of every
 // root login is exactly the fragility this design avoids elsewhere.
-func sessionInfoFromEnv() logshell.SessionInfo {
+func sessionInfoFromEnv(cfg *logshell.Config, caOwner uint32) logshell.SessionInfo {
 	info := logshell.SessionInfo{SSHCommand: os.Getenv("SSH_ORIGINAL_COMMAND")}
 
 	// SSH_CONNECTION is "<client ip> <client port> <server ip> <server port>".
@@ -41,6 +41,11 @@ func sessionInfoFromEnv() logshell.SessionInfo {
 		logshell.Alertf(syslog.LOG_CRIT,
 			"SSH session authenticated by a plain key (%s), not a certificate: "+
 				"no human is named in this session's credential", auth.KeyFingerprint)
+	}
+	if err := cfg.VerifyAuthInfo(&auth, caOwner); err != nil {
+		logshell.Alertf(syslog.LOG_CRIT,
+			"SSH certificate claiming key ID %q is not verified (%v): this session is "+
+				"recorded as unverified and attributed to nobody", auth.KeyID, err)
 	}
 	info.Auth = auth
 	return info
@@ -99,7 +104,7 @@ func policyInfoFromEnv() logshell.SessionInfo {
 func runForceCommand(cfg *logshell.Config, unusable string) int {
 	// Read the credential before anything else: sshd removes the file at session
 	// end, and every later moment is another chance for it to be gone.
-	info := sessionInfoFromEnv()
+	info := sessionInfoFromEnv(cfg, logshell.RequiredOwnerUID)
 
 	target := cfg.ForceCommand.Resolve(info.SSHCommand)
 

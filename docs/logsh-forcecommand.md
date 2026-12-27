@@ -232,6 +232,8 @@ Add a `force_command` section to `/etc/logsh/logsh.yaml`. The shipped
 ```yaml
 record_users:
   - root            # WITHOUT THIS NOTHING IS RECORDED. See below.
+# WITHOUT THIS NO CERTIFICATE NAMES ANYBODY. See "Trust the user CA" in section 8.
+trusted_user_ca_keys: /etc/ssh/trusted_user_ca_keys
 ```
 
 `record_users` must name `root` or `0`. This is the single most likely
@@ -415,7 +417,8 @@ user-facing notice; the opposite claim is a promise the software does not keep.
 
 ## 8. The session record
 
-A certificate-authenticated root session carries the human in `submituser`, the
+A certificate-authenticated root session whose certificate verifies against
+[`trusted_user_ca_keys`](#trust-the-user-ca) carries the human in `submituser`, the
 same field `sudo` uses for the account that escalated:
 
 ```
@@ -470,9 +473,41 @@ fallback audit missed. Its credential is identified by `logsh_auth_key` alone.
 That is worth a SIEM rule: it is precisely what a certificate migration means to
 eliminate.
 
-Attribution failure is never fatal. If `SSH_USER_AUTH` is missing or unreadable,
-logsh logs at `crit` and records the session unattributed — an unattributed
-recording beats a refused root login.
+### Trust the user CA
+
+A certificate names somebody only if a CA you trust signed it. Tell logsh which
+CAs those are, in `/etc/logsh/logsh.yaml`. The file has the format of sshd's
+`TrustedUserCAKeys`, and can be the same file:
+
+```yaml
+trusted_user_ca_keys: /etc/ssh/trusted_user_ca_keys
+```
+
+The file and its directory must be owned by root and writable by nobody else.
+logsh runs as the session user, so the file also has to be readable by that
+user. Without this setting, or if the signature does not verify, `submituser` is
+left as the account and the record carries only what the certificate claims:
+
+```
+logsh_auth_method             publickey-cert-unverified
+logsh_unverified_cert_keyid   jsmith@CORP.EXAMPLE.COM
+logsh_unverified_cert_serial  20260819000137
+logsh_unverified_cert_ca      SHA256:FF270WGkZMiYH/uz…
+```
+
+logsh also logs this at `crit`. Alert on it: on a host configured correctly it
+means somebody ran `logsh-entry` with a certificate of their own making, or a CA
+is missing from the file. `logsh -selftest` warns when the file cannot be used.
+The certificate's validity period is not checked for attribution, because sshd
+checked it when the connection authenticated and the connection may outlive it.
+
+logsh reads the file named by `SSH_USER_AUTH` only if it is a regular file (not
+a symbolic link), owned by the session user or root and not writable by group or
+other, which is how sshd creates it.
+
+Attribution failure is never fatal. If `SSH_USER_AUTH` is missing, unreadable or
+refused, logsh logs at `crit` and records the session unattributed — an
+unattributed recording beats a refused root login.
 
 ## 9. Enabling a host
 
@@ -543,11 +578,14 @@ State the trade plainly: a break-glass path that bypasses recording is a path
 that bypasses recording. Keep it available but expensive, and test it quarterly —
 an untested break-glass path is a fiction.
 
-**Known residual.** `SSH_USER_AUTH` is an environment variable, so a root user
-running `/usr/sbin/logsh-entry` by hand outside `sshd` can point it at a file
-naming somebody else's certificate and produce a misattributed record. This is
+**Known residual.** `SSH_USER_AUTH` is an environment variable, and certificates
+are not secret. Anybody who can run `/usr/sbin/logsh-entry` by hand and holds a
+copy of another person's genuine certificate can write it to a file of their own,
+point the variable at it and produce a misattributed record; the CA signature
+proves who the certificate was issued to, not who is presenting it. The record's
+`submituid` and `runuser` still show the account that really ran it. This is
 accepted rather than mitigated: any mitigation available to a process running as
-root is defeatable by that same process. Session recording buys accountability
+the session user is defeatable by that same user. Session recording buys accountability
 and forensics within a bounded tampering window; it does not buy containment. The
 control that actually bounds the window is getting records off the host quickly
 and alerting when one does not arrive.

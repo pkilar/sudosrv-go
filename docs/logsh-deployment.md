@@ -637,7 +637,9 @@ Config and spooled journals are left in place deliberately.
 - **NSS accounts.** logsh is built `CGO_ENABLED=0` so a broken dynamic linker
   cannot make a login shell unexecutable. `os/user` then cannot consult NSS, so
   list LDAP/SSSD accounts in `record_users` by **numeric uid**, not by name, or
-  they will silently go unrecorded.
+  they will silently go unrecorded. A name listed there also covers every other
+  local account with the same uid (`root` and a second uid-0 account are
+  recorded alike).
 
 ---
 

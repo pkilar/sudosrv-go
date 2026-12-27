@@ -6,9 +6,11 @@ import (
 	"encoding/base64"
 	"errors"
 	"fmt"
+	"io"
 	"math"
 	"os"
 	"strings"
+	"syscall"
 	"time"
 
 	"golang.org/x/crypto/ssh"
@@ -19,6 +21,10 @@ const (
 	// AuthMethodCert means an SSH certificate authenticated the session, so a
 	// human is named in its key ID.
 	AuthMethodCert = "publickey-cert"
+	// AuthMethodCertUnverified is what a session record says when a
+	// certificate was presented that could not be checked against a configured
+	// user CA. Nothing in it is attributed to anybody.
+	AuthMethodCertUnverified = "publickey-cert-unverified"
 	// AuthMethodKey means a plain public key did. Under the certificate design
 	// this is the break-glass account or a key the fallback audit missed, and it
 	// is worth alerting on rather than treating as normal.
@@ -33,6 +39,12 @@ const (
 // SSH_USER_AUTH when ExposeAuthInfo is on, and this is that file, parsed.
 type AuthInfo struct {
 	Certificate *ssh.Certificate
+
+	// Verified reports that Certificate's signature was checked against a
+	// configured user CA (Config.VerifyAuthInfo). ParseAuthInfo never sets it:
+	// without that check a certificate is only a claim, and ApplyAuthInfo
+	// records it as one instead of naming anybody from it.
+	Verified bool
 
 	// Method is one of the AuthMethod* constants, or "" when nothing was read.
 	Method string
@@ -93,19 +105,64 @@ func (a AuthInfo) CertificateDeadline(now time.Time) (time.Time, error) {
 // credential.
 var ErrNoCredential = errors.New("no public credential found")
 
+// maxAuthInfoBytes bounds the auth-info file. sshd writes one line for each
+// authentication method that succeeded.
+const maxAuthInfoBytes = 64 << 10
+
 // ReadAuthInfo parses the file sshd names in SSH_USER_AUTH.
+//
+// Only a file that looks like the one sshd wrote is read. sshd creates it with
+// mkstemp while running as the authenticating user, so it is a regular file,
+// not a symbolic link, owned by that user (or by root) and writable by nobody
+// else. Those checks keep out a file another account planted; they cannot keep
+// out one the session user made, which is why a certificate also has to verify
+// (Config.VerifyAuthInfo) before it names anybody.
 //
 // Every failure here is reportable, never fatal. The caller logs at crit and
 // carries on: a session recorded without attribution is enormously better than a
 // session refused because attribution could not be read, and refusing would put
 // a file sshd wrote on the critical path of every root login.
 func ReadAuthInfo(path string) (AuthInfo, error) {
+	return readAuthInfo(path, os.Getuid())
+}
+
+// readAuthInfo is ReadAuthInfo with the session user's uid as a parameter, so
+// the ownership rule can be tested without a second account.
+func readAuthInfo(path string, uid int) (AuthInfo, error) {
 	if path == "" {
 		return AuthInfo{}, errors.New("SSH_USER_AUTH is not set (is ExposeAuthInfo enabled?)")
 	}
-	raw, err := os.ReadFile(path) // #nosec G304 -- forced-command path: sshd supplies it; login-shell path: the environment does, used for policy only (never attribution) and read with the session user's own permissions
+	// O_NONBLOCK so that a FIFO named here cannot hang the login before the
+	// type check below refuses it.
+	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0) // #nosec G304 -- the environment names it; checked below and read with the session user's own permissions
+	if err != nil {
+		return AuthInfo{}, fmt.Errorf("open %s: %w", path, err)
+	}
+	defer f.Close() //nolint:errcheck // opened read-only
+
+	st, err := f.Stat()
+	if err != nil {
+		return AuthInfo{}, fmt.Errorf("stat %s: %w", path, err)
+	}
+	if !st.Mode().IsRegular() {
+		return AuthInfo{}, fmt.Errorf("%s is not a regular file", path)
+	}
+	sys, ok := st.Sys().(*syscall.Stat_t)
+	if !ok {
+		return AuthInfo{}, fmt.Errorf("cannot determine ownership of %s on this platform", path)
+	}
+	if sys.Uid != 0 && int(sys.Uid) != uid {
+		return AuthInfo{}, fmt.Errorf("%s is owned by uid %d, not by root or uid %d: sshd did not write it", path, sys.Uid, uid)
+	}
+	if perm := st.Mode().Perm(); perm&0o022 != 0 {
+		return AuthInfo{}, fmt.Errorf("%s is writable by group or other (mode %04o): sshd did not write it", path, perm)
+	}
+	raw, err := io.ReadAll(io.LimitReader(f, maxAuthInfoBytes+1))
 	if err != nil {
 		return AuthInfo{}, fmt.Errorf("read %s: %w", path, err)
+	}
+	if len(raw) > maxAuthInfoBytes {
+		return AuthInfo{}, fmt.Errorf("%s is larger than %d bytes", path, maxAuthInfoBytes)
 	}
 	return ParseAuthInfo(raw)
 }

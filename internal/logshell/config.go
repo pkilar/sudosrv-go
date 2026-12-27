@@ -143,6 +143,16 @@ type Config struct {
 	// logsh_cert_keyid is never shortened, whatever this is set to.
 	StripCertRealms []string `yaml:"strip_cert_realms"`
 
+	// TrustedUserCAKeys names a root-owned file in the format of sshd's
+	// TrustedUserCAKeys. A certificate from SSH_USER_AUTH names the human only
+	// when one of these keys signed it; unset, no certificate does. Only the
+	// forced-command path reads it.
+	TrustedUserCAKeys string `yaml:"trusted_user_ca_keys"`
+
+	// recordUIDs are the uids of the accounts RecordUsers names, resolved at
+	// load, so that another account sharing one of them is recorded too.
+	recordUIDs []int
+
 	// SessionExpirationReminders lists positive durations before certificate
 	// expiration at which terminal reminders appear. Empty disables reminders.
 	SessionExpirationReminders string `yaml:"session_expiration_reminders"`
@@ -498,7 +508,11 @@ func checkRecordUsers(data []byte) error {
 // lines down would stay hidden until after they had installed the file as root.
 //
 // The runtime path must never use this. Use Load.
-func LoadUnchecked(path string) (*Config, error) {
+func LoadUnchecked(path string) (*Config, error) { return loadUnchecked(path, PasswdPath) }
+
+// loadUnchecked is LoadUnchecked with the passwd file as a parameter, so the
+// uid matching of record_users can be tested without creating accounts.
+func loadUnchecked(path, passwdPath string) (*Config, error) {
 	cfg := DefaultConfig()
 
 	data, err := os.ReadFile(path)
@@ -530,6 +544,7 @@ func LoadUnchecked(path string) (*Config, error) {
 	if err := cfg.Validate(); err != nil {
 		return nil, fmt.Errorf("invalid config %s: %w", path, err)
 	}
+	cfg.resolveRecordUIDs(passwdPath)
 	return cfg, nil
 }
 
@@ -644,6 +659,9 @@ func (c *Config) Validate() error {
 		if _, err := eventlog.ParsePriority(c.CommandLog.SyslogPriority); err != nil {
 			return fmt.Errorf("command_log.syslog_priority: %w", err)
 		}
+	}
+	if c.TrustedUserCAKeys != "" && !filepath.IsAbs(c.TrustedUserCAKeys) {
+		return fmt.Errorf("trusted_user_ca_keys: %q is not an absolute path", c.TrustedUserCAKeys)
 	}
 	if c.BreakGlassMarker != "" && !filepath.IsAbs(c.BreakGlassMarker) {
 		return fmt.Errorf("break_glass_marker: %q is not an absolute path", c.BreakGlassMarker)
@@ -771,6 +789,7 @@ func (c *Config) Warnings() []string {
 	}
 	w = append(w, c.streamWarnings()...)
 	w = append(w, c.routeWarnings()...)
+	w = append(w, c.attributionWarnings()...)
 	for name, shell := range c.Shells {
 		if st, err := os.Stat(shell); err != nil {
 			w = append(w, fmt.Sprintf("shells[%s]: %s is not present on this host", name, shell))
@@ -907,8 +926,26 @@ func (c *Config) isShell(program string) bool {
 	return false
 }
 
+// attributionWarnings reports a configuration under which no certificate, or
+// not the intended one, will name a human.
+func (c *Config) attributionWarnings() []string {
+	if c.TrustedUserCAKeys != "" {
+		if _, err := loadTrustedUserCAKeys(c.TrustedUserCAKeys, RequiredOwnerUID); err != nil {
+			return []string{fmt.Sprintf("%v: certificate sessions will be recorded as unverified and name nobody", err)}
+		}
+		return nil
+	}
+	if len(c.ForceCommand.Routes) > 0 || c.ForceCommand.Shell != "" {
+		return []string{"trusted_user_ca_keys is not set: certificate sessions through logsh-entry " +
+			"will be recorded as unverified and name nobody"}
+	}
+	return nil
+}
+
 // ShouldRecord reports whether sessions for this account are recorded. An entry
-// in RecordUsers matches either the account name or its numeric uid.
+// in RecordUsers matches the account name, its numeric uid, or the uid of the
+// account it names: two names for one uid are one account to the kernel, so
+// listing either records both.
 //
 // Accepting a numeric uid is not a convenience. logsh is built with CGO
 // disabled so that a broken dynamic linker can never make a login shell
@@ -922,7 +959,28 @@ func (c *Config) ShouldRecord(username string, uid int) bool {
 	if username != "" && slices.Contains(c.RecordUsers, username) {
 		return true
 	}
-	return slices.Contains(c.RecordUsers, strconv.Itoa(uid))
+	return slices.Contains(c.RecordUsers, strconv.Itoa(uid)) || slices.Contains(c.recordUIDs, uid)
+}
+
+// resolveRecordUIDs looks up the uid of each account RecordUsers names. A name
+// with no entry in passwdPath -- an NSS account, which a CGO-free build cannot
+// resolve, or a typo -- still matches by name; -selftest warns about it. A file
+// that cannot be read leaves name and literal uid matching as they were.
+func (c *Config) resolveRecordUIDs(passwdPath string) {
+	c.recordUIDs = nil
+	raw, err := os.ReadFile(passwdPath) // #nosec G304 -- PasswdPath, or a test's copy of it
+	if err != nil {
+		return
+	}
+	for line := range strings.SplitSeq(string(raw), "\n") {
+		fields := strings.Split(line, ":")
+		if len(fields) != 7 || !slices.Contains(c.RecordUsers, fields[0]) {
+			continue
+		}
+		if uid, err := strconv.Atoi(fields[2]); err == nil {
+			c.recordUIDs = append(c.recordUIDs, uid)
+		}
+	}
 }
 
 // VerifyEnabled reports whether the server certificate is verified. Absent

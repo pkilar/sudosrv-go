@@ -235,6 +235,7 @@ func TestApplyAuthInfoNamesTheHumanInSubmituser(t *testing.T) {
 	meta := SessionMeta{User: "root", UID: 0, SubmitUser: "root", SubmitUID: 0}
 	meta.ApplyAuthInfo(SessionInfo{Auth: AuthInfo{
 		Method:        AuthMethodCert,
+		Verified:      true, // the signature check is VerifyAuthInfo's job
 		KeyID:         "jsmith@CORP.EXAMPLE.COM",
 		Serial:        20260819000137,
 		Principals:    []string{"root-web"},
@@ -291,6 +292,7 @@ func TestInfoMessagesCarryCertificateKeys(t *testing.T) {
 	meta.ApplyAuthInfo(SessionInfo{
 		Auth: AuthInfo{
 			Method:        AuthMethodCert,
+			Verified:      true,
 			KeyID:         "jsmith@CORP.EXAMPLE.COM",
 			Serial:        20260819000137,
 			Principals:    []string{"root-web", "root-everywhere"},
@@ -465,7 +467,7 @@ func TestApplyAuthInfoStripsSubmitUserButNotKeyID(t *testing.T) {
 	var m SessionMeta
 	m.SubmitUser = "root"
 	m.ApplyAuthInfo(SessionInfo{
-		Auth: AuthInfo{Method: AuthMethodCert, KeyID: full},
+		Auth: AuthInfo{Method: AuthMethodCert, Verified: true, KeyID: full},
 	}, []string{"CORP.EXAMPLE.COM"})
 
 	if m.SubmitUser != "jsmith" {
@@ -489,7 +491,7 @@ func TestApplyAuthInfoLeavesSubmitUserWhenRealmUnlisted(t *testing.T) {
 	const full = "jsmith@OTHER.EXAMPLE.COM"
 	var m SessionMeta
 	m.ApplyAuthInfo(SessionInfo{
-		Auth: AuthInfo{Method: AuthMethodCert, KeyID: full},
+		Auth: AuthInfo{Method: AuthMethodCert, Verified: true, KeyID: full},
 	}, []string{"CORP.EXAMPLE.COM"})
 	if m.SubmitUser != full {
 		t.Errorf("SubmitUser = %q, want the unstripped %q", m.SubmitUser, full)
@@ -501,7 +503,7 @@ func TestApplyAuthInfoLeavesSubmitUserWhenRealmUnlisted(t *testing.T) {
 func TestApplyAuthInfoPolicyOnlyStampsNothing(t *testing.T) {
 	meta := SessionMeta{User: "bob", SubmitUser: "bob"}
 	meta.ApplyAuthInfo(SessionInfo{
-		Auth: AuthInfo{Method: AuthMethodCert, KeyID: "alice@CORP", Serial: 7,
+		Auth: AuthInfo{Method: AuthMethodCert, Verified: true, KeyID: "alice@CORP", Serial: 7,
 			Principals: []string{"p"}, CAFingerprint: "SHA256:x"},
 		SSHCommand: "x", SSHClient: "1.2.3.4 5", PolicyOnly: true,
 	}, []string{"CORP"})
