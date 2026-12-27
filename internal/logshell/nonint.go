@@ -4,7 +4,9 @@ package logshell
 
 import (
 	"context"
+	"errors"
 	"io"
+	"log/syslog"
 	"os"
 	"os/exec"
 	"os/signal"
@@ -164,7 +166,16 @@ func RunMetadataOnly(ctx context.Context, spec RunSpec, nesting Nesting) (Outcom
 	return runPassthrough(ctx, spec, nesting, streamCapture{})
 }
 
-func runPassthrough(ctx context.Context, spec RunSpec, nesting Nesting, capture streamCapture) (Outcome, error) {
+func runPassthrough(ctx context.Context, spec RunSpec, nesting Nesting, capture streamCapture) (outcome Outcome, err error) {
+	// Held from before there is a record until it is finalised. See hangup.
+	hung := watchHangup()
+	defer hung.close()
+	defer func() {
+		if sig, ok := hung.signalled(); ok && errors.Is(err, ErrRecordingUnavailable) {
+			outcome, err = signalOutcome(sig), nil
+		}
+	}()
+
 	cleanupRenewal, renewalErr := spec.prepareRenewal()
 	if renewalErr != nil {
 		// Nothing has been started. Returned bare, the caller would read this as
@@ -225,6 +236,11 @@ func runPassthrough(ctx context.Context, spec RunSpec, nesting Nesting, capture 
 		return cmd
 	}
 
+	// Hung up while recording was being set up: start nothing.
+	if sig, ok := hung.signalled(); ok {
+		return recordUnstarted(ctx, rec, spec.CmdLog, sig)
+	}
+
 	child, stopExpiry, err := startSessionChild(build, spec, func() { closeAll(pipes.drains) }, func() error { return wireErr })
 	if err != nil {
 		closeAll(pipes.child)
@@ -243,21 +259,48 @@ func runPassthrough(ctx context.Context, spec RunSpec, nesting Nesting, capture 
 		wg.Go(copier)
 	}
 
-	stopSignals := forwardSignals(cmd)
-	defer stopSignals()
+	leader := openSessionLeader(cmd.Process.Pid)
+	defer leader.close()
+	// There is no terminal to hang up: the child is sent the signal itself, and
+	// its input ends as it would if the client had gone.
+	forward := func(sig os.Signal) { _ = cmd.Process.Signal(sig) }
+	finished := hung.supervise(hangupSteps{
+		deliver: func(sig syscall.Signal) {
+			forward(sig)
+			closeAll(pipes.stdin)
+		},
+		forward: forward,
+		kill: func() {
+			// Certificate expiry gives the child a session of its own, which is
+			// then ended as a whole. Otherwise it shares logsh's process group
+			// and only the child itself can safely be killed.
+			switch {
+			case !spec.ExpiryDeadline.IsZero():
+				leader.killSession(spec.Info.Auth.Serial)
+			case leader.running():
+				expiryAuditf(syslog.LOG_WARNING, "session_hangup_killed pid=%d: it ignored the hangup", leader.pid)
+				_ = cmd.Process.Kill()
+			}
+		},
+		abandon: func() { closeAll(pipes.drains) },
+	})
+	defer finished()
 
-	outcome := child.Wait()
+	outcome = child.Wait()
 	// The session is over when the child is, whether or not the client ever
 	// closes its end of stdin.
 	closeAll(pipes.stdin)
 	wg.Wait()
+	finished()
+	sig, hungUp := hung.signalled()
 	stopExpiry()
 	spec.CmdLog.End(outcome)
 
-	if err := rec.Exit(ctx, outcome.ExitCode, outcome.Signal, outcome.CoreDumped); err != nil {
-		return outcome, err
+	err = rec.Exit(ctx, outcome.ExitCode, outcome.Signal, outcome.CoreDumped)
+	if hungUp {
+		outcome = signalOutcome(sig)
 	}
-	return outcome, nil
+	return outcome, err
 }
 
 // streamPipes is what relaying the captured streams of one child takes.
@@ -312,7 +355,7 @@ func (spec RunSpec) wireStreams(cmd *exec.Cmd, rec *Recorder, capture streamCapt
 		cmd.Stdout = pw
 		pipes.child = append(pipes.child, pw)
 		pipes.output = append(pipes.output, pw)
-		output, err := sessionOutput(spec.Std.Out, !spec.ExpiryDeadline.IsZero(), &pipes.drains)
+		output, err := interruptibleOutput(spec.Std.Out, !spec.ExpiryDeadline.IsZero(), &pipes.drains)
 		if err != nil {
 			return pipes, err
 		}
@@ -330,7 +373,7 @@ func (spec RunSpec) wireStreams(cmd *exec.Cmd, rec *Recorder, capture streamCapt
 		cmd.Stderr = pw
 		pipes.child = append(pipes.child, pw)
 		pipes.output = append(pipes.output, pw)
-		output, err := sessionOutput(spec.Std.Err, !spec.ExpiryDeadline.IsZero(), &pipes.drains)
+		output, err := interruptibleOutput(spec.Std.Err, !spec.ExpiryDeadline.IsZero(), &pipes.drains)
 		if err != nil {
 			return pipes, err
 		}
@@ -415,7 +458,9 @@ func (r *Recorder) Stream(name string, data []byte) error {
 	})
 }
 
-// interruptibleSignals are forwarded to a non-interactive child.
+// interruptibleSignals are the ones that end a session: recording hangs the
+// session up on them (see hangup), and an unrecorded supervised one forwards
+// them to its child.
 //
 // There is no pty here, so there is no tty driver to turn a ^C into a signal for
 // the child: logsh is simply another process in the same process group, and

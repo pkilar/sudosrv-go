@@ -103,7 +103,18 @@ func RunRecorded(ctx context.Context, spec RunSpec, tio TerminalIO) (Outcome, er
 
 // metadataNesting selects a metadata-only record for a nested interactive
 // session that still needs a private controlling terminal for expiry teardown.
-func runRecorded(ctx context.Context, spec RunSpec, tio TerminalIO, metadataNesting *Nesting) (Outcome, error) {
+func runRecorded(ctx context.Context, spec RunSpec, tio TerminalIO, metadataNesting *Nesting) (outcome Outcome, err error) {
+	// Held from before there is a record until it is finalised. See hangup.
+	hung := watchHangup()
+	defer hung.close()
+	defer func() {
+		// Hung up and never recorded: nothing ran, and falling back to an
+		// unrecorded shell would start one for a user who has gone.
+		if sig, ok := hung.signalled(); ok && errors.Is(err, ErrRecordingUnavailable) {
+			outcome, err = signalOutcome(sig), nil
+		}
+	}()
+
 	cleanupRenewal, renewalErr := spec.prepareRenewal()
 	if renewalErr != nil {
 		// Nothing has been started. Returned bare, the caller would read this as
@@ -121,8 +132,8 @@ func runRecorded(ctx context.Context, spec RunSpec, tio TerminalIO, metadataNest
 	}
 	cfg, inv, shellPath, cmdLog := spec.Config, spec.Invocation, spec.ShellPath, spec.CmdLog
 	stdin := tio.In
-	var owned []*os.File
-	defer func() { closeAll(owned) }()
+	var owned, userOut []*os.File
+	defer func() { closeAll(owned); closeAll(userOut) }()
 	input := stdin
 	if !spec.ExpiryDeadline.IsZero() {
 		var err error
@@ -130,11 +141,12 @@ func runRecorded(ctx context.Context, spec RunSpec, tio TerminalIO, metadataNest
 		if err != nil {
 			return Outcome{}, unavailable(err)
 		}
-		if output, ok := tio.Out.(*os.File); ok {
-			tio.Out, err = expiryFile(output, os.O_WRONLY, &owned)
-			if err != nil {
-				return Outcome{}, unavailable(err)
-			}
+	}
+	if output, ok := tio.Out.(*os.File); ok {
+		var err error
+		tio.Out, err = interruptibleOutput(output, !spec.ExpiryDeadline.IsZero(), &userOut)
+		if err != nil {
+			return Outcome{}, unavailable(err)
 		}
 	}
 
@@ -206,6 +218,16 @@ func runRecorded(ctx context.Context, spec RunSpec, tio TerminalIO, metadataNest
 	stopNotice := spec.startTerminalExpiryNotice(stdin, &owned, spec.Config)
 	defer stopNotice()
 
+	// Closing stopW ends the reading of the user's terminal.
+	stopR, stopW, err := os.Pipe()
+	if err != nil {
+		_ = slave.Close()
+		return Outcome{}, unavailable(err)
+	}
+	// The write end first: closing the read end waits for the reader to return.
+	defer func() { _ = stopW.Close(); _ = stopR.Close() }()
+
+	var running *exec.Cmd
 	build := func() *exec.Cmd {
 		c := exec.Command(shellPath) // #nosec G204 -- see .golangci.yml; allowlisted by ResolveShell
 		c.Args = argv
@@ -216,10 +238,25 @@ func runRecorded(ctx context.Context, spec RunSpec, tio TerminalIO, metadataNest
 		// inside the recorded session instead of hitting logsh. Ctty is the fd
 		// number as the CHILD will see it, i.e. stdin.
 		c.SysProcAttr = &syscall.SysProcAttr{Setsid: true, Setctty: true, Ctty: 0}
+		running = c
 		return c
 	}
 
-	child, stopExpiry, err := startSessionChild(build, spec, func() { closeAll(owned); _ = pty.Close() })
+	// Hung up while recording was being set up: start nothing.
+	if sig, ok := hung.signalled(); ok {
+		_ = slave.Close()
+		return recordUnstarted(ctx, rec, cmdLog, sig)
+	}
+
+	// The keyboard reader is stopped first: closing what it is waiting on would
+	// wait for it instead.
+	interrupt := func() {
+		_ = stopW.Close()
+		closeAll(owned)
+		closeAll(userOut)
+		_ = pty.Close()
+	}
+	child, stopExpiry, err := startSessionChild(build, spec, interrupt)
 	if err != nil {
 		_ = slave.Close()
 		return Outcome{}, unavailable(err)
@@ -255,24 +292,42 @@ func runRecorded(ctx context.Context, spec RunSpec, tio TerminalIO, metadataNest
 	stopSuspend := watchSuspend(stdin.Fd(), saved, rawState, ioRec)
 	defer stopSuspend()
 
-	relayInput(input, pty.Master, rec)
+	leader := openSessionLeader(running.Process.Pid)
+	defer leader.close()
+	finished := hung.supervise(hangupSteps{
+		deliver: func(syscall.Signal) {
+			_ = stopW.Close()
+			closeAll(userOut)
+			leader.hangupTerminal(pty)
+		},
+		kill:    func() { leader.killSession(spec.Info.Auth.Serial) },
+		abandon: func() { _ = pty.Close() },
+	})
+	defer finished()
+
+	relayInput(stoppableReader{src: input, stop: stopR}, pty.Master, rec)
 	relayOutput(pty.Master, tio.Out, rec)
 	// The transcript has ended, whether or not the shell has.
 	beacon.close()
 
-	outcome := child.Wait()
+	outcome = child.Wait()
+	finished()
+	// Asked now: a signal that arrives while the record is being finalised does
+	// not change how the session ended.
+	sig, hungUp := hung.signalled()
 	stopNotice()
 	stopExpiry()
 	cmdLog.End(outcome)
 
-	if err := rec.Exit(ctx, outcome.ExitCode, outcome.Signal, outcome.CoreDumped); err != nil {
-		// The shell has already run; its exit status is the truth and must be
-		// reported. The failure to durably record it is reported separately, by
-		// the caller, so an operator sees the audit gap without the user losing
-		// their exit code.
-		return outcome, err
+	// The shell has already run; its exit status is the truth and must be
+	// reported. A failure to durably record it is reported separately, by the
+	// caller, so an operator sees the audit gap without the user losing their
+	// exit code.
+	err = rec.Exit(ctx, outcome.ExitCode, outcome.Signal, outcome.CoreDumped)
+	if hungUp {
+		outcome = signalOutcome(sig)
 	}
-	return outcome, nil
+	return outcome, err
 }
 
 // childProc is a started child whose exit status can be collected.
@@ -381,7 +436,7 @@ func startChild(build func() *exec.Cmd, cfg *Config, cmdLog *CommandLog, hooks .
 // the user's terminal blocks until they type, so waiting for it would keep the
 // session alive after the shell has already exited -- the user would have to
 // press a key to get their prompt back.
-func relayInput(from *os.File, to *os.File, rec *Recorder) {
+func relayInput(from io.Reader, to io.Writer, rec *Recorder) {
 	go func() {
 		buf := make([]byte, relayBufSize)
 		for {
@@ -408,6 +463,10 @@ func relayInput(from *os.File, to *os.File, rec *Recorder) {
 // session termination: it returns when the master reports EOF or EIO, which is
 // what the kernel gives once the shell has exited and released the slave.
 //
+// A terminal that can no longer be written to -- it hung up, or the session was
+// hung up and gave up on it -- ends the writing, not the reading: what the
+// shell still produces belongs in the record.
+//
 // The user's terminal is written FIRST, then the recorder. That ordering is
 // chosen for interactivity -- the recorder currently writes to the network
 // synchronously, so recording first would put a round trip between the shell
@@ -418,8 +477,10 @@ func relayOutput(from *os.File, to io.Writer, rec *Recorder) {
 	for {
 		n, err := from.Read(buf)
 		if n > 0 {
-			if _, werr := to.Write(buf[:n]); werr != nil {
-				return
+			if to != nil {
+				if _, werr := to.Write(buf[:n]); werr != nil {
+					to = nil
+				}
 			}
 			if rec != nil {
 				_ = rec.TTYOut(buf[:n])

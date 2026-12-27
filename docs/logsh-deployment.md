@@ -395,6 +395,31 @@ refusable session. The audit gap has happened and cannot be undone by refusing;
 logsh parks the journal, alerts at `crit`, and returns the user's real exit
 status.
 
+### Hangups and termination signals
+
+A dropped connection, `systemctl stop` or a `kill` does not end the recorder
+before the record does. On `SIGHUP`, `SIGTERM`, `SIGINT` or `SIGQUIT` logsh:
+
+1. stops taking input from the user;
+2. hangs up the session — with a terminal, `SIGHUP` and `SIGCONT` go to the
+   shell's process group and to the foreground job, as losing the terminal would;
+   without one, the signal is passed to the command and its input ends;
+3. keeps recording what is still written. A shell that has not exited after 5
+   seconds is killed (with its whole session where it has one of its own). If
+   something else still holds the terminal or the output streams a second later,
+   they are closed under it;
+4. sends the exit record, delivers or parks the journal, and exits with 128 plus
+   the signal number. The record carries the shell's own exit status or signal.
+
+Jobs that were detached from the terminal (`nohup`, `setsid`) keep running, as
+after any logout; certificate expiry still applies to them. A session hung up
+while logsh is still connecting to the log server starts no shell. Each hangup is
+noted in syslog as `session_hangup`, and each forced kill as
+`session_hangup_killed`.
+
+`SIGKILL` and `SIGSTOP` cannot be handled. The recorded user owns the recorder
+process and can send either; the journal is then left as `*.journal`.
+
 ### Parked journals
 
 A journal is never deleted on failure — it is frequently the only copy of a
