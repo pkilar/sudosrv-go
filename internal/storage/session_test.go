@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
 	"strings"
@@ -1967,27 +1968,23 @@ func TestRestartResumeSeek(t *testing.T) {
 		}
 	})
 
-	t.Run("MisalignedResumePointFallsBackToAppend", func(t *testing.T) {
+	t.Run("MisalignedResumePointIsRefused", func(t *testing.T) {
 		cfg := newCfg(t.TempDir())
 		logID, sessDir := seed(t, cfg)
+		before := snapshotDir(t, sessDir)
 
-		// Resume at 1.5s — between record boundaries; cannot align, so the
-		// session must fall back to append (never fail) rather than seek.
+		// 1.5s is between record boundaries: neither a place to seek to nor a
+		// reason to append the overlap a second time.
 		s2, err := NewRestartSession(&pb.RestartMessage{LogId: logID, ResumePoint: &pb.TimeSpec{TvSec: 1, TvNsec: 500000000}}, cfg)
-		if err != nil {
-			t.Fatalf("NewRestartSession (misaligned should still succeed): %v", err)
+		if err == nil {
+			_ = s2.Close()
+			t.Fatal("NewRestartSession accepted a resume_point between records")
 		}
-		writeTtyout(t, s2, "CCCCC")
-		if err := s2.Close(); err != nil {
-			t.Fatalf("close restart: %v", err)
+		if !errors.Is(err, errResumePointMisaligned) {
+			t.Errorf("err = %v, want errResumePointMisaligned", err)
 		}
-
-		got, err := os.ReadFile(filepath.Join(sessDir, "ttyout"))
-		if err != nil {
-			t.Fatalf("read ttyout: %v", err)
-		}
-		if string(got) != "AAAAABBBBBCCCCC" {
-			t.Errorf("ttyout = %q, want %q (misaligned resume must append, preserving prior data)", got, "AAAAABBBBBCCCCC")
+		if after := snapshotDir(t, sessDir); !maps.Equal(before, after) {
+			t.Errorf("refused restart changed the session:\nbefore: %q\nafter:  %q", before, after)
 		}
 	})
 
@@ -2084,13 +2081,10 @@ func TestRestartResumeSeek(t *testing.T) {
 					_ = s2.Close()
 					t.Fatal("NewRestartSession accepted a corrupt timing file, want a refusal")
 				}
-				// Not just "an error": a misaligned resume_point is a DIFFERENT
-				// outcome that legitimately succeeds in append mode, and this
-				// assertion would pass if corruption were ever reclassified
-				// into it.
+				// Not just "an error": corruption has to be reported as such,
+				// not as a resume_point the client got wrong.
 				if errors.Is(err, errResumePointMisaligned) {
-					t.Fatalf("corrupt timing was classified as a misaligned resume_point, "+
-						"which falls back to append instead of refusing: %v", err)
+					t.Fatalf("corrupt timing was classified as a misaligned resume_point: %v", err)
 				}
 
 				for name, want := range before {
@@ -2407,12 +2401,10 @@ func TestComputeResumeOffsetsRejectsBadByteCounts(t *testing.T) {
 			if err == nil {
 				t.Fatal("expected an error for a timing file with an unusable byte count, got nil")
 			}
-			// Which error matters: errResumePointMisaligned is the one class
-			// the restart path continues past in append mode, so an unusable
-			// byte count must not be reported as that.
+			// Which error matters: an unusable byte count is corruption, not
+			// a resume_point the client got wrong.
 			if errors.Is(err, errResumePointMisaligned) {
-				t.Fatalf("unusable byte count reported as a misaligned resume_point, "+
-					"which falls back to append instead of refusing: %v", err)
+				t.Fatalf("unusable byte count reported as a misaligned resume_point: %v", err)
 			}
 		})
 	}

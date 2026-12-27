@@ -1031,10 +1031,10 @@
   },
   {
    "id": "IOLOG-034",
-   "status": "ABSENT",
-   "severity": "low",
-   "go_source": "internal/storage/session.go:1059,1592",
-   "notes": "Downgraded from medium on reachability, not on the citation. Two writers can only meet on one timing file via a concurrent restart, and the production client never restarts (log_client.h:64…"
+   "status": "MATCH",
+   "severity": "none",
+   "go_source": "internal/storage/writer_claim.go, internal/storage/writer_lock_linux.go",
+   "notes": "Non-blocking exclusive open file description lock on timing, which conflicts with C's lockf(3) across processes. Stricter than C within one process: a second writer of the same directory is also refused by an in-process registry, where C's per-process record lock would not conflict."
   },
   {
    "id": "IOLOG-035",
@@ -1108,10 +1108,10 @@
   },
   {
    "id": "IOLOG-045",
-   "status": "PARTIAL",
-   "severity": "low",
-   "go_source": "internal/storage/session.go:1721-1838,1911-1943",
-   "notes": "Only the overshoot/EOF case diverges: a resume_point that does not land on a record boundary is wrapped in errResumePointMisaligned (1721), and NewRestartSession logs a warning and appends instead of failing the restart (1937-1941), so the overlap region is duplicated in both the stream and the timing file. The fallback exists for older clients that sent per-stream commit points. Every OTHER iolog_seekto-equivalent failure -- an unreadable timing file, a malformed record, a bad marker or delay, a missing/negative/overflowing byte count -- refuses the restart as C does (1933-1935), leaving the stored files byte-for-byte untouched. Go also never truncates (IOLOG-045's no-truncate rule), guarded by TestRestartResumeSeek/{AlignedResumePointOverwrites,MisalignedResumePointFallsBackToAppend,ZeroResumePointDoesNotDestroyTranscript,CorruptTimingRefusesRestartAndTouchesNothing}."
+   "status": "MATCH",
+   "severity": "none",
+   "go_source": "internal/storage/session.go (computeResumeOffsetsAt, openForRestartAt)",
+   "notes": "Seeks without truncating and requires an exact record boundary; every iolog_seekto-equivalent failure refuses the restart and leaves the stored files untouched."
   },
   {
    "id": "IOLOG-046",
@@ -1299,8 +1299,8 @@
    "id": "PROTO-021",
    "status": "PARTIAL",
    "severity": "low",
-   "go_source": "internal/connection/handler.go:386-388,670-710; internal/st…",
-   "notes": "A negative or out-of-range resume_point that C refuses instead resumes at offset 0 and overwrites forward as new data arrives — the same behaviour C's own {0,0} special case has (logsrv_uti…"
+   "go_source": "internal/storage/session.go (resumeDuration), internal/relay/session.go (NewRestartSession)",
+   "notes": "Local mode refuses a missing or malformed resume_point as C does. Relay mode still treats resume_point as advisory and does not validate it."
   },
   {
    "id": "PROTO-022",
@@ -1321,14 +1321,14 @@
    "status": "PARTIAL",
    "severity": "low",
    "go_source": "internal/storage/session.go:1710,1560-1567",
-   "notes": "With file_permissions tightened to 0600 the completed timing file becomes group-readable (0440) instead of 0400 — a small permission widening of a file that holds only byte counts and delay…"
+   "notes": "With file_permissions tightened to 0600 the completed timing file becomes group-readable (0440) instead of 0400 — a small permission widening of a file that holds only byte counts and delay… Go additionally refuses a restart when log.json records an exit_value."
   },
   {
    "id": "PROTO-025",
-   "status": "INTENTIONAL",
-   "severity": "low",
-   "go_source": "internal/storage/session.go:1403-1472,1574-1589",
-   "notes": "A misaligned resume_point duplicates the overlap span in the transcript so sudoreplay replays those records twice, where C errors and drops the connection. Reachable only via sudo_sendlog -…"
+   "status": "MATCH",
+   "severity": "none",
+   "go_source": "internal/storage/session.go (computeResumeOffsetsAt, NewRestartSession)",
+   "notes": ""
   },
   {
    "id": "PROTO-026",

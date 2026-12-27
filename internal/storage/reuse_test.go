@@ -287,14 +287,10 @@ func TestSessionRootRefusesReadOnlySymlinkedTiming(t *testing.T) {
 		t.Fatalf("plant symlink: %v", err)
 	}
 
-	session, err := NewSession(uuid.NewV4(), createTestAcceptMessage(), cfg)
-	if err != nil {
-		t.Fatalf("NewSession: %v", err)
-	}
-	defer session.Close()
-
-	if _, err := session.HandleClientMessage(acceptClientMsg()); err == nil {
-		t.Fatal("HandleClientMessage(Accept) succeeded through a symlinked timing; want refusal")
+	// The constructor locks timing, so it is the first to meet the symlink.
+	if session, err := NewSession(uuid.NewV4(), createTestAcceptMessage(), cfg); err == nil {
+		_ = session.Close()
+		t.Fatal("NewSession succeeded through a symlinked timing; want refusal")
 	}
 
 	info, err := os.Stat(victim)

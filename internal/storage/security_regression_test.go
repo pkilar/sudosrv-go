@@ -281,6 +281,15 @@ func TestSessionFilesRefuseSymlinksLeavingSessionDir(t *testing.T) {
 				}
 
 				session, err := NewSession(uuid.NewV4(), createTestAcceptMessage(), cfg)
+				if name == "timing" {
+					// Locked, and therefore opened, by the constructor.
+					if err == nil {
+						_ = session.Close()
+					}
+					wantErrContaining(t, err, "path escapes from parent")
+					check()
+					return
+				}
 				if err != nil {
 					t.Fatalf("NewSession: %v", err)
 				}

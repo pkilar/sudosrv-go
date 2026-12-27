@@ -9,19 +9,19 @@
 | Subsystem | Reqs | MATCH | INTENTIONAL | PARTIAL | DIVERGENT | ABSENT | NA |
 |---|--:|--:|--:|--:|--:|--:|--:|
 | [Daemon Architecture & Connection Lifecycle](01-architecture.md) | 45 | 14 | 1 | 17 | 5 | 6 | 2 |
-| [Wire Protocol & Message State Machine](02-protocol.md) | 54 | 23 | 2 | 21 | 5 | 1 | 2 |
+| [Wire Protocol & Message State Machine](02-protocol.md) | 54 | 24 | 1 | 21 | 5 | 1 | 2 |
 | [Configuration Surface & Defaults](03-configuration.md) | 69 | 20 | 14 | 10 | 7 | 13 | 5 |
-| [Local I/O Log Storage Format](04-local-storage.md) | 51 | 23 | 1 | 14 | 10 | 3 | 0 |
+| [Local I/O Log Storage Format](04-local-storage.md) | 51 | 25 | 1 | 13 | 10 | 2 | 0 |
 | [Relay Mode & Store-and-Forward](05-relay.md) | 54 | 26 | 7 | 8 | 6 | 2 | 5 |
 | [TLS, Authentication & Security Posture](06-tls-and-security.md) | 41 | 12 | 2 | 15 | 3 | 8 | 1 |
 | [Producer-Side Recording & Timing](07-producer.md) | 8 | 7 | 0 | 0 | 1 | 0 | 0 |
-| **Total** | **322** | **125** | **27** | **85** | **37** | **33** | **15** |
+| **Total** | **322** | **128** | **26** | **84** | **37** | **32** | **15** |
 
-Severity of the 182 requirements that are not `MATCH`/`NA`:
+Severity of the 179 requirements that are not `MATCH`/`NA`:
 
 | breaking | high | medium | low | informational |
 |--:|--:|--:|--:|--:|
-| 0 | 0 | 0 | 153 | 29 |
+| 0 | 0 | 0 | 150 | 29 |
 
 ## Priority findings
 
@@ -109,11 +109,11 @@ Spec: [`02-protocol.md`](02-protocol.md)
 | `PROTO-018` | Store-and-forward mode emits a `log_id` of base64(UUID) wit… | MATCH | none | `internal/relay/session.go:156-158` | — |
 | `PROTO-019` | RejectMessage requires `submit_time`, a non-empty `reason`,… | PARTIAL | low | `internal/connection/handler.go:382-385,614-667` | A content-free RejectMessage is persisted as a log.json audit record instead of being refused; audit noise only, and no shipped client sends one. |
 | `PROTO-020` | An event-only Accept (`expect_iobufs = false`) never produc… | DIVERGENT | informational | `internal/relay/session.go:581-586; internal/connection/hand…` | none observable — the extra message is written into a socket the client has stopped reading and is discarded when the client closes. |
-| `PROTO-021` | RestartMessage is valid only in `INITIAL` and requires a no… | PARTIAL | low | `internal/connection/handler.go:386-388,670-710; internal/st…` | A negative or out-of-range resume_point that C refuses instead resumes at offset 0 and overwrites forward as new data arrives — the same behaviour C's own {0,0} special case has (logsrv_uti… |
+| `PROTO-021` | RestartMessage is valid only in `INITIAL` and requires a no… | PARTIAL | low | `internal/storage/session.go (resumeDuration), internal/rela…` | Local mode refuses a missing or malformed resume_point as C does. Relay mode still treats resume_point as advisory and does not validate it. |
 | `PROTO-022` | A failed restart sends an `error` and closes; a successful… | DIVERGENT | low | `internal/connection/handler.go:673-676,691-694; internal/co…` | Diagnosability only, and only for sudo_sendlog -R since production sudo never sends RestartMessage: every handleRestart failure path returns an error and the caller sends one generic 'Inter… |
 | `PROTO-023` | Restart `log_id` decoding: 16-byte UUID prefix, path with n… | PARTIAL | low | `internal/storage/session.go:1366-1380,1508-1567,446,1035` | A C sudo_logsrvd pointed at a Go-written iolog tree refuses to restart those sessions ("unable to restart log"); sudoreplay never reads the uuid file so replay is unaffected. |
 | `PROTO-024` | A restart of a completed log is refused; completion is sign… | PARTIAL | low | `internal/storage/session.go:1710,1560-1567` | With file_permissions tightened to 0600 the completed timing file becomes group-readable (0440) instead of 0400 — a small permission widening of a file that holds only byte counts and delay… |
-| `PROTO-025` | `resume_point` must land exactly on a timing-record boundary | INTENTIONAL | low | `internal/storage/session.go:1403-1472,1574-1589` | A misaligned resume_point duplicates the overlap span in the transcript so sudoreplay replays those records twice, where C errors and drops the connection. Reachable only via sudo_sendlog -… |
+| `PROTO-025` | `resume_point` must land exactly on a timing-record boundary | MATCH | none | `internal/storage/session.go (computeResumeOffsetsAt, NewRes…` | — |
 | `PROTO-026` | A successful restart seeds the connection's elapsed time fr… | MATCH | none | `internal/storage/session.go:1626-1641; internal/relay/sessi…` | — |
 | `PROTO-027` | IoBuffer is valid only in `RUNNING` with `log_io`, and must… | MATCH | none | `internal/storage/session.go writeIoEntry` | — |
 | `PROTO-028` | ChangeWindowSize is valid only in `RUNNING` with `log_io` a… | PARTIAL | low | `internal/storage/session.go:1248-1264; internal/relay/sessi…` | Same timing-file corruption vector as PROTO-027 via a winsize delay; a pre-Accept ChangeWindowSize is answered with an error but not disconnected. |
@@ -259,7 +259,7 @@ Spec: [`04-local-storage.md`](04-local-storage.md)
 | `IOLOG-031` | Suspend records are `"%d %lld.%09d %s\n"` with event 7 and… | PARTIAL | low | `internal/storage/session.go:119-125,1266-1287` | none for a conforming sudo client. A non-conforming client sending any other signal name gets its command killed rather than a verbatim timing record. Real but unreachable in practice; the… |
 | `IOLOG-032` | Delays are per-record increments; the server accumulates el… | MATCH | none | `internal/storage/session.go:1207,1255,1277,1238-1246` | — |
 | `IOLOG-033` | Data is written to the stream file before the timing record | MATCH | none | `internal/storage/session.go:1189-1217` | — |
-| `IOLOG-034` | The `timing` file is exclusively locked while open for writ… | ABSENT | low | `internal/storage/session.go:1059,1592` | Downgraded from medium on reachability, not on the citation. Two writers can only meet on one timing file via a concurrent restart, and the production client never restarts (log_client.h:64… |
+| `IOLOG-034` | The `timing` file is exclusively locked while open for writ… | MATCH | none | `internal/storage/writer_claim.go, internal/storage/writer_l…` | — |
 | `IOLOG-035` | Timing lines must be newline-terminated and shorter than `L… | MATCH | none | `internal/storage/session.go:1209,1257,1280` | — |
 | `IOLOG-036` | Stream files contain raw, unframed bytes | MATCH | none | `internal/storage/session.go:1189-1197` | — |
 | `IOLOG-037` | gzip compression applies to the six `IOFD_*` files only | PARTIAL | low | `internal/storage/session.go:1098-1101,1059,1189-1204` | Tree is slightly larger than C's and not byte-comparable. Replay is unaffected: iolog_open on read sniffs the gzip magic per file (iolog_open.c:102-107), so a plaintext timing beside gzippe… |
@@ -270,7 +270,7 @@ Spec: [`04-local-storage.md`](04-local-storage.md)
 | `IOLOG-042` | `log_id` is base64 of the 16-byte UUID concatenated with th… | PARTIAL | low | `internal/storage/session.go:315-340,350-351,1366-1380` | No amplification: an empty-path log_id resolves to log_directory itself, which then fails the uuid check; a NUL-bearing path fails the os.Stat. Only sendlog or a hand-rolled client reaches… |
 | `IOLOG-043` | Restart verifies the decoded UUID against the session's `uu… | PARTIAL | low | `internal/storage/session.go:1551-1558` | none beyond IOLOG-020's mixed-tree case. The security-relevant half (a caller cannot resume a directory whose UUID it does not already hold) is intact. |
 | `IOLOG-044` | A completed log cannot be restarted | MATCH | none | `internal/storage/session.go:1561-1567` | — |
-| `IOLOG-045` | Uncompressed resume seeks; it does not truncate; the resume… | PARTIAL | low | `internal/storage/session.go:1721-1838,1911-1943` | Only the overshoot/EOF case diverges: a resume_point that does not land on a record boundary is wrapped in errResumePointMisaligned (1721), and NewRestartSession logs a warning and appends… |
+| `IOLOG-045` | Uncompressed resume seeks; it does not truncate; the resume… | MATCH | none | `internal/storage/session.go (computeResumeOffsetsAt, openFo…` | — |
 | `IOLOG-046` | Compressed logs are resumed by rewriting prefixes through a… | INTENTIONAL | low | `internal/storage/session.go:1569-1572` | A sendlog- or relay-originated RestartMessage against a compressed tree gets 'Internal Server Error' and a dropped connection. Unreachable from the production client. |
 | `IOLOG-047` | Restart does not rewrite `log`/`log.json`, but does finaliz… | PARTIAL | low | `internal/storage/session.go:1600-1604,1652-1666,1673-1712` | C leaves log.json byte-identical across a restart; Go does not. 'restarts' is an unknown key that eventlog_json_parse tolerates. Restart-path only. |
 | `IOLOG-048` | An aborted session leaves its files in place, writable and… | MATCH | none | `internal/storage/session.go:1720-1765; internal/connection/…` | — |

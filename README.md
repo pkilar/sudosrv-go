@@ -300,6 +300,32 @@ session is never placed inside one; if its three-byte prefix is already taken it
 goes to `<log_directory>/aa/bb/<session-uuid>/`. Scripts that expire or collect
 sessions by directory depth need to allow for both depths.
 
+### One Writer per Session, and Restarts
+
+A session directory has exactly one writer at a time. The server holds an
+exclusive lock on the session's `timing` file while it records, so a second
+daemon, or `sudo_logsrvd` working on the same tree, is kept out as well.
+
+This applies to new sessions too. If `iolog_dir`/`iolog_file` contain nothing
+unique (`%{seq}`, `%{rand}`, `XXXXXX`), a command whose path resolves to the
+directory of a command that is still running is refused, and sudo then does not
+run it unless `ignore_iolog_errors` is set. Once the first session has ended its
+directory is re-used as before.
+
+A `RestartMessage` resumes only an interrupted session. It is refused when the
+session
+
+- still has a writer (after a network failure, until the server notices that
+  the old connection is gone through TCP keepalive or `idle_timeout`);
+- is complete: its `log.json` has an `exit_value`, or its `timing` file is
+  read-only;
+- is asked to resume at a `resume_point` that is missing, malformed, or not
+  exactly on a record boundary of the stored `timing` file.
+
+A refused restart changes nothing on disk. The `log_id` is not a secret, and
+anyone who holds it can still resume a session while it is interrupted, so
+restrict access to the event log and the management API accordingly.
+
 ## Management API
 
 An optional read-only HTTP+JSON API exposes currently active sessions for
