@@ -30,6 +30,11 @@
 // of any I/O buffer is then printed. Message metadata, which includes the
 // command and any alert text, is printed either way.
 //
+// Everything else in the file is client-controlled, so text from it is escaped
+// before it reaches the terminal, and a delay that is negative or malformed is
+// shown as "invalid". One too large to represent is shown as ">=" the largest
+// that can be.
+//
 // Exit status is 0 for a file that decodes cleanly to its end, 1 for one that
 // is truncated, oversized or malformed, and 2 for a usage or I/O error.
 package main
@@ -41,6 +46,7 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"math"
 	"os"
 	"strconv"
 	"strings"
@@ -55,8 +61,75 @@ import (
 // for, without reproducing the session.
 const previewBytes = 46
 
+const (
+	// badDelay stands for a TimeSpec that is negative or malformed.
+	badDelay = time.Duration(-1)
+	maxDelay = time.Duration(math.MaxInt64)
+)
+
+// duration converts a TimeSpec from the file. It returns badDelay for one that
+// is not a length of time, and stops at maxDelay rather than wrapping.
 func duration(ts *pb.TimeSpec) time.Duration {
-	return time.Duration(ts.GetTvSec())*time.Second + time.Duration(ts.GetTvNsec())*time.Nanosecond
+	sec, nsec := ts.GetTvSec(), time.Duration(ts.GetTvNsec())
+	if sec < 0 || nsec < 0 || nsec >= time.Second {
+		return badDelay
+	}
+	if sec > int64(maxDelay/time.Second) {
+		return maxDelay
+	}
+	return addDelay(time.Duration(sec)*time.Second, nsec)
+}
+
+// addDelay adds two non-negative durations, stopping at maxDelay.
+func addDelay(a, b time.Duration) time.Duration {
+	if a > maxDelay-b {
+		return maxDelay
+	}
+	return a + b
+}
+
+// seconds renders a delay or a total for the timing columns.
+func seconds(d time.Duration) string {
+	switch d {
+	case badDelay:
+		return "invalid"
+	case maxDelay:
+		return fmt.Sprintf(">=%.3f", d.Seconds())
+	}
+	return fmt.Sprintf("%.3f", d.Seconds())
+}
+
+// runTime renders an exit message's run_time.
+func runTime(d time.Duration) string {
+	switch d {
+	case badDelay:
+		return "invalid"
+	case maxDelay:
+		return ">=" + d.String()
+	}
+	return d.String()
+}
+
+// printable is how text from the file is printed. Text that is all printable
+// characters comes through unchanged. Anything else is quoted as a Go string,
+// so that no control character, DEL, line break or invalid byte reaches the
+// terminal; so is text holding a quote or backslash, which keeps the two forms
+// apart.
+func printable(s string) string {
+	quoted := strconv.Quote(s)
+	if quoted[1:len(quoted)-1] == s {
+		return s
+	}
+	return quoted
+}
+
+// field is printable for a key=value position, where a space or an equals sign
+// would let a value pass itself off as further fields.
+func field(s string) string {
+	if strings.ContainsAny(s, " =") {
+		return strconv.Quote(s)
+	}
+	return printable(s)
 }
 
 // preview renders bytes on one line. Escapes are shown as <ESC> because
@@ -114,7 +187,7 @@ func describe(msg *pb.ClientMessage, showContent bool) (kind string, delay time.
 		}
 		return "accept", 0, 0, fmt.Sprintf(
 			"command=%q ttyname=%s lines=%s cols=%s expect_iobufs=%v",
-			info["command"], info["ttyname"], info["lines"], info["columns"],
+			info["command"], field(info["ttyname"]), field(info["lines"]), field(info["columns"]),
 			m.AcceptMsg.GetExpectIobufs())
 	case *pb.ClientMessage_TtyoutBuf:
 		d, n, p := buf(m.TtyoutBuf)
@@ -137,15 +210,15 @@ func describe(msg *pb.ClientMessage, showContent bool) (kind string, delay time.
 			fmt.Sprintf("%dx%d", e.GetRows(), e.GetCols())
 	case *pb.ClientMessage_SuspendEvent:
 		e := m.SuspendEvent
-		return "suspend", duration(e.GetDelay()), 0, e.GetSignal()
+		return "suspend", duration(e.GetDelay()), 0, printable(e.GetSignal())
 	case *pb.ClientMessage_ExitMsg:
 		e := m.ExitMsg
-		return "exit", 0, 0, fmt.Sprintf("exit_value=%d signal=%q run_time=%v",
-			e.GetExitValue(), e.GetSignal(), duration(e.GetRunTime()))
+		return "exit", 0, 0, fmt.Sprintf("exit_value=%d signal=%q run_time=%s",
+			e.GetExitValue(), e.GetSignal(), runTime(duration(e.GetRunTime())))
 	case *pb.ClientMessage_RestartMsg:
-		return "restart", 0, 0, m.RestartMsg.GetLogId()
+		return "restart", 0, 0, printable(m.RestartMsg.GetLogId())
 	case *pb.ClientMessage_AlertMsg:
-		return "alert", 0, 0, m.AlertMsg.GetReason()
+		return "alert", 0, 0, printable(m.AlertMsg.GetReason())
 	default:
 		return fmt.Sprintf("%T", m), 0, 0, ""
 	}
@@ -158,8 +231,10 @@ const gapThreshold = time.Second
 
 type result struct {
 	messages int
-	total    time.Duration
-	gaps     []string
+	// total is the sum of the valid delays; invalid counts the others.
+	total   time.Duration
+	invalid int
+	gaps    []string
 	// err is set when the file did not decode cleanly to its end. A truncated
 	// journal is the normal shape of a session interrupted mid-write, so this
 	// is reported rather than treated as a crash -- but it is never silent.
@@ -191,20 +266,27 @@ func dump(r io.Reader, w io.Writer, showContent bool) result {
 		res.messages++
 
 		kind, delay, size, prev := describe(msg, showContent)
-		res.total += delay
+		if delay == badDelay {
+			res.invalid++
+		} else {
+			res.total = addDelay(res.total, delay)
+		}
 		if delay >= gapThreshold {
-			gap := fmt.Sprintf("#%d %s after %.3fs", res.messages, kind, delay.Seconds())
+			gap := fmt.Sprintf("#%d %s after %ss", res.messages, kind, seconds(delay))
 			if prev != "" {
 				gap += " -> " + prev
 			}
 			res.gaps = append(res.gaps, gap)
 		}
-		_, _ = fmt.Fprintf(w, "%5d %10.3f %12.3f %-9s %7d  %s\n",
-			res.messages, delay.Seconds(), res.total.Seconds(), kind, size, prev)
+		_, _ = fmt.Fprintf(w, "%5d %10s %12s %-9s %7d  %s\n",
+			res.messages, seconds(delay), seconds(res.total), kind, size, prev)
 	}
 
-	_, _ = fmt.Fprintf(w, "\n%d messages, total client-recorded time %.3fs\n",
-		res.messages, res.total.Seconds())
+	_, _ = fmt.Fprintf(w, "\n%d messages, total client-recorded time %ss\n",
+		res.messages, seconds(res.total))
+	if res.invalid > 0 {
+		_, _ = fmt.Fprintf(w, "%d invalid delays, not counted in the total\n", res.invalid)
+	}
 	if len(res.gaps) == 0 {
 		_, _ = fmt.Fprintf(w, "no single delay >= %v\n", gapThreshold)
 	} else {

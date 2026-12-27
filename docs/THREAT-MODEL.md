@@ -279,7 +279,7 @@ later change in this series closes the rest, or the row says what remains.
 | ID | STRIDE | Threat | Actor | Sev | Status | Where |
 |---|---|---|---|---|---|---|
 | TOOL-1 | I | `wiredump -content=false` still prints a preview of any buffer that follows a delay of a second or more: typically a typed password | operator | Medium | Fixed | `cmd/wiredump/main.go:189-195` |
-| TOOL-2 | T | wiredump prints client-controlled metadata raw (terminal escape sequences, forged rows); very large delays wrap to zero | A2, A3 | Low | Open · PoC | `cmd/wiredump/main.go:55-57, 109-142` |
+| TOOL-2 | T | wiredump prints client-controlled metadata raw (terminal escape sequences, forged rows); very large delays wrap to zero | A2, A3 | Low | Fixed | `cmd/wiredump/main.go:55-57, 109-142` |
 | PKG-1 | E | The packaged configuration listens in plaintext on `0.0.0.0:30343` with TLS commented out: every network peer is a full client | A1 | **High** | Fixed | `packaging/config/sudosrv.yaml` |
 | PKG-2 | E | The systemd unit lacks kernel, device, address-family and syscall restrictions and a umask, and grants an ambient `CAP_NET_BIND_SERVICE` the default ports do not need | daemon compromise | Low | Open | `packaging/systemd/sudosrv.service` |
 | PKG-3 | I | logrotate recreates the event log with `create 644`; `/etc/sudosrv/config.yaml` is installed 0644 and may hold an inline `api.auth_token` | A4 | Low | Open | `packaging/logrotate/sudosrv.logrotate`; `packaging/rpm/sudosrv.spec` |
