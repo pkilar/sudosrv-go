@@ -99,7 +99,7 @@ make deps
 export CGO_ENABLED=0
 # -X stamps the version this package is being built as, so `-version` and
 # `rpm -q` cannot disagree.
-go build -ldflags="-s -w -X main.appVersion=%{version}" -o sudosrv ./cmd/sudosrv
+go build -trimpath -ldflags="-s -w -X main.appVersion=%{version}" -o sudosrv ./cmd/sudosrv
 go build -trimpath -ldflags="-s -w -X main.appVersion=%{version}" -o logsh ./cmd/logsh
 
 %install

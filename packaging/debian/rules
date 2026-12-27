@@ -35,7 +35,7 @@ override_dh_auto_configure:
 
 override_dh_auto_build:
 	# Build the application
-	go build -ldflags="-s -w $(VERSION_X)" -o sudosrv ./cmd/sudosrv
+	go build -trimpath -ldflags="-s -w $(VERSION_X)" -o sudosrv ./cmd/sudosrv
 	# logsh is always CGO-free (set globally above): it is a login shell, so a
 	# dynamic linker that cannot resolve it prevents login rather than degrading
 	# it. See LOGSH_ENV in the Makefile.

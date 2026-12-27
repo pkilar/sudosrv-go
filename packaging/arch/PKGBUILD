@@ -40,7 +40,7 @@ build() {
     export CGO_ENABLED=0
     # -X stamps the version the package is being built as, so `-version` and
     # `pacman -Qi` cannot disagree.
-    go build -ldflags="-s -w -X main.appVersion=${pkgver}" -o sudosrv ./cmd/sudosrv
+    go build -trimpath -ldflags="-s -w -X main.appVersion=${pkgver}" -o sudosrv ./cmd/sudosrv
     go build -trimpath -ldflags="-s -w -X main.appVersion=${pkgver}" -o logsh ./cmd/logsh
 }
 
