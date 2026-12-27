@@ -379,49 +379,62 @@ func TestTornIOJournalIsParkedIncomplete(t *testing.T) {
 	requireGone(t, path, path+DeliveredSuffix)
 }
 
-// Pins that Close waits for a sender already inside HandleClientMessage, and
-// that later senders are refused. Without either, a disconnect racing a message
-// panics with "send on closed channel" and kills the daemon.
-func TestCloseWhileSenderBlockedDoesNotPanic(t *testing.T) {
-	// No writer goroutine and no buffer, so the send blocks until this test
-	// receives it.
-	s := &Session{ctx: t.Context(), fromClientChan: make(chan *pb.ClientMessage)}
+// blockingFile holds a journal write until the test releases it.
+type blockingFile struct {
+	journalFile
+	entered, release chan struct{}
+}
+
+func (f *blockingFile) Write(p []byte) (int, error) {
+	close(f.entered)
+	<-f.release
+	return f.journalFile.Write(p)
+}
+
+// Pins that Close waits for a message already being journalled, and that later
+// messages are refused. Without either, a disconnect racing a message closes the
+// file under the append.
+func TestCloseWaitsForInFlightAppend(t *testing.T) {
+	s := newJournalSession(t)
+	f := &blockingFile{entered: make(chan struct{}), release: make(chan struct{})}
+	wrapJournal(s, func(real journalFile) journalFile {
+		f.journalFile = real
+		return f
+	})
 
 	sent := make(chan error, 1)
 	go func() {
 		_, err := s.HandleClientMessage(secTtyout("in flight"))
 		sent <- err
 	}()
-	for deadline := time.Now().Add(secWait); s.msgCount.Load() == 0; time.Sleep(time.Millisecond) {
-		if time.Now().After(deadline) {
-			t.Fatal("sender never entered HandleClientMessage")
-		}
+	select {
+	case <-f.entered:
+	case <-time.After(secWait):
+		t.Fatal("sender never reached the journal write")
 	}
 
-	closed := make(chan struct{})
-	go func() {
-		defer close(closed)
-		_ = s.Close()
-	}()
-	// Gives an unguarded Close the chance to close the channel under the sender.
+	closed := make(chan error, 1)
+	go func() { closed <- s.Close() }()
+	// Gives an unguarded Close the chance to close the file under the sender.
 	select {
 	case <-closed:
-		t.Error("Close returned while a send was in progress")
+		t.Error("Close returned while an append was in progress")
 	case <-time.After(50 * time.Millisecond):
 	}
 
-	select {
-	case <-s.fromClientChan:
-	case <-time.After(secWait):
-		t.Fatal("the in-flight message was not offered to the writer")
-	}
+	close(f.release)
 	if err := <-sent; err != nil {
-		t.Errorf("in-flight send failed: %v", err)
+		t.Errorf("in-flight message failed: %v", err)
 	}
-	<-closed
+	if err := <-closed; err != nil {
+		t.Errorf("Close: %v", err)
+	}
+	if got := len(wholeRecords(t, s.cacheFileName)); got != 2 {
+		t.Errorf("journal holds %d records, want accept and the in-flight message", got)
+	}
 
 	if _, err := s.HandleClientMessage(secTtyout("late")); err == nil || err.Error() != "relay session closed" {
-		t.Errorf("send after Close: error = %v, want relay session closed", err)
+		t.Errorf("message after Close: error = %v, want relay session closed", err)
 	}
 	if err := s.Close(); err != nil {
 		t.Errorf("second Close: %v", err)

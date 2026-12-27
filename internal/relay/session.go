@@ -101,38 +101,36 @@ var (
 // answered immediately rather than deferred behind an upstream connect. See
 // connection.Handler.handleHello.
 //
+// The journal is written synchronously: when HandleClientMessage returns without
+// an error the message is in the cache file, and a commit_point is returned only
+// after everything it covers has been fsynced. A write or sync failure is
+// permanent for the session, and every later message is refused.
+//
 // Conformance: docs/logsrvd-reference/ CONF-043, RELAY-002, RELAY-003.
 type Session struct {
-	logID            string
-	config           *config.RelayConfig
-	initialAcceptMsg *pb.AcceptMessage
-	// resume is true for a session created via NewRestartSession: it appends the
-	// resumed I/O to an existing cache file (which already begins with the
-	// original AcceptMessage) instead of writing a fresh AcceptMessage opener.
-	resume bool
+	logID  string
+	config *config.RelayConfig
 	// initialAcceptSeen distinguishes the session's own AcceptMessage — which
 	// handleAccept replays through HandleClientMessage purely to obtain the
-	// log_id response, and which the write phase already caches from
-	// initialAcceptMsg — from later sub-command accepts, which must be cached
+	// log_id response, and which NewSession has already journalled — from
+	// later sub-command accepts, which must be cached
 	// and relayed. Pre-set for resumed sessions: their accept belonged to the
 	// original session, so the first accept a restart sees is already a
 	// sub-command. Also pre-set for event-only sessions, which get no replay
 	// at all. See NewSession and HandleClientMessage.
 	initialAcceptSeen atomic.Bool
-	fromClientChan    chan *pb.ClientMessage
-	// sendMu serializes Close against in-flight HandleClientMessage calls.
-	// HandleClientMessage holds RLock for its entire critical section
-	// (closed check + channel send); Close takes the exclusive Lock so it
-	// waits for every admitted send to commit to the channel before
-	// flipping the closed flag and closing the channel. Without this,
-	// a sender that passed the closed check could still write to a buffer
-	// the writer goroutine has already abandoned, silently losing audit data.
-	sendMu          sync.RWMutex
-	closed          atomic.Bool // mutated under sendMu.Lock; read under sendMu.RLock
-	wg              sync.WaitGroup
-	closeOnce       sync.Once
-	cacheFileName   string
-	mu              sync.Mutex    // Protects cumulativeDelay and lastCommitTime
+	wg                sync.WaitGroup
+	cacheFileName     string
+	// mu serializes everything that touches the journal: appends, syncs and the
+	// close. It protects the fields down to lastCommitTime.
+	mu        sync.Mutex
+	journal   *journal
+	closed    bool // Close was called
+	completed bool // the ExitMessage is in the journal
+	// writeDone is closed, through endWrite, once no more messages will be
+	// appended because the session completed or was closed.
+	writeDone       chan struct{}
+	writeDoneOnce   sync.Once
 	cumulativeDelay time.Duration // Single elapsed clock summed across all I/O, winsize, and suspend delays (mirrors C closure->elapsed_time)
 	lastCommitTime  time.Time     // When last commit point was sent to client
 	ctx             context.Context
@@ -207,16 +205,27 @@ func NewSession(ctx context.Context, sessionUUID uuid.UUID, acceptMsg *pb.Accept
 	// Relay has no local path, matching journal mode behavior (empty path).
 	logID := base64.StdEncoding.EncodeToString(sessionUUID[:])
 
+	// The AcceptMessage opens the journal, before the session is admitted: a
+	// journal that cannot take it refuses the command.
+	j, err := openJournal(cacheFileName, os.O_APPEND|os.O_CREATE|os.O_WRONLY)
+	if err != nil {
+		return nil, err
+	}
+	if err := j.append(&pb.ClientMessage{Type: &pb.ClientMessage_AcceptMsg{AcceptMsg: acceptMsg}}); err != nil {
+		j.discard()
+		return nil, fmt.Errorf("could not journal accept message: %w", err)
+	}
+
 	ctx, cancel := context.WithCancel(ctx)
 	s := &Session{
-		logID:            logID,
-		config:           cfg,
-		initialAcceptMsg: acceptMsg,
-		fromClientChan:   make(chan *pb.ClientMessage, 1000), // Buffered channel for client messages
-		cacheFileName:    cacheFileName,
-		ctx:              ctx,
-		cancel:           cancel,
-		onDone:           onDone,
+		logID:         logID,
+		config:        cfg,
+		journal:       j,
+		writeDone:     make(chan struct{}),
+		cacheFileName: cacheFileName,
+		ctx:           ctx,
+		cancel:        cancel,
+		onDone:        onDone,
 	}
 	// Only an I/O session's accept is replayed through HandleClientMessage (by
 	// handleAccept, to produce the log_id the client waits for). An event-only
@@ -271,16 +280,23 @@ func NewRestartSession(ctx context.Context, restartMsg *pb.RestartMessage, cfg *
 		return nil, fmt.Errorf("relay restart: cache path %s is a directory", cacheFileName)
 	}
 
+	// The journal already opens with the original AcceptMessage, so the resumed
+	// I/O is appended to it and the upstream receives one continuous session.
+	j, err := openJournal(cacheFileName, os.O_APPEND|os.O_CREATE|os.O_WRONLY)
+	if err != nil {
+		return nil, fmt.Errorf("relay restart: %w", err)
+	}
+
 	ctx, cancel := context.WithCancel(ctx)
 	s := &Session{
-		logID:          restartMsg.GetLogId(),
-		config:         cfg,
-		resume:         true,
-		fromClientChan: make(chan *pb.ClientMessage, 1000),
-		cacheFileName:  cacheFileName,
-		ctx:            ctx,
-		cancel:         cancel,
-		onDone:         onDone,
+		logID:         restartMsg.GetLogId(),
+		config:        cfg,
+		journal:       j,
+		writeDone:     make(chan struct{}),
+		cacheFileName: cacheFileName,
+		ctx:           ctx,
+		cancel:        cancel,
+		onDone:        onDone,
 	}
 	// A resumed session's own accept was consumed by the ORIGINAL session, and
 	// handleRestart does not replay one. Any accept this session sees is
@@ -316,10 +332,9 @@ func (s *Session) run() {
 	}()
 	slog.Debug("Relay session runner started", "log_id", s.logID)
 
-	// Phase 1: Write all incoming messages to the local cache file.
-	sessionCompleted := s.writeMessagesToCache()
-
-	if !sessionCompleted {
+	// Phase 1: HandleClientMessage journals the messages itself. Wait until no
+	// more are coming, then make sure the journal is sealed.
+	if !s.waitForWritePhase() {
 		slog.Warn("Relay session ended without a final ExitMessage. The cached log will be flushed by the next server startup.", "log_id", s.logID)
 		return
 	}
@@ -399,63 +414,26 @@ func (s *Session) run() {
 	}
 }
 
-// writeMessagesToCache opens the cache file and writes all received messages until an ExitMessage.
-func (s *Session) writeMessagesToCache() (completed bool) {
-	// 0600: cache files carry raw sudo I/O, sometimes including passwords
-	// (the storage password filter is not applied to the relay write path).
-	file, err := os.OpenFile(s.cacheFileName, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0600)
-	if err != nil {
-		slog.Error("CRITICAL: could not open cache file. Relay data for this session will be lost.", "log_id", s.logID, "error", err)
-		return
-	}
-	defer func() {
-		// Sync surfaces fsync-time errors; Close surfaces flush errors that
-		// only manifest at close (e.g. NFS or disk-full). Drop neither — a
-		// cache file that fails to close cleanly is a data-loss signal.
-		if err := file.Sync(); err != nil {
-			slog.Error("Failed to fsync relay cache file", "log_id", s.logID, "error", err)
-		}
-		if err := file.Close(); err != nil {
-			slog.Error("Failed to close relay cache file", "log_id", s.logID, "error", err)
-		}
-	}()
-
-	// Write the essential AcceptMessage first to ensure the cache file is valid
-	// for flushing. On a resume (restart), the existing cache file already opens
-	// with the original AcceptMessage, so we append the resumed I/O directly and
-	// the upstream ultimately receives one continuous session.
-	if !s.resume {
-		if err := writeProtoMessage(file, &pb.ClientMessage{Type: &pb.ClientMessage_AcceptMsg{AcceptMsg: s.initialAcceptMsg}}); err != nil {
-			slog.Error("Failed to write initial accept message to cache", "log_id", s.logID, "error", err)
-			return
-		}
+// waitForWritePhase blocks until the session stops taking messages, seals the
+// journal and reports whether it holds the whole session, ExitMessage included.
+func (s *Session) waitForWritePhase() (completed bool) {
+	select {
+	case <-s.writeDone:
+	case <-s.ctx.Done():
+		slog.Info("Relay session write phase cancelled by context", "log_id", s.logID)
 	}
 
-	// Loop until the session context is cancelled (server shutdown), Close()
-	// closes fromClientChan, or an ExitMessage arrives. Close() guarantees
-	// that every admitted send has committed to the channel before close()
-	// fires, so the ok=false signal here implies "the buffer has been fully
-	// drained" — no messages are lost on disconnect races.
-	for {
-		select {
-		case msg, ok := <-s.fromClientChan:
-			if !ok {
-				// Channel closed by Close(); all buffered messages drained.
-				return false
-			}
-			if err := writeProtoMessage(file, msg); err != nil {
-				slog.Error("Failed to write message to relay cache, aborting write phase", "log_id", s.logID, "error", err)
-				return false
-			}
-			if _, ok := msg.Type.(*pb.ClientMessage_ExitMsg); ok {
-				slog.Debug("ExitMessage received and cached. Ending write phase.", "log_id", s.logID)
-				return true
-			}
-		case <-s.ctx.Done():
-			slog.Info("Relay session write phase cancelled by context", "log_id", s.logID)
-			return false
-		}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if err := s.journal.close(); err != nil {
+		slog.Error("Failed to seal relay journal", "log_id", s.logID, "error", err)
 	}
+	return s.completed
+}
+
+// endWrite wakes the runner: nothing more will be appended.
+func (s *Session) endWrite() {
+	s.writeDoneOnce.Do(func() { close(s.writeDone) })
 }
 
 func (s *Session) calculateBackoff(attempts int) time.Duration {
@@ -576,15 +554,18 @@ func (s *Session) LiveStats() sessions.LiveStats {
 	return stats
 }
 
+// HandleClientMessage appends msg to the journal before returning. A returned
+// commit_point covers only records that have been fsynced.
 func (s *Session) HandleClientMessage(msg *pb.ClientMessage) (*pb.ServerMessage, error) {
-	// RLock pairs with Close()'s Lock: while we hold this, Close cannot run
-	// to completion. Any send that admits past the closed check is therefore
-	// guaranteed to commit to the channel before close(fromClientChan) fires
-	// — the writer cannot miss it.
-	s.sendMu.RLock()
-	defer s.sendMu.RUnlock()
-	if s.closed.Load() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	switch {
+	case s.closed:
 		return nil, fmt.Errorf("relay session closed")
+	case s.completed:
+		return nil, fmt.Errorf("relay session already received its ExitMessage")
+	case s.ctx.Err() != nil:
+		return nil, fmt.Errorf("relay session cancelled: %w", s.ctx.Err())
 	}
 
 	s.msgCount.Add(1)
@@ -595,8 +576,8 @@ func (s *Session) HandleClientMessage(msg *pb.ClientMessage) (*pb.ServerMessage,
 	if _, ok := msg.Type.(*pb.ClientMessage_AcceptMsg); ok {
 		if s.initialAcceptSeen.CompareAndSwap(false, true) {
 			// The session's own accept, replayed here by handleAccept solely to
-			// produce the log_id the client is waiting on. The write phase caches
-			// it from initialAcceptMsg, so it must NOT be cached again.
+			// produce the log_id the client is waiting on. NewSession journalled it
+			// already, so it must NOT be cached again.
 			return &pb.ServerMessage{Type: &pb.ServerMessage_LogId{LogId: s.logID}}, nil
 		}
 		// Every later accept is a SUB-COMMAND accept and falls through to be
@@ -612,18 +593,8 @@ func (s *Session) HandleClientMessage(msg *pb.ClientMessage) (*pb.ServerMessage,
 		// Conformance: docs/logsrvd-reference/ RELAY-034.
 	}
 
-	// Use a timeout to prevent indefinite blocking. time.NewTimer+Stop
-	// avoids leaking a pending timer for up to 5s on the common path where
-	// the send wins immediately (time.After cannot be stopped).
-	timer := time.NewTimer(5 * time.Second)
-	defer timer.Stop()
-	select {
-	case s.fromClientChan <- msg:
-	case <-timer.C:
-		slog.Warn("Relay session message channel timeout", "log_id", s.logID)
-		return nil, fmt.Errorf("relay session message channel timeout")
-	case <-s.ctx.Done():
-		return nil, fmt.Errorf("relay session cancelled")
+	if err := s.journal.append(msg); err != nil {
+		return nil, s.journalFailed(err)
 	}
 
 	// Generate local commit points for the downstream client so it can complete
@@ -631,55 +602,64 @@ func (s *Session) HandleClientMessage(msg *pb.ClientMessage) (*pb.ServerMessage,
 	// upstream. The cumulative clock is advanced by EVERY delay-bearing event
 	// (I/O, winsize, suspend) — one counter, mirroring C's closure->elapsed_time —
 	// because the client compares the final commit_point against its own global
-	// elapsed time. Lock protects cumulativeDelay and lastCommitTime which are
-	// also read by the run() goroutine's context (indirectly via Close/wg.Wait).
-	streamName, _ := extractIoDelay(msg)
+	// elapsed time.
 	if delay := messageDelay(msg); delay != nil {
-		s.mu.Lock()
 		s.cumulativeDelay += durationFromTimeSpec(delay)
-		// Throttled periodic commit on I/O events (matches C's ACK_FREQUENCY).
-		// winsize/suspend advance the clock but do not themselves emit a commit.
-		if streamName != "" && time.Since(s.lastCommitTime) >= commitPointInterval {
-			s.lastCommitTime = time.Now()
-			cp := s.cumulativeDelay
-			s.mu.Unlock()
-			return commitPointMsg(cp), nil
-		}
-		s.mu.Unlock()
 	}
 
 	// Unconditional FINAL commit on Exit (matches C handle_exit). Exit carries no
-	// delay so it is handled outside the accumulation block above; without this
-	// the stock client stalls in CLOSING until log_server_timeout (default 30s).
+	// delay; without this the stock client stalls in CLOSING until
+	// log_server_timeout (default 30s).
 	if isExitMessage(msg) {
-		s.mu.Lock()
-		cp := s.cumulativeDelay
-		s.mu.Unlock()
-		return commitPointMsg(cp), nil
+		// The record is in the journal, so the session is complete and gets
+		// forwarded even if sealing fails; only the acknowledgement is withheld.
+		s.completed = true
+		err := s.journal.close()
+		s.endWrite()
+		if err != nil {
+			return nil, s.journalFailed(err)
+		}
+		return commitPointMsg(s.cumulativeDelay), nil
+	}
+
+	// Throttled periodic commit on I/O events (matches C's ACK_FREQUENCY).
+	// winsize/suspend advance the clock but do not themselves emit a commit.
+	if streamName, _ := extractIoDelay(msg); streamName != "" && time.Since(s.lastCommitTime) >= commitPointInterval {
+		if err := s.journal.sync(); err != nil {
+			return nil, s.journalFailed(err)
+		}
+		s.lastCommitTime = time.Now()
+		return commitPointMsg(s.cumulativeDelay), nil
 	}
 
 	return nil, nil
 }
 
+// journalFailed reports a journal failure, which ends the session: what was
+// acknowledged stays on disk and nothing further is accepted.
+func (s *Session) journalFailed(err error) error {
+	slog.Error("CRITICAL: relay journal failed; refusing further messages for this session",
+		"log_id", s.logID, "file", s.cacheFileName, "error", err)
+	return fmt.Errorf("relay journal failed: %w", err)
+}
+
 // Close is called by the connection handler when the client disconnects. It
-// signals the write-phase loop that no more messages will arrive and then
-// returns immediately; durable upstream flushing continues in the background.
-// Server shutdown propagates via the parent context. Safe to call multiple times.
-//
-// Acquiring sendMu exclusively waits for any HandleClientMessage call already
-// inside its critical section to finish its channel send. After we set
-// closed=true and close the channel, no new sender can pass the closed check
-// and any committed buffered message will be drained by the writer's
-// ok-from-receive loop. This is the synchronization Codex's adversarial
-// review identified as missing.
+// syncs and closes the journal, returning any error, then returns without
+// waiting for the upstream flush, which continues in the background. Server
+// shutdown propagates via the parent context. Safe to call multiple times;
+// later calls return the same error.
 func (s *Session) Close() error {
-	s.closeOnce.Do(func() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if !s.closed {
 		slog.Info("Client connection closed. Relay session writer will now complete.", "log_id", s.logID)
-		s.sendMu.Lock()
-		s.closed.Store(true)
-		close(s.fromClientChan)
-		s.sendMu.Unlock()
-	})
+		s.closed = true
+	}
+	err := s.journal.close()
+	s.endWrite()
+	if err != nil {
+		return fmt.Errorf("close relay session %s: %w", s.logID, err)
+	}
 	return nil
 }
 
