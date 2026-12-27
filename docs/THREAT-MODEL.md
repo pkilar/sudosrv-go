@@ -240,7 +240,7 @@ later change in this series closes the rest, or the row says what remains.
 |---|---|---|---|---|---|---|
 | SRV-1 | E | A TLS-only configuration keeps the default plaintext listener on `127.0.0.1:30343`, so local users bypass `tls_check_peer` | A4 | **High** | Fixed | `internal/config/config.go:384, 621-635`; `internal/server/listeners.go:38-43` |
 | SRV-2 | E | SIGHUP compares TLS file *paths* only: a replaced CA bundle is not re-read, so a removed CA stays trusted and a new one is refused | holder of a cert from the old CA | **High** | Partly fixed | `internal/server/tlsparams.go:98-102` |
-| SRV-3 | E | A reload that fails late is partly applied: TLS parameters and log level are already swapped, so `tls_check_peer` can be off while the log says the previous configuration was kept | A7 | Medium | Open · PoC | `server.go:402-461` |
+| SRV-3 | E | A reload that fails late is partly applied: TLS parameters and log level are already swapped, so `tls_check_peer` can be off while the log says the previous configuration was kept | A7 | Medium | Partly fixed | `server.go:402-461` |
 | SRV-4 | D | The accept loop of a listener removed by reload spins forever on `net.ErrClosed` (about 864,000 error lines a day) | A7 | Medium | Open · PoC | `server.go:241-258` |
 | SRV-5 | E | `tls_check_peer` with no CA bundle accepts any publicly issued client certificate; the cipher allow-list admits CBC-SHA1 suites | A1 | Low | Open (C parity `TLS-007`) | `internal/server/capool.go:29-31`; `config.go:53-84` |
 | SRV-6 | D | A signal channel of capacity 1 can drop SIGTERM behind a queued SIGHUP; SIGHUP before `Start()` finishes kills the process | A7 | Low | Open · reasoned | `server.go:311-312` |

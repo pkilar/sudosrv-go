@@ -48,7 +48,7 @@ func newTLSConfigProvider(cfg *config.Config) (*tlsConfigProvider, error) {
 	if err != nil {
 		return nil, err
 	}
-	p.current.Store(tc)
+	p.use(tc)
 	return p, nil
 }
 
@@ -68,22 +68,24 @@ func (p *tlsConfigProvider) listenerConfig() *tls.Config {
 	}
 }
 
-// update rebuilds the configuration from cfg and from the files it names, and
-// swaps it in for the next handshake. Established connections keep the one they
-// handshook with. The previous configuration stays in force if the new one
-// cannot be built -- the same "keep running on a bad apply" rule C follows
-// (logsrvd/logsrvd.c:1879-1890).
+// use puts tc in force from the next handshake on. Established connections keep
+// the one they handshook with.
 //
 // Session tickets issued before the swap stay decryptable, but crypto/tls
 // checks a resumed client chain against the new ClientCAs, so removing a CA
 // also stops resumption under it.
-func (p *tlsConfigProvider) update(cfg *config.Config) error {
-	tc, err := buildTLSConfig(cfg)
-	if err != nil {
-		return err
-	}
+func (p *tlsConfigProvider) use(tc *tls.Config) {
 	p.current.Store(tc)
-	return nil
+}
+
+// logClientAuth records which trust anchors client certificates are checked
+// against. It is called where a configuration takes effect, not where it is
+// built, so that a rejected reload announces nothing.
+func logClientAuth(cfg *config.Config) {
+	if cfg.Server.TLSCheckPeer {
+		slog.Info("Client certificate authentication enabled",
+			"ca_bundle", cmpOrSystem(cfg.Server.TLSCACertFile))
+	}
 }
 
 // buildTLSConfig assembles the listener's TLS configuration from [server].
@@ -129,8 +131,6 @@ func buildTLSConfig(cfg *config.Config) (*tls.Config, error) {
 		}
 		tlsConfig.ClientAuth = tls.RequireAndVerifyClientCert
 		tlsConfig.ClientCAs = pool
-		slog.Info("Client certificate authentication enabled",
-			"ca_bundle", cmpOrSystem(cfg.Server.TLSCACertFile))
 	}
 	return tlsConfig, nil
 }

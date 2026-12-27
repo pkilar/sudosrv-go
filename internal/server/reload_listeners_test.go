@@ -201,9 +201,9 @@ func TestReload_SwapsTLSParametersWithoutRebinding(t *testing.T) {
 	configPath := filepath.Join(dir, "config.yaml")
 	writeTLSConfig := func(checkPeer bool) {
 		t.Helper()
-		// listen_address is pinned empty: the shipped default is 127.0.0.1:30343,
-		// and leaving it implicit would bind a second, plaintext listener and make
-		// listeners[0] the wrong socket.
+		// Only the TLS listener is wanted, so that listeners[0] is it. The empty
+		// listen_address says so; leaving the key out would mean the same, as
+		// naming either address keeps the default plaintext listener closed.
 		body := fmt.Sprintf("server:\n  mode: \"local\"\n  listen_address: \"\"\n  listen_address_tls: %q\n"+
 			"  tls_cert_file: %q\n  tls_key_file: %q\n  tls_cacert_file: %q\n  tls_check_peer: %t\n"+
 			"local_storage:\n  log_directory: %q\n",

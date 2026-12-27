@@ -257,10 +257,13 @@ is refused from the next handshake on, including by clients trying to resume an 
 TLS session. Connections that are already open are not dropped, even if their
 certificate is no longer trusted; restart the daemon to close them.
 
-If any of those files cannot be read or parsed, the reload is rejected, the error is
-logged and the previous TLS settings stay in force. Replace a bundle atomically (write a
-new file, then rename it into place): a bundle cut short after its first certificate
-still parses.
+A reload is all or nothing. If anything in it fails (the file does not load or validate,
+a TLS file cannot be read or parsed, the event log cannot be opened, a new listen
+address cannot be bound, the log level is unknown), the reload is rejected, the error is
+logged and the whole previous configuration stays in force: listeners, TLS settings,
+event log and log level. A logfile named by a rejected configuration may already have
+been created, empty. Replace a CA bundle atomically (write a new file, then rename it
+into place): a bundle cut short after its first certificate still parses.
 
 (A certificate and key renewed in place are also picked up without a signal, at the next
 handshake. The CA bundle is read at startup and on SIGHUP only.)
