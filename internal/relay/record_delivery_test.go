@@ -269,20 +269,60 @@ func TestRecordThatCannotBeSyncedIsReportedAndStillSent(t *testing.T) {
 	requireGone(t, path, path+FailedSuffix)
 }
 
-func TestRequireUpstreamRefusesRecordBeforeWritingIt(t *testing.T) {
+// The sender is refused, but what it reported has happened: the journal stays
+// until the upstream has it. A shutdown while the upstream is being probed must
+// find it already written.
+func TestRequireUpstreamRefusesRecordButKeepsIt(t *testing.T) {
 	for name, msg := range records() {
-		t.Run(name, func(t *testing.T) {
-			dir := filepath.Join(t.TempDir(), "cache")
-			cfg := recordConfig(freeAddrNoListener(t), dir, -1)
-			cfg.RequireUpstream = true
+		for _, when := range []string{"upstream down", "shutting down"} {
+			t.Run(name+"/"+when, func(t *testing.T) {
+				dir := filepath.Join(t.TempDir(), "cache")
+				cfg := recordConfig(freeAddrNoListener(t), dir, -1)
+				cfg.RequireUpstream = true
+				ctx, shutdown := context.WithCancel(t.Context())
+				defer shutdown()
+				if when == "shutting down" {
+					shutdown()
+				}
 
-			s, err := ForwardRecord(t.Context(), uuid.NewV4(), msg, cfg)
+				s, err := ForwardRecord(ctx, uuid.NewV4(), msg, cfg)
 
-			if s != nil || !errors.Is(err, ErrUpstreamUnreachable) {
-				t.Errorf("got (%v, %v), want ErrUpstreamUnreachable", s, err)
-			}
-			requireGone(t, dir)
-		})
+				if s == nil || !errors.Is(err, ErrUpstreamUnreachable) {
+					t.Fatalf("got (%v, %v), want a session and ErrUpstreamUnreachable", s, err)
+				}
+				shutdown()
+				s.Wait()
+				if kept := wholeRecords(t, s.cacheFileName); len(kept) != 1 || !proto.Equal(kept[0], msg) {
+					t.Fatalf("journal holds %v, want %v", kept, msg)
+				}
+
+				got := make(chan []*pb.ClientMessage, 4)
+				up := recordConfig(startExchangeUpstream(t, nil, collect(got)), dir, -1)
+				up.RequireUpstream = true
+				if err := RecoverOrphans(t.Context(), up); err != nil {
+					t.Fatalf("RecoverOrphans: %v", err)
+				}
+				requireDeliveredOnce(t, got, msg)
+				requireGone(t, s.cacheFileName, s.cacheFileName+FlushingSuffix)
+			})
+		}
+	}
+}
+
+// A record that cannot be journalled is an error of its own, not a refusal that
+// implies it was kept.
+func TestRequireUpstreamReportsAJournalThatCannotBeWritten(t *testing.T) {
+	notADirectory := filepath.Join(t.TempDir(), "cache")
+	if err := os.WriteFile(notADirectory, nil, 0o600); err != nil {
+		t.Fatalf("WriteFile: %v", err)
+	}
+	cfg := recordConfig(freeAddrNoListener(t), notADirectory, -1)
+	cfg.RequireUpstream = true
+
+	s, err := ForwardRecord(t.Context(), uuid.NewV4(), rejectRecord(), cfg)
+
+	if s != nil || err == nil || errors.Is(err, ErrUpstreamUnreachable) {
+		t.Errorf("got (%v, %v), want a journal error", s, err)
 	}
 }
 

@@ -33,7 +33,12 @@ type capturingUpstream struct {
 
 func startCapturingUpstream(t *testing.T) *capturingUpstream {
 	t.Helper()
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	return startCapturingUpstreamAt(t, "127.0.0.1:0")
+}
+
+func startCapturingUpstreamAt(t *testing.T, addr string) *capturingUpstream {
+	t.Helper()
+	ln, err := net.Listen("tcp", addr)
 	if err != nil {
 		t.Fatalf("listen: %v", err)
 	}
@@ -119,12 +124,16 @@ func deadUpstream(t *testing.T) string {
 	return addr
 }
 
-// standaloneRecords are the messages that are a whole exchange by themselves,
-// each with the error a client gets when it cannot be stored.
-func standaloneRecords() map[string]struct {
-	msg       *pb.ClientMessage
-	storeFail string
-} {
+// standaloneRecord is a message that is a whole exchange by itself, with the
+// error a client gets when it cannot be stored.
+type standaloneRecord struct {
+	msg             *pb.ClientMessage
+	storeFail       string
+	requireUpstream bool
+}
+
+// standaloneRecords are the records of each kind.
+func standaloneRecords() map[string]standaloneRecord {
 	info := []*pb.InfoMessage{
 		strInfo("submituser", "mallory"),
 		strInfo("submithost", "web1"),
@@ -132,11 +141,7 @@ func standaloneRecords() map[string]struct {
 		strInfo("command", "/bin/sh"),
 		listInfo("runargv", "sh", "-c", "id\n"),
 	}
-	type record = struct {
-		msg       *pb.ClientMessage
-		storeFail string
-	}
-	return map[string]record{
+	return map[string]standaloneRecord{
 		"reject": {
 			msg: &pb.ClientMessage{Type: &pb.ClientMessage_RejectMsg{RejectMsg: &pb.RejectMessage{
 				SubmitTime: &pb.TimeSpec{TvSec: 1700000000, TvNsec: 5},
@@ -315,7 +320,12 @@ func TestRelayJournalsRecordBeforeReturningWithUpstreamDown(t *testing.T) {
 }
 
 func TestRelayTellsClientWhenRecordCannotBeJournalled(t *testing.T) {
+	cases := standaloneRecords()
 	for name, record := range standaloneRecords() {
+		record.requireUpstream = true
+		cases[name+" with require_upstream"] = record
+	}
+	for name, record := range cases {
 		t.Run(name, func(t *testing.T) {
 			blocker := filepath.Join(t.TempDir(), "file")
 			if err := os.WriteFile(blocker, nil, 0o600); err != nil {
@@ -323,7 +333,9 @@ func TestRelayTellsClientWhenRecordCannotBeJournalled(t *testing.T) {
 			}
 			events := eventRecordsToFile(t)
 			failures := metrics.Global.GetMessageErrors()
-			lh := startHandler(t, relayRecordConfig(deadUpstream(t), filepath.Join(blocker, "cache")), nil)
+			cfg := relayRecordConfig(deadUpstream(t), filepath.Join(blocker, "cache"))
+			cfg.Relay.RequireUpstream = record.requireUpstream
+			lh := startHandler(t, cfg, nil)
 
 			lh.send(t, record.msg)
 
@@ -343,11 +355,12 @@ func TestRelayTellsClientWhenRecordCannotBeJournalled(t *testing.T) {
 	}
 }
 
-func TestRelayRequireUpstreamRefusesRecordsWhenUpstreamIsDown(t *testing.T) {
+func TestRelayRequireUpstreamRefusesRecordsButStillDeliversThem(t *testing.T) {
 	for name, record := range standaloneRecords() {
 		t.Run(name, func(t *testing.T) {
 			cache := t.TempDir()
-			cfg := relayRecordConfig(deadUpstream(t), cache)
+			addr := deadUpstream(t)
+			cfg := relayRecordConfig(addr, cache)
 			cfg.Relay.RequireUpstream = true
 			lh := startHandler(t, cfg, nil)
 
@@ -358,8 +371,17 @@ func TestRelayRequireUpstreamRefusesRecordsWhenUpstreamIsDown(t *testing.T) {
 				t.Errorf("client was told %q, want %q", got, want)
 			}
 			lh.expectClosed(t)
-			if names := cacheEntries(t, cache); len(names) != 0 {
-				t.Errorf("cache directory holds %v, want nothing", names)
+			// Delivery renames the journal while it tries; only the count is
+			// stable until the upstream is there.
+			if names := cacheEntries(t, cache); len(names) != 1 {
+				t.Errorf("cache directory holds %v, want one journal", names)
+			}
+
+			up := startCapturingUpstreamAt(t, addr)
+			requireOnly(t, up.only(t), record.msg)
+			waitForEmptyCache(t, cache)
+			if n := len(up.sessions); n != 0 {
+				t.Errorf("the upstream got %d further exchanges", n)
 			}
 		})
 	}

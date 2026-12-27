@@ -401,9 +401,11 @@ connection is closed; the event log gets an alert for it, not an accept. Use it
 where policy requires an auditable path to exist before privileged execution, and
 accept the consequence: while the upstream is down, sudo is down.
 
-The same check applies to a reject and to an alert outside a session. While the
-upstream is down the client is sent the same error and nothing is journalled, so
-the record stays in this server's event log and never reaches the upstream.
+While the upstream is down, a reject or an alert outside a session is answered
+with the same error, but it is journalled first and delivered when the upstream
+returns: it reports something that has already happened. A client that sends it
+again afterwards gives the upstream a second copy. If it cannot be journalled,
+the client is told that it was not logged instead.
 
 This mirrors the choice `sudo_logsrvd` makes with `store_first` — its default
 relay streams upstream and refuses the command when the relay list is exhausted;

@@ -229,19 +229,33 @@ func openSession(ctx context.Context, sessionUUID uuid.UUID, first *pb.ClientMes
 	}
 	// Fail-closed check, before anything is created on disk: if the operator
 	// requires an auditable path to exist, prove one does before letting the
-	// command run. Full connect (including TLS) rather than a bare TCP dial, so
-	// a broken certificate or a wrong port is caught here too.
-	// Conformance: docs/logsrvd-reference/ RELAY-010.
+	// command run.
 	if cfg.RequireUpstream {
-		probe, err := connectToUpstream(ctx, cfg)
-		if err != nil {
+		if err := probeUpstream(ctx, cfg); err != nil {
 			slog.Error("Refusing session: require_upstream is set and the upstream is unreachable",
 				"upstream", cfg.UpstreamHost, "error", err)
-			return nil, fmt.Errorf("%w: %w", ErrUpstreamUnreachable, err)
+			return nil, err
 		}
-		_ = probe.Close()
 	}
+	return createSession(ctx, sessionUUID, first, cfg, onDone)
+}
 
+// probeUpstream reports, with an error matching ErrUpstreamUnreachable, that no
+// exchange with the upstream can be opened now. It is a full connect (including
+// TLS) rather than a bare TCP dial, so a broken certificate or a wrong port is
+// caught too.
+// Conformance: docs/logsrvd-reference/ RELAY-010.
+func probeUpstream(ctx context.Context, cfg *config.RelayConfig) error {
+	probe, err := connectToUpstream(ctx, cfg)
+	if err != nil {
+		return fmt.Errorf("%w: %w", ErrUpstreamUnreachable, err)
+	}
+	_ = probe.Close()
+	return nil
+}
+
+// createSession journals first, which the caller has validated.
+func createSession(ctx context.Context, sessionUUID uuid.UUID, first *pb.ClientMessage, cfg *config.RelayConfig, onDone func()) (*Session, error) {
 	// 0700: cache files and the directory carry raw sudo I/O (keystrokes,
 	// command output, sometimes passwords — the storage password filter
 	// does not apply to the relay cache writer). Group/other must not read.
