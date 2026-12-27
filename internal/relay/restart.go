@@ -7,6 +7,8 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
+	"os"
 	pb "sudosrv/pkg/sudosrv_proto"
 	"time"
 )
@@ -25,32 +27,88 @@ func checkResumePoint(rp *pb.TimeSpec) error {
 	return nil
 }
 
-// checkResumable reads a journal and refuses to resume it if it is complete or
-// if resume_point is beyond the elapsed time it holds. A truncated last record
-// ends the scan; any other damage refuses the restart, since neither property
-// can then be established.
-func checkResumable(journal io.Reader, resumePoint *pb.TimeSpec) error {
-	r := bufio.NewReader(journal)
-	var elapsed time.Duration
+// byteCounter counts what has been read from r.
+type byteCounter struct {
+	r io.Reader
+	n int64
+}
+
+func (c *byteCounter) Read(p []byte) (int, error) {
+	n, err := c.r.Read(p)
+	c.n += int64(n)
+	return n, err
+}
+
+// checkResumable reads a journal and refuses to resume it unless it holds an
+// I/O session that is not complete and reaches resume_point. It returns the
+// length of the journal's whole records. A torn last record ends the scan and is
+// not counted; any other damage refuses the restart, since none of this can then
+// be established.
+func checkResumable(journal io.Reader, resumePoint *pb.TimeSpec) (int64, error) {
+	r := &byteCounter{r: bufio.NewReader(journal)}
+	var (
+		end       int64
+		records   int
+		eventOnly bool
+		elapsed   time.Duration
+	)
 	for {
 		msg, err := readProtoMessage(r)
 		if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
 			break
 		}
 		if err != nil {
-			return fmt.Errorf("read cached session: %w", err)
+			return 0, fmt.Errorf("read cached session: %w", err)
+		}
+		if records == 0 {
+			accept := msg.GetAcceptMsg()
+			if accept == nil {
+				return 0, errors.New("cached session does not begin with an AcceptMessage")
+			}
+			eventOnly = !accept.GetExpectIobufs()
 		}
 		if isExitMessage(msg) {
-			return errors.New("cached session is complete and cannot be resumed")
+			return 0, errors.New("cached session is complete and cannot be resumed")
 		}
 		elapsed += durationFromTimeSpec(messageDelay(msg))
+		records++
+		end = r.n
+	}
+	if records == 0 {
+		return 0, errors.New("cached session holds no whole record")
+	}
+	// No I/O was ever expected of it, so there is nothing to resume.
+	if eventOnly {
+		return 0, errors.New("cached session is event-only and cannot be resumed")
 	}
 
 	// Seconds are compared first: converting a huge value to a Duration would
 	// overflow.
 	if resumePoint.GetTvSec() > int64(elapsed/time.Second) || durationFromTimeSpec(resumePoint) > elapsed {
-		return fmt.Errorf("resume_point %d.%09ds is beyond the %v the cached session holds",
+		return 0, fmt.Errorf("resume_point %d.%09ds is beyond the %v the cached session holds",
 			resumePoint.GetTvSec(), resumePoint.GetTvNsec(), elapsed)
 	}
+	return end, nil
+}
+
+// dropTornTail cuts a journal back to end, the length of its whole records.
+// Anything appended behind a torn record would be read as that record's
+// payload, so the journal could never be parsed or delivered again.
+func dropTornTail(journal *os.File, end int64, logID string) error {
+	info, err := journal.Stat()
+	if err != nil {
+		return fmt.Errorf("stat cached session: %w", err)
+	}
+	if info.Size() == end {
+		return nil
+	}
+	if err := journal.Truncate(end); err != nil {
+		return fmt.Errorf("drop torn record from cached session: %w", err)
+	}
+	if err := journal.Sync(); err != nil {
+		return fmt.Errorf("fsync truncated cached session: %w", err)
+	}
+	slog.Warn("Dropped a torn record from the end of a relay journal",
+		"log_id", logID, "file", journal.Name(), "bytes_dropped", info.Size()-end)
 	return nil
 }

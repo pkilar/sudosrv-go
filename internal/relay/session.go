@@ -48,10 +48,11 @@ const (
 	// with the state still RUNNING, which is neither FINISHED nor CONNECTING, so
 	// the file is neither unlinked nor re-queued). Conformance: RELAY-049.
 	RejectedSuffix = ".rejected"
-	// IncompleteSuffix marks a journal that was transmitted in full but can never
-	// be acknowledged, because it holds an I/O session with no ExitMessage -- a
-	// client that died mid-session, or a cache file truncated by a crash. No
-	// commit point is coming for it however many times it is replayed.
+	// IncompleteSuffix marks a journal whose whole records were transmitted but
+	// which must not be retired: it holds an I/O session with no ExitMessage, so
+	// no commit point is coming for it however many times it is replayed (a
+	// client that died mid-session), or it ends in a torn record, so it was not
+	// read to its end.
 	//
 	// It is kept rather than removed so the bytes stay recoverable, and renamed
 	// rather than retried so a session that cannot complete does not replay
@@ -269,8 +270,11 @@ func NewSession(ctx context.Context, sessionUUID uuid.UUID, acceptMsg *pb.Accept
 // The restart is refused while anything owns the journal (the original session,
 // a flush, orphan recovery, or another daemon), when there is no journal (it was
 // delivered or parked, or the log_id is unknown; one is never created), when the
-// journal already holds the ExitMessage, and when resume_point is malformed or
-// beyond the elapsed time the journal holds.
+// journal is event-only or already holds the ExitMessage, and when resume_point
+// is malformed or beyond the elapsed time the journal holds.
+//
+// A record torn by a crash at the end of the journal is cut off before anything
+// is appended, and the client's resume_point decides what it sends again.
 //
 // resume_point is otherwise advisory: any I/O cached past it (cached but not yet
 // flushed, then re-sent by the client) is appended, so the overlap region can
@@ -300,8 +304,13 @@ func NewRestartSession(ctx context.Context, restartMsg *pb.RestartMessage, cfg *
 
 	// The journal already opens with the original AcceptMessage, so the resumed
 	// I/O is appended to it and the upstream receives one continuous session.
+	// A torn record is dropped only once nothing else refuses the restart.
 	var j *journal
-	if err = checkResumable(claim.file, resumePoint); err == nil {
+	end, err := checkResumable(claim.file, resumePoint)
+	if err == nil {
+		err = dropTornTail(claim.file, end, restartMsg.GetLogId())
+	}
+	if err == nil {
 		j, err = openJournal(cacheFileName, os.O_APPEND|os.O_WRONLY)
 	}
 	if err != nil {
@@ -1007,7 +1016,7 @@ func flushFile(ctx context.Context, proc protocol.Processor, filePath string, cf
 		// points. It is what tells the final commit point apart from the interim
 		// ones emitted during the replay.
 		elapsed    time.Duration
-		incomplete bool // cache file was truncated; no Exit will ever be sent
+		incomplete bool // cache file ends in a torn record
 	)
 
 	for {
@@ -1017,8 +1026,8 @@ func flushFile(ctx context.Context, proc protocol.Processor, filePath string, cf
 		}
 		if errors.Is(readErr, io.ErrUnexpectedEOF) {
 			// Truncated tail (e.g. crash mid-write). Everything we could parse has
-			// been sent; there is no Exit and therefore no commit point coming.
-			// Stop here rather than looping forever on corrupt trailing bytes.
+			// been sent. Stop here rather than looping forever on the torn
+			// bytes; the file is parked, not retired.
 			slog.Warn("Cache file has truncated trailing record; flushing what was read",
 				"path", filePath, "error", readErr)
 			incomplete = true
@@ -1084,12 +1093,13 @@ func flushFile(ctx context.Context, proc protocol.Processor, filePath string, cf
 		deadLetter(filePath, IncompleteSuffix, reason)
 		return nil
 
-	case incomplete:
-		// Event-only session with a truncated tail. C sends no acknowledgement
-		// for these at all, so the write IS the completion and there is nothing
-		// further to wait for; only the truncated remainder is lost.
-		slog.Warn("Retiring a truncated event-only cache file; the records that parsed were sent",
-			"path", filePath)
+	}
+
+	// A journal is retired only if it parsed to its end. Behind the records
+	// that were sent this one holds bytes nothing has read, so it is kept.
+	if incomplete {
+		deadLetter(filePath, IncompleteSuffix, "cache file ends in a torn record; the whole records before it were sent")
+		return nil
 	}
 
 	retireCacheFile(filePath)

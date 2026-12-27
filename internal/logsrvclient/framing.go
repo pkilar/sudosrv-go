@@ -4,6 +4,7 @@ package logsrvclient
 
 import (
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"io"
 	"sudosrv/internal/protocol"
@@ -39,6 +40,10 @@ func WriteMessage(w io.Writer, msg *pb.ClientMessage) error {
 // ReadMessage reads a single length-prefixed ClientMessage written by
 // WriteMessage. The size ceiling is enforced on the way in as well as out, so a
 // corrupt or truncated journal cannot make the reader allocate arbitrarily.
+//
+// io.EOF means the input ended exactly on a record boundary. An input that ends
+// anywhere inside a record, directly after its length prefix included, yields
+// io.ErrUnexpectedEOF: callers retire a journal on the former.
 func ReadMessage(r io.Reader) (*pb.ClientMessage, error) {
 	lenBuf := make([]byte, 4)
 	if _, err := io.ReadFull(r, lenBuf); err != nil {
@@ -50,6 +55,11 @@ func ReadMessage(r io.Reader) (*pb.ClientMessage, error) {
 	}
 	data := make([]byte, msgLen)
 	if _, err := io.ReadFull(r, data); err != nil {
+		// ReadFull reports a bare EOF when none of the payload is there, but
+		// the prefix was, so this is not a record boundary.
+		if errors.Is(err, io.EOF) {
+			err = io.ErrUnexpectedEOF
+		}
 		return nil, err
 	}
 	msg := &pb.ClientMessage{}

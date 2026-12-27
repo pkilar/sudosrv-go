@@ -312,9 +312,21 @@ journal
 - still has an owner: the old connection, which the server keeps until it
   notices it is gone, a flush in progress, or another daemon;
 - does not exist (it was delivered or parked, or the `log_id` is unknown);
+- is event-only, so there was never I/O to resume;
 - already holds the `ExitMessage`, or cannot be parsed;
 - is asked to resume at a `resume_point` that is missing, malformed, or beyond
   the elapsed time it holds.
+
+A crash or a full disk can leave the last record of a journal torn. A restart
+cuts it off before appending and logs how many bytes it dropped at `WARN`; the
+client resends from its `resume_point`.
+
+A journal is deleted only once it has been read to its end and delivered. One
+that cannot get that far is renamed and kept, and nothing retries or removes it:
+
+- `*.log.incomplete`: an I/O session with no `ExitMessage`, or a journal ending
+  in a torn record. The whole records in it were sent upstream.
+- `*.log.rejected`: the upstream answered with an error or abort.
 
 A panic while a journal is being forwarded does not stop the server. It is
 logged at `ERROR` with its stack, that journal stays in the cache directory, and
