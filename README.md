@@ -351,15 +351,17 @@ journal
 - is asked to resume at a `resume_point` that is missing, malformed, or beyond
   the elapsed time it holds.
 
-A crash or a full disk can leave the last record of a journal torn. A restart
-cuts it off before appending and logs how many bytes it dropped at `WARN`; the
-client resends from its `resume_point`.
+A crash or a full disk can leave the last record of a journal torn, or a run of
+zero bytes where blocks were never written. A restart cuts that off before
+appending and logs how many bytes it dropped at `WARN`; the client resends from
+its `resume_point`. Damage with other data behind it is left alone: the restart
+is refused, and delivery sends what precedes it and keeps the file.
 
 A journal is deleted only once it has been read to its end and delivered. One
 that cannot get that far is renamed and kept, and nothing retries or removes it:
 
-- `*.log.incomplete`: an I/O session with no `ExitMessage`, or a journal ending
-  in a torn record. The whole records in it were sent upstream.
+- `*.log.incomplete`: an I/O session with no `ExitMessage`, or a journal with a
+  torn or empty record. The records before the damage were sent upstream.
 - `*.log.rejected`: the upstream answered with an error or abort.
 - `*.log.failed`: a write or fsync of the journal of an unfinished session
   failed on the relay (a full or failing disk). Acknowledged records may not be

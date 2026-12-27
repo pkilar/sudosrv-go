@@ -51,8 +51,8 @@ const (
 	// IncompleteSuffix marks a journal whose whole records were transmitted but
 	// which must not be retired: it holds an I/O session with no ExitMessage, so
 	// no commit point is coming for it however many times it is replayed (a
-	// client that died mid-session), or it ends in a torn record, so it was not
-	// read to its end.
+	// client that died mid-session), or it holds a torn or empty record, so it
+	// was not read to its end.
 	//
 	// It is kept rather than removed so the bytes stay recoverable, and renamed
 	// rather than retried so a session that cannot complete does not replay
@@ -279,8 +279,9 @@ func NewSession(ctx context.Context, sessionUUID uuid.UUID, acceptMsg *pb.Accept
 // already holds the ExitMessage, and when resume_point is malformed or beyond
 // the elapsed time the journal holds.
 //
-// A record torn by a crash at the end of the journal is cut off before anything
-// is appended, and the client's resume_point decides what it sends again.
+// A record torn by a crash at the end of the journal, or a run of zeros left
+// there, is cut off before anything is appended, and the client's resume_point
+// decides what it sends again.
 //
 // resume_point is otherwise advisory: any I/O cached past it (cached but not yet
 // flushed, then re-sent by the client) is appended, so the overlap region can
@@ -668,6 +669,9 @@ func (s *Session) HandleClientMessage(msg *pb.ClientMessage) (*pb.ServerMessage,
 	}
 
 	if err := s.journal.append(msg); err != nil {
+		if errors.Is(err, errNoMessage) {
+			return nil, err // refused, and the journal is as it was
+		}
 		return nil, s.journalFailed(err)
 	}
 
@@ -1063,11 +1067,11 @@ func flushFile(ctx context.Context, proc protocol.Processor, filePath string, cf
 		if errors.Is(readErr, io.EOF) {
 			break
 		}
-		if errors.Is(readErr, io.ErrUnexpectedEOF) {
-			// Truncated tail (e.g. crash mid-write). Everything we could parse has
-			// been sent. Stop here rather than looping forever on the torn
-			// bytes; the file is parked, not retired.
-			slog.Warn("Cache file has truncated trailing record; flushing what was read",
+		if errors.Is(readErr, io.ErrUnexpectedEOF) || errors.Is(readErr, errNoMessage) {
+			// A torn or zero-filled tail (e.g. crash mid-write). Everything before
+			// it has been sent. Stop here rather than looping forever on the
+			// damage; the file is parked, not retired.
+			slog.Warn("Cache file has a damaged record; flushing what was read before it",
 				"path", filePath, "error", readErr)
 			incomplete = true
 			break
@@ -1113,7 +1117,7 @@ func flushFile(ctx context.Context, proc protocol.Processor, filePath string, cf
 
 	case expectAck:
 		// An I/O session whose journal holds no ExitMessage: the client died
-		// mid-session, or `incomplete` says the tail was truncated by a crash.
+		// mid-session, or `incomplete` says the tail was damaged by a crash.
 		// The upstream is still waiting for more of a session that has no more,
 		// so no commit point is coming -- not on this attempt and not on any
 		// future one.
@@ -1127,7 +1131,7 @@ func flushFile(ctx context.Context, proc protocol.Processor, filePath string, cf
 		// Conformance: docs/logsrvd-reference/ RELAY-042.
 		reason := "I/O session journal has no ExitMessage, so the upstream can never acknowledge it"
 		if incomplete {
-			reason = "cache file was truncated, so the session has no ExitMessage and can never be acknowledged"
+			reason = "cache file is damaged, so the session has no ExitMessage and can never be acknowledged"
 		}
 		deadLetter(filePath, IncompleteSuffix, reason)
 		return nil
@@ -1144,7 +1148,7 @@ func flushFile(ctx context.Context, proc protocol.Processor, filePath string, cf
 	// A journal is retired only if it parsed to its end. Behind the records
 	// that were sent this one holds bytes nothing has read, so it is kept.
 	if incomplete {
-		deadLetter(filePath, IncompleteSuffix, "cache file ends in a torn record; the whole records before it were sent")
+		deadLetter(filePath, IncompleteSuffix, "cache file holds a torn or empty record; the records before it were sent")
 		return nil
 	}
 
@@ -1257,7 +1261,17 @@ func writeProtoMessage(w io.Writer, msg *pb.ClientMessage) error {
 	return logsrvclient.WriteMessage(w, msg)
 }
 
+// errNoMessage marks an empty record, or a ClientMessage of no type. The
+// journal never holds one (see journal.append), so reading one is damage: the
+// zeros a crash can leave where blocks were allocated but not written read as
+// empty records.
+var errNoMessage = errors.New("relay journal record holds no message")
+
 // readProtoMessage reads a single length-prefixed message back from a journal.
 func readProtoMessage(r io.Reader) (*pb.ClientMessage, error) {
-	return logsrvclient.ReadMessage(r)
+	msg, err := logsrvclient.ReadMessage(r)
+	if err == nil && msg.GetType() == nil {
+		return nil, errNoMessage
+	}
+	return msg, err
 }

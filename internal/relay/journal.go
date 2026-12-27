@@ -56,13 +56,17 @@ func openJournal(path string, flag int) (*journal, error) {
 	return &journal{file: f, path: path, size: info.Size()}, nil
 }
 
-// append writes one record. It does not make it durable; see sync.
+// append writes one record. It does not make it durable; see sync. A message of
+// no type is refused without failing the journal: nothing was written.
 func (j *journal) append(msg *pb.ClientMessage) error {
 	if j.err != nil {
 		return j.err
 	}
 	if j.file == nil {
 		return errJournalClosed
+	}
+	if msg.GetType() == nil {
+		return errNoMessage
 	}
 
 	var frame bytes.Buffer

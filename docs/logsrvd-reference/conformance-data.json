@@ -1797,7 +1797,7 @@
    "status": "INTENTIONAL",
    "severity": "low",
    "go_source": "internal/relay/session.go:283-345; internal/relay/restart.go:94-114",
-   "notes": "C's garbage-trailing-record wart cannot occur: a torn last record is truncated away before anything is appended. The trade is the duplicated overlap scored under RELAY-037."
+   "notes": "C's garbage-trailing-record wart cannot occur: a torn last record, or a tail of zero bytes (which would read as empty records), is truncated away before anything is appended. An empty or untyped record with other data behind it refuses the restart instead. The trade is the duplicated overlap scored under RELAY-037."
   },
   {
    "id": "RELAY-039",
@@ -1825,7 +1825,7 @@
    "status": "INTENTIONAL",
    "severity": "low",
    "go_source": "internal/relay/session.go (flushFile retirement switch, deadLetter)",
-   "notes": "A journal is removed only after it parsed to its end and the upstream's final commit_point arrived (I/O), or the upstream took the whole of it and closed without an error (event-only, which C never acknowledges; over TLS the close must carry close_notify). One that can never get there -- an I/O session with no ExitMessage, or any journal ending in a torn record -- is renamed to *.incomplete, so the bytes survive for an operator and nothing replays them forever; C retries such a journal on every start. The journal of an unfinished session on which a write or fsync failed here is renamed to *.failed at once: it is neither resumed nor replayed, since what it holds may not be on disk. Guarded by TestIOSessionWithoutExitIsParkedNotRemoved, TestFlushParksTornJournalWithItsWholeRecords and TestEventOnlyJournalIsKeptWhenTheCloseIsNotClean."
+   "notes": "A journal is removed only after it parsed to its end and the upstream's final commit_point arrived (I/O), or the upstream took the whole of it and closed without an error (event-only, which C never acknowledges; over TLS the close must carry close_notify). One that can never get there -- an I/O session with no ExitMessage, or any journal holding a torn, empty or untyped record -- is renamed to *.incomplete, so the bytes survive for an operator and nothing replays them forever; C retries such a journal on every start. The journal of an unfinished session on which a write or fsync failed here is renamed to *.failed at once: it is neither resumed nor replayed, since what it holds may not be on disk. Guarded by TestIOSessionWithoutExitIsParkedNotRemoved, TestFlushParksTornJournalWithItsWholeRecords and TestEventOnlyJournalIsKeptWhenTheCloseIsNotClean."
   },
   {
    "id": "RELAY-043",

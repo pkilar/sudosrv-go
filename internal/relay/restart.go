@@ -4,6 +4,7 @@ package relay
 
 import (
 	"bufio"
+	"bytes"
 	"errors"
 	"fmt"
 	"io"
@@ -39,11 +40,29 @@ func (c *byteCounter) Read(p []byte) (int, error) {
 	return n, err
 }
 
+// requireZeroTail returns an error unless only zero bytes are left in r.
+// Anything else behind a damaged record would be destroyed by truncating there.
+func requireZeroTail(r io.Reader) error {
+	buf := make([]byte, 32*1024)
+	for {
+		n, err := r.Read(buf)
+		if len(bytes.TrimLeft(buf[:n], "\x00")) > 0 {
+			return errors.New("cached session holds an empty record before its end")
+		}
+		if errors.Is(err, io.EOF) {
+			return nil
+		}
+		if err != nil {
+			return fmt.Errorf("read cached session: %w", err)
+		}
+	}
+}
+
 // checkResumable reads a journal and refuses to resume it unless it holds an
 // I/O session that is not complete and reaches resume_point. It returns the
 // length of the journal's whole records. A torn last record ends the scan and is
-// not counted; any other damage refuses the restart, since none of this can then
-// be established.
+// not counted, and so does an empty one with nothing but zeros behind it; any
+// other damage refuses the restart, since none of this can then be established.
 func checkResumable(journal io.Reader, resumePoint *pb.TimeSpec) (int64, error) {
 	r := &byteCounter{r: bufio.NewReader(journal)}
 	var (
@@ -55,6 +74,12 @@ func checkResumable(journal io.Reader, resumePoint *pb.TimeSpec) (int64, error) 
 	for {
 		msg, err := readProtoMessage(r)
 		if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
+			break
+		}
+		if errors.Is(err, errNoMessage) {
+			if err := requireZeroTail(r); err != nil {
+				return 0, err
+			}
 			break
 		}
 		if err != nil {
@@ -118,7 +143,7 @@ func dropTornTail(journal truncatable, end int64, logID string) error {
 		markJournalFailed(journal.Name(), false, err)
 		return err
 	}
-	slog.Warn("Dropped a torn record from the end of a relay journal",
+	slog.Warn("Dropped a damaged tail from a relay journal",
 		"log_id", logID, "file", journal.Name(), "bytes_dropped", info.Size()-end)
 	return nil
 }
