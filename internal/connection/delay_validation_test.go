@@ -5,6 +5,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	pb "sudosrv/pkg/sudosrv_proto"
 )
@@ -90,6 +91,11 @@ func TestOutOfRangeDelaysAndSizesWriteNothing(t *testing.T) {
 					t.Fatal("no commit point for the good buffer")
 				}
 
+				// A message that is wrongly accepted is not answered at once.
+				// Fail promptly, not at the suite's timeout.
+				if err := lh.conn.SetDeadline(time.Now().Add(2 * time.Second)); err != nil {
+					t.Fatalf("SetDeadline: %v", err)
+				}
 				lh.send(t, msg)
 				if reply := lh.reply(t); reply.GetError() == "" {
 					t.Errorf("reply = %v, want an error", reply)

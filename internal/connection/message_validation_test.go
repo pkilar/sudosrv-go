@@ -11,6 +11,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 	"uuid"
 
 	"sudosrv/internal/config"
@@ -499,27 +500,32 @@ func TestRecordRefusedByTheRelayIsNeverJournalled(t *testing.T) {
 
 // localUpstream is a local-mode server, applying the rules a real central
 // server does.
-func localUpstream(t *testing.T, logDir string) string {
+func localUpstream(t *testing.T, logDir string) (string, <-chan struct{}) {
 	t.Helper()
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatalf("listen: %v", err)
 	}
 	var wg sync.WaitGroup
+	// Signalled for each connection once all it carried has been handled.
+	served := make(chan struct{}, 16)
 	wg.Go(func() {
 		for {
 			conn, err := ln.Accept()
 			if err != nil {
 				return
 			}
-			wg.Go(func() { NewHandler(conn, localRejectConfig(logDir)).Handle() })
+			wg.Go(func() {
+				NewHandler(conn, localRejectConfig(logDir)).Handle()
+				served <- struct{}{}
+			})
 		}
 	})
 	t.Cleanup(func() {
 		_ = ln.Close()
 		wg.Wait()
 	})
-	return ln.Addr().String()
+	return ln.Addr().String(), served
 }
 
 // One message the central server would refuse used to park the whole journal
@@ -535,7 +541,8 @@ func TestClientCannotGetAJournalRejectedUpstream(t *testing.T) {
 	for name, msg := range refused {
 		t.Run(name, func(t *testing.T) {
 			logDir, cache := t.TempDir(), t.TempDir()
-			cfg := relayRecordConfig(localUpstream(t, logDir), cache)
+			upstream, served := localUpstream(t, logDir)
+			cfg := relayRecordConfig(upstream, cache)
 			lh := startHandler(t, cfg, nil)
 			lh.send(t, openingAccept(ioOpen))
 			lh.reply(t)
@@ -559,6 +566,13 @@ func TestClientCannotGetAJournalRejectedUpstream(t *testing.T) {
 				if !strings.HasSuffix(entry, relay.IncompleteSuffix) {
 					t.Errorf("journal left as %s, want it delivered as far as it goes", entry)
 				}
+			}
+			// Nothing answers for an unfinished session, so the upstream may
+			// still be writing what it was sent.
+			select {
+			case <-served:
+			case <-time.After(10 * time.Second):
+				t.Fatal("the upstream did not finish with the session")
 			}
 			var output []string
 			for path, content := range storedFiles(t, logDir) {
