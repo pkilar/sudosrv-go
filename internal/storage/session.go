@@ -6,6 +6,7 @@
 package storage
 
 import (
+	"bytes"
 	"compress/gzip"
 	"crypto/rand"
 	"encoding/base64"
@@ -91,6 +92,9 @@ type Session struct {
 	failed error
 	// filesClosed records that closeFiles has run.
 	filesClosed bool
+	// pendingCuts are the files of a resumed session that may still hold data
+	// past the resume point, timing first; see cutAtResumePoint.
+	pendingCuts []resumeCut
 }
 
 // errSessionFailed refuses a message of a session that has already failed to
@@ -1294,6 +1298,16 @@ func (s *Session) HandleClientMessage(msg *pb.ClientMessage) (*pb.ServerMessage,
 
 // store records one validated message. The caller holds fileMux.
 func (s *Session) store(msg *pb.ClientMessage) (*pb.ServerMessage, error) {
+	switch msg.Type.(type) {
+	case *pb.ClientMessage_TtyinBuf, *pb.ClientMessage_TtyoutBuf, *pb.ClientMessage_StdinBuf,
+		*pb.ClientMessage_StdoutBuf, *pb.ClientMessage_StderrBuf,
+		*pb.ClientMessage_WinsizeEvent, *pb.ClientMessage_SuspendEvent:
+		// These are the messages that add to the transcript.
+		if err := s.cutAtResumePoint(); err != nil {
+			return nil, fmt.Errorf("failed to cut the log at the resume point: %w", err)
+		}
+	}
+
 	if !s.isInitialized {
 		acceptMsg := msg.GetAcceptMsg()
 		if acceptMsg == nil {
@@ -1440,6 +1454,9 @@ func (s *Session) initialize(acceptMsg *pb.AcceptMessage) (retErr error) {
 	// defends against a local attacker pre-planting a symlink inside a
 	// predictable sessionDir.
 	if err := removeStaleEvents(s.root); err != nil {
+		return err
+	}
+	if err := removeStaleCuts(s.root); err != nil {
 		return err
 	}
 	if err := writeSessionFileAt(s.root, fileUUID, []byte(s.sessionUUID.String()+"\n"), os.FileMode(s.config.EffectiveFileMode())); err != nil {
@@ -1847,16 +1864,14 @@ func computeResumeOffsetsAt(root *os.Root, name string, target time.Duration) (i
 	var timingOffset int64
 	content := string(data)
 	for len(content) > 0 {
-		var line string
-		if nl := strings.IndexByte(content, '\n'); nl >= 0 {
-			line = content[:nl]
-			timingOffset += int64(nl + 1)
-			content = content[nl+1:]
-		} else {
-			line = content
-			timingOffset += int64(len(content))
-			content = ""
+		// A line with no newline is a write that did not complete, not a
+		// record: resuming after it would join the next record to it.
+		line, rest, complete := strings.Cut(content, "\n")
+		if !complete {
+			break
 		}
+		timingOffset += int64(len(line) + 1)
+		content = rest
 
 		fields := strings.Fields(line)
 		if len(fields) < 2 {
@@ -1905,31 +1920,152 @@ func computeResumeOffsetsAt(root *os.Root, name string, target time.Duration) (i
 }
 
 // openForRestartAt opens an existing session file for a restart, positioned at
-// off so that resumed I/O overwrites the post-resume_point region (matching C's
-// iolog_seekto read->write switch). Resolution through root guards against a
-// symlink swap between finalize and restart.
+// off so that resumed I/O follows what was recorded up to the resume point.
+// Resolution through root guards against a symlink swap between finalize and
+// restart.
+//
+// Nothing is removed here: a RestartMessage that is followed by no I/O leaves
+// the session as it was. See cutAtResumePoint.
 func openForRestartAt(root *os.Root, name string, cfg *config.LocalStorageConfig, off int64) (*os.File, error) {
 	f, err := root.OpenFile(name, os.O_WRONLY, os.FileMode(cfg.EffectiveFileMode()))
 	if err != nil {
 		return nil, err
 	}
-	// Seek WITHOUT truncating. Resumed I/O overwrites from the resume point
-	// forward, which is what prevents duplication; truncating here would instead
-	// let a RestartMessage{resume_point: 0} erase a session's whole transcript
-	// before the client sends a byte, and anyone holding the log_id of an
-	// unfinalized session can send that. C never truncates — there is no
-	// ftruncate in lib/iolog or logsrvd, only iolog_seekto
-	// (logsrvd/logsrvd_local.c:584).
-	//
-	// Any bytes left beyond the resumed data are inert: sudoreplay is driven by
-	// the timing file, which is rewritten from the resume point on, so it never
-	// reads past what the timing records describe.
-	//
-	// Conformance: docs/logsrvd-reference/ IOLOG-045.
 	if _, err := f.Seek(off, io.SeekStart); err != nil {
 		return nil, errors.Join(fmt.Errorf("seek to resume offset %d: %w", off, err), f.Close())
 	}
 	return f, nil
+}
+
+// gzipHeader is how a compressed stream begins, whether this server or
+// sudo_logsrvd wrote it: deflate, with no flags and no modification time.
+var gzipHeader = []byte{0x1f, 0x8b, 8, 0, 0, 0, 0, 0}
+
+// storedCompressed reports whether a stream file holds gzip data. Its offsets
+// in timing count uncompressed bytes, so it can be neither cut nor appended to
+// at one of them.
+func storedCompressed(root *os.Root, name string) (_ bool, retErr error) {
+	f, err := root.Open(name)
+	if err != nil {
+		return false, err
+	}
+	defer func() { retErr = errors.Join(retErr, f.Close()) }()
+
+	head := make([]byte, len(gzipHeader))
+	if _, err := io.ReadFull(f, head); err != nil {
+		if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
+			return false, nil
+		}
+		return false, err
+	}
+	return bytes.Equal(head, gzipHeader), nil
+}
+
+// resumeCut is a file of a resumed session and the offset in it that the
+// resume point maps to.
+type resumeCut struct {
+	name string
+	file *os.File
+	off  int64
+}
+
+// cutSuffix, with a number, names the copy of what was cut from a file.
+const cutSuffix = ".cut"
+
+// cutAtResumePoint removes what a resumed session holds past its resume point,
+// before the first resumed record is written. The client sends all of that
+// again, possibly divided differently; written over the old data without
+// cutting it, a shorter record would leave part of a longer one behind, and
+// replay stops at such a line.
+//
+// What is removed is first copied to <name>.cut<n> beside the file. A log_id is
+// not a secret, so whoever resumes a session may not be the client that
+// recorded it, and must not be able to make data disappear.
+//
+// sudo_logsrvd overwrites in place and never truncates.
+// Conformance: docs/logsrvd-reference/ IOLOG-045.
+func (s *Session) cutAtResumePoint() error {
+	var tails []resumeCut
+	for _, c := range s.pendingCuts {
+		info, err := c.file.Stat()
+		if err != nil {
+			return err
+		}
+		// Truncate would lengthen a shorter file.
+		if info.Size() <= c.off {
+			continue
+		}
+		if err := s.keepTail(c, info.Size()); err != nil {
+			return fmt.Errorf("failed to keep the end of %s: %w", c.name, err)
+		}
+		tails = append(tails, c)
+	}
+	if len(tails) > 0 {
+		if err := syncRootDir(s.root); err != nil {
+			return fmt.Errorf("failed to sync the session directory: %w", err)
+		}
+	}
+	// timing comes first: a crash part way through then leaves no record that
+	// refers to stream data already cut.
+	for _, c := range tails {
+		if err := c.file.Truncate(c.off); err != nil {
+			return err
+		}
+		if err := c.file.Sync(); err != nil {
+			return err
+		}
+		slog.Info("Cut a resumed session file at the resume point", "log_id", s.logID, "file", c.name, "offset", c.off)
+	}
+	s.pendingCuts = nil
+	return nil
+}
+
+// keepTail copies the bytes of c from its offset up to size into a new file.
+func (s *Session) keepTail(c resumeCut, size int64) (retErr error) {
+	src, err := s.root.Open(c.name)
+	if err != nil {
+		return err
+	}
+	defer func() { retErr = errors.Join(retErr, src.Close()) }()
+
+	var dst *os.File
+	for n := 1; ; n++ {
+		dst, err = s.root.OpenFile(c.name+cutSuffix+strconv.Itoa(n),
+			os.O_WRONLY|os.O_CREATE|os.O_EXCL, os.FileMode(s.config.EffectiveFileMode()))
+		if !errors.Is(err, fs.ErrExist) {
+			break
+		}
+	}
+	if err != nil {
+		return err
+	}
+	defer func() { retErr = errors.Join(retErr, dst.Close()) }()
+
+	if _, err := io.Copy(dst, io.NewSectionReader(src, c.off, size-c.off)); err != nil {
+		return err
+	}
+	return dst.Sync()
+}
+
+// removeStaleCuts deletes the copies an earlier session left in a re-used
+// directory, so that they are not taken for part of the new one.
+func removeStaleCuts(root *os.Root) error {
+	names := []string{fileTiming}
+	for _, stream := range streamMap {
+		names = append(names, stream.filename)
+	}
+	for _, name := range names {
+		old, err := fs.Glob(root.FS(), name+cutSuffix+"*")
+		if err != nil {
+			return fmt.Errorf("failed to look for the previous session's files: %w", err)
+		}
+		for _, match := range old {
+			if err := root.Remove(match); err != nil {
+				return fmt.Errorf("failed to remove the previous session's %s: %w", match, err)
+			}
+		}
+	}
+	return nil
 }
 
 // NewRestartSession creates a session that resumes an existing log from a
@@ -2092,6 +2228,9 @@ func NewRestartSession(restartMsg *pb.RestartMessage, cfg *config.LocalStorageCo
 		return nil, fmt.Errorf("failed to open timing file for restart: %w", err)
 	}
 
+	// timing is cut before the streams; see cutAtResumePoint.
+	cuts := []resumeCut{{name: fileTiming, file: timingFile, off: timingOffset}}
+
 	// Open existing I/O stream files at their resume offset. stdin/ttyin may
 	// not exist (on-demand creation), so only open files that are present; an
 	// absent stream must then have had no data before the resume point.
@@ -2102,11 +2241,20 @@ func NewRestartSession(restartMsg *pb.RestartMessage, cfg *config.LocalStorageCo
 			}
 			continue // On-demand file not yet created, will be created on first write
 		}
+		compressed, err := storedCompressed(root, streamInfo.filename)
+		if err != nil {
+			return nil, fmt.Errorf("failed to examine stream file %s for restart: %w", streamName, err)
+		}
+		if compressed {
+			// Written while compression was on.
+			return nil, fmt.Errorf("restart not supported for compressed sessions: %s is compressed", streamName)
+		}
 		f, err := openForRestartAt(root, streamInfo.filename, cfg, streamOffsets[streamName])
 		if err != nil {
 			return nil, fmt.Errorf("failed to open stream file %s for restart: %w", streamName, err)
 		}
 		files[streamName] = f
+		cuts = append(cuts, resumeCut{name: streamInfo.filename, file: f, off: streamOffsets[streamName]})
 	}
 
 	session := &Session{
@@ -2124,6 +2272,7 @@ func NewRestartSession(restartMsg *pb.RestartMessage, cfg *config.LocalStorageCo
 		logMeta:         logMeta,
 		events:          eventSidecar{root: root, perm: os.FileMode(cfg.EffectiveFileMode())},
 		timingFile:      timingFile,
+		pendingCuts:     cuts,
 		isInitialized:   true, // Already initialized from existing session
 	}
 

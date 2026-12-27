@@ -11,17 +11,17 @@
 | [Daemon Architecture & Connection Lifecycle](01-architecture.md) | 45 | 14 | 2 | 16 | 5 | 6 | 2 |
 | [Wire Protocol & Message State Machine](02-protocol.md) | 54 | 27 | 1 | 17 | 6 | 1 | 2 |
 | [Configuration Surface & Defaults](03-configuration.md) | 69 | 16 | 17 | 10 | 8 | 13 | 5 |
-| [Local I/O Log Storage Format](04-local-storage.md) | 51 | 27 | 1 | 12 | 9 | 2 | 0 |
+| [Local I/O Log Storage Format](04-local-storage.md) | 51 | 26 | 2 | 12 | 9 | 2 | 0 |
 | [Relay Mode & Store-and-Forward](05-relay.md) | 54 | 25 | 9 | 8 | 6 | 1 | 5 |
 | [TLS, Authentication & Security Posture](06-tls-and-security.md) | 41 | 12 | 2 | 15 | 3 | 8 | 1 |
 | [Producer-Side Recording & Timing](07-producer.md) | 8 | 7 | 0 | 0 | 1 | 0 | 0 |
-| **Total** | **322** | **128** | **32** | **78** | **38** | **31** | **15** |
+| **Total** | **322** | **127** | **33** | **78** | **38** | **31** | **15** |
 
-Severity of the 179 requirements that are not `MATCH`/`NA`:
+Severity of the 180 requirements that are not `MATCH`/`NA`:
 
 | breaking | high | medium | low | informational |
 |--:|--:|--:|--:|--:|
-| 0 | 0 | 0 | 143 | 36 |
+| 0 | 0 | 0 | 144 | 36 |
 
 ## Priority findings
 
@@ -270,7 +270,7 @@ Spec: [`04-local-storage.md`](04-local-storage.md)
 | `IOLOG-042` | `log_id` is base64 of the 16-byte UUID concatenated with th… | PARTIAL | low | `internal/storage/session.go:315-340,350-351,1366-1380` | No amplification: an empty-path log_id resolves to log_directory itself, which then fails the uuid check; a NUL-bearing path fails the os.Stat. Only sendlog or a hand-rolled client reaches… |
 | `IOLOG-043` | Restart verifies the decoded UUID against the session's `uu… | PARTIAL | low | `internal/storage/session.go:1551-1558` | none beyond IOLOG-020's mixed-tree case. The security-relevant half (a caller cannot resume a directory whose UUID it does not already hold) is intact. |
 | `IOLOG-044` | A completed log cannot be restarted | MATCH | none | `internal/storage/session.go:1561-1567` | — |
-| `IOLOG-045` | Uncompressed resume seeks; it does not truncate; the resume… | MATCH | none | `internal/storage/session.go (computeResumeOffsetsAt, openFo…` | — |
+| `IOLOG-045` | Uncompressed resume seeks; it does not truncate; the resume… | INTENTIONAL | low | `internal/storage/session.go (computeResumeOffsetsAt, openFo…` | Seeks to an exact record boundary as C does, and every iolog_seekto-equivalent failure refuses the restart and leaves the stored files untouched. Deviates from C, which never truncates: bef… |
 | `IOLOG-046` | Compressed logs are resumed by rewriting prefixes through a… | INTENTIONAL | low | `internal/storage/session.go:1569-1572` | A sendlog- or relay-originated RestartMessage against a compressed tree gets 'Internal Server Error' and a dropped connection. Unreachable from the production client. |
 | `IOLOG-047` | Restart does not rewrite `log`/`log.json`, but does finaliz… | MATCH | none | `internal/storage/session.go:2067` | — |
 | `IOLOG-048` | An aborted session leaves its files in place, writable and… | MATCH | none | `internal/storage/session.go:1720-1765; internal/connection/…` | — |

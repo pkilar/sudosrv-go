@@ -1108,10 +1108,10 @@
   },
   {
    "id": "IOLOG-045",
-   "status": "MATCH",
-   "severity": "none",
-   "go_source": "internal/storage/session.go (computeResumeOffsetsAt, openForRestartAt)",
-   "notes": "Seeks without truncating and requires an exact record boundary; every iolog_seekto-equivalent failure refuses the restart and leaves the stored files untouched."
+   "status": "INTENTIONAL",
+   "severity": "low",
+   "go_source": "internal/storage/session.go (computeResumeOffsetsAt, openForRestartAt, cutAtResumePoint)",
+   "notes": "Seeks to an exact record boundary as C does, and every iolog_seekto-equivalent failure refuses the restart and leaves the stored files untouched. Deviates from C, which never truncates: before the first resumed record is written, timing and every stream file are truncated at the resume offsets. Overwriting alone leaves the tail of a longer old record behind a shorter new one, and replay stops at such a line. The bytes cut off are first copied to <name>.cut<n> beside the file, because a log_id is not a secret. A restart that sends no I/O cuts nothing. An unterminated timing line is not counted as a record. Compressed sessions are refused, including ones recorded compressed before compression was turned off."
   },
   {
    "id": "IOLOG-046",

@@ -635,7 +635,15 @@ session
 - is complete: its `log.json` has an `exit_value`, or its `timing` file is
   read-only;
 - is asked to resume at a `resume_point` that is missing, malformed, or not
-  exactly on a record boundary of the stored `timing` file.
+  exactly on a record boundary of the stored `timing` file;
+- was recorded compressed, even if `compress` has been turned off since.
+
+Before the first resumed record is written, `timing` and the stream files are
+cut at the resume point, so that nothing of an older, longer record is left
+behind the new ones. What is cut off is kept beside each file as
+`<name>.cut1`, `<name>.cut2` and so on (`timing.cut1`, `ttyout.cut1`), with the
+`iolog_mode` permissions; delete them with the session. A restart that sends
+no I/O cuts nothing. `sudo_logsrvd` overwrites in place instead.
 
 A refused restart changes nothing on disk. The `log_id` is not a secret, and
 anyone who holds it can still resume a session while it is interrupted, so
