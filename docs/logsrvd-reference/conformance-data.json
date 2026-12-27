@@ -1797,7 +1797,7 @@
    "status": "INTENTIONAL",
    "severity": "low",
    "go_source": "internal/relay/session.go:283-345; internal/relay/restart.go:94-114",
-   "notes": "C's garbage-trailing-record wart cannot occur: a torn last record, or a tail of zero bytes (which would read as empty records), is truncated away before anything is appended. An empty or untyped record with other data behind it refuses the restart instead. The trade is the duplicated overlap scored under RELAY-037."
+   "notes": "C's garbage-trailing-record wart cannot occur: a torn last record, or a tail of zero bytes (which would read as empty records), is truncated away before anything is appended. An empty or untyped record with other data behind it refuses the restart instead. What is truncated is first copied to <journal>.cut<n> and synced, since a damaged length prefix can look like a torn record with whole records behind it, and the restart is refused if the copy fails. The trade is the duplicated overlap scored under RELAY-037."
   },
   {
    "id": "RELAY-039",

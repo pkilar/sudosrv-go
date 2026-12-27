@@ -361,9 +361,17 @@ journal
 
 A crash or a full disk can leave the last record of a journal torn, or a run of
 zero bytes where blocks were never written. A restart cuts that off before
-appending and logs how many bytes it dropped at `WARN`; the client resends from
-its `resume_point`. Damage with other data behind it is left alone: the restart
-is refused, and delivery sends what precedes it and keeps the file.
+appending; the client resends from its `resume_point`. Damage with other data
+behind it is left alone: the restart is refused, and delivery sends what
+precedes it and keeps the file.
+
+A torn last record cannot always be told from a damaged length prefix with whole
+records behind it, so a restart first copies what it is about to cut to
+`<journal>.cut<n>` (`<uuid>.log.cut1`, `.cut2`, ...) and syncs it, and refuses the
+restart if that fails. A `WARN` names the copy and how many bytes it holds. The
+relay never sends or removes these files: look for them, along with the parked
+journals below, check them for records that did not reach the upstream, and
+delete them yourself.
 
 A journal is deleted only once it has been read to its end and delivered. One
 that cannot get that far is renamed and kept, and nothing retries or removes it:
