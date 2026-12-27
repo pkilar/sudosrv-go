@@ -81,9 +81,9 @@ type Config struct {
 	// NestedSessions decides what to do when logsh finds itself inside something
 	// that may already be recording: record, metadata, or skip. Default record.
 	//
-	// It applies to sudo only. Nesting inside another logsh always skips, because
-	// there is nothing to weigh up -- the outer logsh is certainly capturing these
-	// bytes, they pass through its pty to get here.
+	// It applies to sudo only. Nesting inside another logsh always skips: that is
+	// reported only once the outer logsh has shown it is recording these streams
+	// (see DetectNesting), so there is nothing to weigh up.
 	//
 	// Under sudo it IS a judgement call, and logsh cannot make it: sudo records
 	// I/O only when the matched sudoers rule carries log_output, and nothing

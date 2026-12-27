@@ -91,6 +91,7 @@ Alongside the identity, tty and command fields sudo also sends, each session's
 | `submitenv` | Always present, always empty. logsh has no separate submit environment: it *is* the login shell, so the environment it is exec'd with is the session's. The key is sent so a consumer walking C's field set finds it, rather than having to guess whether an absent key means "empty" or "this recorder does not send it". |
 | `logsh_session` | logsh's own session UUID, which the command log stamps on every line. |
 | `logsh_nested`, `logsh_parent_session` | The enclosing recorder, if any. |
+| `logsh_unverified_sudo_user` | A `SUDO_USER` that could not be verified, or did not match the uid sudo was run by. Absent otherwise. See [Nested sessions](#nested-sessions-sudo--i-and-friends). |
 
 **`runenv` is deliberately not the whole environment.** sudo can be configured
 to log it, and doing so here would be a privacy regression rather than a
@@ -262,14 +263,39 @@ sshd pty
 Four pseudo-terminals for one session, the same keystrokes stored three times,
 and the raw-mode keystroke-timing regression stacked at every layer.
 
-`nested_sessions` controls it. Detection is by **process ancestry** (walking the
-`PPid` chain), not by environment: sudo's `env_reset` strips `LOGSH_SESSION`, and
-`SUDO_USER` — which sudo sets *after* the reset, so it does survive — is
-forgeable by anyone who controls their environment. The ancestry walk is not.
+`nested_sessions` controls it.
 
-**Inside another logsh it always skips**, whatever the setting says. There is no
-ambiguity: the outer logsh is certainly recording, because the bytes pass through
-its pty to reach here.
+**Inside another logsh it skips**, whatever the setting says, but only on proof
+that the outer logsh is recording this very session. Otherwise it records.
+
+**How an enclosing recorder is recognised.** Skipping and attribution are things
+a user would want to fake, so neither rests on an environment variable or a
+process name. `LOGSH_SESSION` is published for correlation and never read.
+
+- *Another logsh*: an ancestor process that runs the same binary, as the same
+  user, and answers on a local socket with the files it records. The kernel has
+  to confirm that the answer came from that process, and the files have to
+  include this process's standard input, output and error.
+- *sudo*: an ancestor whose executable is the installed sudo binary (by device
+  and inode, at `/usr/bin/sudo` and the other usual paths, including sudo-rs).
+
+Whatever cannot be verified counts as absent, so the session is recorded in
+full. That includes a `/proc` that cannot be read, and these ordinary cases,
+which therefore produce a second transcript:
+
+- logsh started with any of its three standard streams redirected or piped to
+  something the outer logsh does not record;
+- a logsh inside `tmux`, `screen`, `script` or anything else that allocates its
+  own terminal;
+- a logsh under `su` to a different account, or an outer logsh that keeps no
+  transcript (not in `record_users`, metadata only, `log_ttyout: false`, or a
+  stream of a session without a terminal switched off);
+- a shell that outlives an upgrade of the logsh binary.
+
+**What this does not guarantee.** logsh runs as the recorded user. That user can
+still interfere with a recorder of their own, for instance by running one under
+a debugger, or by stopping it. The checks above only mean that faking a recorder
+takes that, not setting a variable or renaming a file.
 
 **Under sudo it is a judgement call, and logsh cannot make it.** sudo records I/O
 only when the matched sudoers rule carries `log_output`, and nothing visible from
@@ -298,8 +324,17 @@ non-default value is set.
 
 **Who escalated.** Under sudo, logsh records `submituser` as the account that
 escalated (alice) and `runuser` as the account the session runs as (root),
-matching sudo's own convention. Before this, both said root, and the record could
-not answer the only question anybody asks of it.
+matching sudo's own convention.
+
+`SUDO_USER` and `SUDO_UID` are environment variables, so they are believed only
+when a sudo ancestor is verified *and* the kernel says it was run by
+`SUDO_UID`. A name that belongs to a different uid is replaced by the uid's own.
+(For an account that `/etc/passwd` does not list, such as an LDAP account, only
+the uid is verified.) Inspecting sudo takes root, so under `sudo -u` to an
+ordinary account nothing can be verified: `submituser` stays the account the
+session runs as, the claim is recorded as `logsh_unverified_sudo_user`, and
+`nested_sessions` does not apply. The same field holds any other claim that was
+not believed.
 
 ---
 

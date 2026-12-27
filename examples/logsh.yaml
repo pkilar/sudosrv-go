@@ -153,8 +153,10 @@ server:
 # Four pseudo-terminals for one session, and the raw-mode keystroke-timing
 # regression stacked at every layer.
 #
-# Inside another logsh this ALWAYS skips regardless of the setting: the outer
-# logsh is certainly recording, the bytes pass through its pty to get here.
+# Inside another logsh this skips regardless of the setting, but only on proof
+# that the outer logsh is recording this very session: it must be an ancestor,
+# the same binary and user, and record this process's stdin, stdout and stderr.
+# LOGSH_SESSION and process names prove nothing. Without proof, it records.
 #
 # Under sudo it is a judgement call and logsh cannot make it. sudo records I/O
 # only when the matched sudoers rule carries log_output, and nothing visible from
@@ -175,7 +177,9 @@ server:
 #
 # Note that under sudo, logsh records submituser as the account that ESCALATED
 # (alice) and runuser as the account the session runs as (root), matching sudo's
-# own convention.
+# own convention. That takes verifying the sudo process, which needs root: under
+# `sudo -u` to an ordinary account this setting does not apply and SUDO_USER is
+# recorded only as logsh_unverified_sudo_user.
 nested_sessions: record
 
 # Command log: one syslog record per command executed in the session.

@@ -8,6 +8,7 @@ import (
 	"net"
 	"os"
 	"os/user"
+	"slices"
 	"strconv"
 	"strings"
 	pb "sudosrv/pkg/sudosrv_proto"
@@ -74,6 +75,10 @@ type SessionMeta struct {
 	SubmitUID   int
 	SubmitGroup string
 	SubmitGID   int
+
+	// SudoClaim is what SUDO_USER said where it could not be verified. It is
+	// recorded as a claim and attributes nothing.
+	SudoClaim string
 
 	// Nested and ParentSession describe an enclosing recorder, if any.
 	Nested        string
@@ -216,16 +221,28 @@ func timezoneName(localtime, timezoneFile string) string {
 	return name
 }
 
-// ApplyNesting records an enclosing recorder and, under sudo, corrects the
-// submitter to the account that escalated.
+// ApplyNesting records an enclosing recorder and, under a verified sudo,
+// corrects the submitter to the account that escalated.
+//
+// SUDO_USER is believed only when a sudo ancestor was verified and was run by
+// the user SUDO_UID names. Verifying one takes permission to inspect it, in
+// practice root, so under sudo to another account the claim is kept beside the
+// submitter instead of replacing it: neither trusted nor lost.
 func (m *SessionMeta) ApplyNesting(n Nesting) {
 	m.Nested = n.Kind.String()
 	m.ParentSession = n.ParentSession
 
-	if n.Kind != NestedSudo || n.SudoUser == "" {
+	if n.SudoUser == "" {
 		return
 	}
-	m.SubmitUser = n.SudoUser
+	if n.Kind != NestedSudo || !slices.Contains(n.sudoUIDs, n.SudoUID) {
+		m.SudoClaim = n.SudoUser
+		return
+	}
+	m.SubmitUser = accountName(n.SudoUser, n.SudoUID)
+	if m.SubmitUser != n.SudoUser {
+		m.SudoClaim = n.SudoUser
+	}
 	if n.SudoUID >= 0 {
 		m.SubmitUID = n.SudoUID
 	}
@@ -237,6 +254,25 @@ func (m *SessionMeta) ApplyNesting(n Nesting) {
 			m.SubmitGroup = ""
 		}
 	}
+}
+
+// accountName reconciles the name SUDO_USER claims with the uid sudo was
+// verifiably run by. The name is kept unless it demonstrably is not that uid's.
+// For an account that neither lookup knows, as with LDAP and a static binary,
+// the name is as the environment gave it and only the uid is verified.
+func accountName(claimed string, uid int) string {
+	id := strconv.Itoa(uid)
+	named, namedErr := user.Lookup(claimed)
+	if namedErr == nil && named.Uid == id {
+		return claimed
+	}
+	if u, err := user.LookupId(id); err == nil {
+		return u.Username
+	}
+	if namedErr == nil {
+		return "#" + id // the claimed name is somebody else's
+	}
+	return claimed
 }
 
 // ApplyAuthInfo records what sshd reported and, for a certificate, names the
@@ -377,6 +413,9 @@ func (m SessionMeta) InfoMessages() []*pb.InfoMessage {
 
 	if m.Source != "" {
 		msgs = append(msgs, strInfo("source", m.Source))
+	}
+	if m.SudoClaim != "" {
+		msgs = append(msgs, strInfo("logsh_unverified_sudo_user", m.SudoClaim))
 	}
 	if len(m.RunEnv) > 0 {
 		msgs = append(msgs, &pb.InfoMessage{Key: "runenv", Value: &pb.InfoMessage_Strlistval{

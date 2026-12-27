@@ -199,6 +199,14 @@ func runPassthrough(ctx context.Context, spec RunSpec, nesting Nesting, capture 
 
 	spec.CmdLog.Bind(meta, rec.LogID())
 
+	// Answer a logsh started inside this session that asks whether it is being
+	// recorded.
+	var beacon *recorderBeacon
+	if capture.any() {
+		beacon = startRecorderBeacon(meta.SessionID)
+	}
+	defer beacon.close()
+
 	var wg sync.WaitGroup
 	var pipes streamPipes
 	var cmd *exec.Cmd
@@ -213,6 +221,7 @@ func runPassthrough(ctx context.Context, spec RunSpec, nesting Nesting, capture 
 		cmd.Args = argv
 		cmd.Env = spec.childEnv(WithSessionEnv(PrepareEnv(os.Environ(), spec.EnvShell), spec.CmdLog.SessionID()))
 		pipes, wireErr = spec.wireStreams(cmd, rec, capture)
+		beacon.cover(pipes.input, pipes.output)
 		return cmd
 	}
 
@@ -257,6 +266,8 @@ type streamPipes struct {
 	drains  []*os.File // owned relay descriptors, interrupted at expiry
 	stdin   []*os.File // input relay, stopped when the child exits
 	copiers []func()   // one per captured stream, run once the child has started
+
+	input, output []*os.File // the child's ends of the recorded streams
 }
 
 // wireStreams connects the child's three streams, teeing the ones being
@@ -277,6 +288,7 @@ func (spec RunSpec) wireStreams(cmd *exec.Cmd, rec *Recorder, capture streamCapt
 		pipes.drains = append(pipes.drains, pw)
 		pipes.stdin = append(pipes.stdin, pw)
 		cmd.Stdin = pr
+		pipes.input = append(pipes.input, pr)
 		stopR, stopW, err := os.Pipe()
 		if err != nil {
 			return pipes, err
@@ -299,6 +311,7 @@ func (spec RunSpec) wireStreams(cmd *exec.Cmd, rec *Recorder, capture streamCapt
 		pipes.drains = append(pipes.drains, pr)
 		cmd.Stdout = pw
 		pipes.child = append(pipes.child, pw)
+		pipes.output = append(pipes.output, pw)
 		output, err := sessionOutput(spec.Std.Out, !spec.ExpiryDeadline.IsZero(), &pipes.drains)
 		if err != nil {
 			return pipes, err
@@ -316,6 +329,7 @@ func (spec RunSpec) wireStreams(cmd *exec.Cmd, rec *Recorder, capture streamCapt
 		pipes.drains = append(pipes.drains, pr)
 		cmd.Stderr = pw
 		pipes.child = append(pipes.child, pw)
+		pipes.output = append(pipes.output, pw)
 		output, err := sessionOutput(spec.Std.Err, !spec.ExpiryDeadline.IsZero(), &pipes.drains)
 		if err != nil {
 			return pipes, err

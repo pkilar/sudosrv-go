@@ -194,6 +194,15 @@ func runRecorded(ctx context.Context, spec RunSpec, tio TerminalIO, metadataNest
 	if err != nil {
 		return Outcome{}, unavailable(err)
 	}
+	// Answer a logsh started inside this session that asks whether it is being
+	// recorded. Only a transcript of the output counts, and the answer must be
+	// on offer before the shell can start anything.
+	var beacon *recorderBeacon
+	if metadataNesting == nil && cfg.LogTTYOut {
+		beacon = startRecorderBeacon(meta.SessionID)
+		beacon.cover([]*os.File{slave}, []*os.File{slave})
+	}
+	defer beacon.close()
 	stopNotice := spec.startTerminalExpiryNotice(stdin, &owned, spec.Config)
 	defer stopNotice()
 
@@ -248,6 +257,8 @@ func runRecorded(ctx context.Context, spec RunSpec, tio TerminalIO, metadataNest
 
 	relayInput(input, pty.Master, rec)
 	relayOutput(pty.Master, tio.Out, rec)
+	// The transcript has ended, whether or not the shell has.
+	beacon.close()
 
 	outcome := child.Wait()
 	stopNotice()
