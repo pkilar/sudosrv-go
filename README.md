@@ -111,7 +111,8 @@ server:
 local_storage:
   log_directory: "/var/log/gosudo-io"
   # iolog_dir: "%{LIVEDIR}/%{user}"
-  # iolog_file: "%{seq}"
+  # iolog_file: "%{seq}"       # without %{seq}, %{rand} or XXXXXX, later sessions
+  #                            # replace earlier ones
   # iolog_mode: 0600             # one knob; file and directory modes derive from it
   #                              # (0600 -> file 0600, dir 0700; 0640 -> 0640/0750)
   # dir_permissions / file_permissions are deprecated overrides, kept so existing
@@ -649,7 +650,11 @@ This applies to new sessions too. If `iolog_dir`/`iolog_file` contain nothing
 unique (`%{seq}`, `%{rand}`, `XXXXXX`), a command whose path resolves to the
 directory of a command that is still running is refused, and sudo then does not
 run it unless `ignore_iolog_errors` is set. Once the first session has ended its
-directory is re-used as before.
+directory is re-used as before, as `sudo_logsrvd` re-uses it, and **the later
+session replaces the recording of the earlier one**. The server warns about such
+templates each time it loads its configuration, `-validate` included. Put
+`%{seq}`, `%{rand}` or a trailing `XXXXXX` in one of them unless that is what
+you want.
 
 A `RestartMessage` resumes only an interrupted session. It is refused when the
 session

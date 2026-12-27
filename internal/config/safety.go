@@ -112,6 +112,19 @@ func warnExposure(cfg *Config) {
 		return
 	}
 	warnSharedDirectory("local_storage.log_directory", cfg.LocalStorage.LogDirectory)
+	warnReusedSessionDirs(&cfg.LocalStorage)
+}
+
+// warnReusedSessionDirs reports templates under which sessions share a
+// directory. That is accepted, as sudo_logsrvd accepts it (IOLOG-049), and it
+// costs the earlier recording.
+func warnReusedSessionDirs(c *LocalStorageConfig) {
+	if c.UniqueSessionDirs() {
+		return
+	}
+	slog.Warn("local_storage.iolog_file has no %{seq}, %{rand} or XXXXXX: sessions that resolve to "+
+		"the same directory share it, and each later session replaces the files of the earlier ones",
+		"iolog_dir", c.IologDir, "iolog_file", c.IologFile)
 }
 
 // warnSharedDirectory reports a directory for audit data that somebody else

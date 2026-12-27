@@ -38,6 +38,13 @@ local_storage:
   # /tmp is only for trying the server out. In service, use a directory that the
   # server's user owns and nobody else can write to.
   log_directory: "/tmp/gosudo-io"
+  # iolog_dir and iolog_file name the directory of each session; these are the
+  # defaults. Keep %{seq}, %{rand} or a trailing XXXXXX in one of them. Without
+  # one, sessions that expand to the same path share a directory and each later
+  # one replaces the files of the earlier ones, as in sudo_logsrvd. The server
+  # warns about that when it loads the configuration.
+  # iolog_dir: "%{LIVEDIR}/%{user}"
+  # iolog_file: "%{seq}"
   # iolog_mode: 0600            # single knob, as in sudo_logsrvd. The file mode
   #                             # and directory mode are DERIVED from it: owner
   #                             # read+write are always forced on, only the
