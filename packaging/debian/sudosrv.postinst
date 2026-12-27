@@ -1,0 +1,43 @@
+#!/bin/sh
+# SPDX-License-Identifier: Apache-2.0
+set -e
+
+conf=/etc/sudosrv/config.yaml
+
+# The configuration may hold api.auth_token, so it is 0640 root:sudosrv.
+#
+# Only a file that still has the shipped content is changed. dpkg keeps an
+# existing conffile's owner and mode across upgrades, so the old 0644 root:root
+# has to be corrected here; an edited file, or one with another owner or a
+# dpkg-statoverride, is the administrator's and is left as it is.
+restrict_config() {
+	[ -f "$conf" ] && [ ! -L "$conf" ] || return 0
+	if dpkg-statoverride --list "$conf" >/dev/null 2>&1; then
+		return 0
+	fi
+	shipped=$(dpkg-query -W -f='${Conffiles}\n' sudosrv |
+		awk -v f="$conf" '$1 == f { print $2 }')
+	current=$(md5sum "$conf" | cut -d' ' -f1)
+	case "$current:$(stat -c '%U:%G:%a' "$conf")" in
+	"$shipped":root:root:640 | "$shipped":root:root:644)
+		chgrp sudosrv "$conf"
+		chmod 0640 "$conf"
+		;;
+	*:*[4567])
+		echo "sudosrv: $conf is world-readable. If it holds a secret, run:" >&2
+		echo "sudosrv:   chgrp sudosrv $conf && chmod 0640 $conf" >&2
+		;;
+	esac
+}
+
+# Before #DEBHELPER#, which starts the service: the daemon has to be able to
+# read its configuration by then. That needs the account first; the generated
+# code below creates it again, which changes nothing.
+if [ "$1" = configure ]; then
+	systemd-sysusers sudosrv.conf
+	restrict_config
+fi
+
+#DEBHELPER#
+
+exit 0

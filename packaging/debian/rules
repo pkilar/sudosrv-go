@@ -52,7 +52,7 @@ override_dh_auto_install:
 	# machine by shipping THAT MACHINE'S local config -- debug log level and all
 	# -- to every user, as a conffile they then had to fight on upgrade. The
 	# packaged default is a tracked file shared with the other two formats.
-	install -D -m 0644 packaging/config/sudosrv.yaml \
+	install -D -m 0640 packaging/config/sudosrv.yaml \
 		$(CURDIR)/debian/sudosrv/etc/sudosrv/config.yaml
 
 	# Install systemd service (the one shared copy, not the RPM's tree)
@@ -106,6 +106,14 @@ override_dh_auto_install:
 # For the same reason they must NOT be removed in the clean target: dpkg-
 # buildpackage runs `debian/rules clean` first, so deleting them there would
 # put the sysusers file back out of scope before the binary target plans.
+
+# dh_fixperms makes every file world-readable. The configuration may hold
+# api.auth_token; sudosrv.postinst gives it the service group.
+override_dh_fixperms:
+	dh_fixperms
+	if [ -f debian/sudosrv/etc/sudosrv/config.yaml ]; then \
+		chmod 0640 debian/sudosrv/etc/sudosrv/config.yaml; \
+	fi
 
 override_dh_auto_test:
 	# Run tests

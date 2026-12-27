@@ -104,6 +104,17 @@ default ports are unaffected.
 The unit sets `UMask=0027`: nothing the daemon creates is open to "other", and a
 group-readable `iolog_mode` such as `0640` still takes effect.
 
+## File modes
+
+`/etc/sudosrv/config.yaml` is installed `0640 root:sudosrv`, because it may hold
+`api.auth_token`, and logrotate creates the event log `0640 sudosrv:sudosrv`.
+
+The group cannot be recorded in a `.deb` or an Arch package, where the account
+does not exist at build time, so `debian/sudosrv.postinst` and
+`arch/sudosrv.install` set it; the RPM records it in `%attr`. An upgrade does
+not change the owner or mode of a configuration file the administrator edited; a
+world-readable one gets a message naming the command.
+
 ## Verification
 
 Recipes that parse prove nothing. The standard is that a package manager has

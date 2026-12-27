@@ -107,7 +107,7 @@ install -m 0755 sudosrv %{buildroot}%{_bindir}/sudosrv
 
 # Install configuration file
 install -d %{buildroot}%{_sysconfdir}/sudosrv
-install -m 0644 packaging/config/sudosrv.yaml %{buildroot}%{_sysconfdir}/sudosrv/config.yaml
+install -m 0640 packaging/config/sudosrv.yaml %{buildroot}%{_sysconfdir}/sudosrv/config.yaml
 
 # Install systemd service file
 install -d %{buildroot}%{_unitdir}
@@ -167,6 +167,14 @@ install -D -m 0644 packaging/man/logsh.8 %{buildroot}%{_mandir}/man8/logsh.8
 # and the entries were never applied -- masked only because %%files ships both
 # directories with %%attr. Point at the installed file instead.
 %tmpfiles_create %{_tmpfilesdir}/%{name}.conf
+# rpm leaves an edited configuration with its old mode on upgrade. Say so rather
+# than change a file the administrator owns.
+case $(stat -c %%a %{_sysconfdir}/sudosrv/config.yaml 2>/dev/null) in
+*[4567])
+    echo "sudosrv: %{_sysconfdir}/sudosrv/config.yaml is world-readable. If it holds a secret, run:"
+    echo "sudosrv:   chgrp sudosrv %{_sysconfdir}/sudosrv/config.yaml && chmod 0640 %{_sysconfdir}/sudosrv/config.yaml"
+    ;;
+esac
 
 %preun
 # Stop and disable the service
@@ -215,7 +223,9 @@ exit 0
 
 %files
 %{_bindir}/sudosrv
-%config(noreplace) %{_sysconfdir}/sudosrv/config.yaml
+# Not world-readable: it may hold api.auth_token. The daemon reads it through the
+# group.
+%config(noreplace) %attr(0640,root,sudosrv) %{_sysconfdir}/sudosrv/config.yaml
 %{_unitdir}/sudosrv.service
 %{_sysusersdir}/sudosrv.conf
 %{_tmpfilesdir}/sudosrv.conf
