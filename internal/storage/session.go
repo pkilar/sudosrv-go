@@ -500,17 +500,13 @@ func generateLogID(sessionUUID uuid.UUID, relativePath string) string {
 
 // NewSession creates a new local storage session handler.
 func NewSession(sessionUUID uuid.UUID, acceptMsg *pb.AcceptMessage, cfg *config.LocalStorageConfig) (*Session, error) {
-	sessionDir, err := buildSessionPath(sessionUUID, cfg, acceptMsg)
-	if err != nil {
-		return nil, fmt.Errorf("failed to build session path: %w", err)
-	}
-
 	// The directory is created before log_id is derived: an mkdtemp template
-	// makes createSessionDir return a different path than buildSessionPath
-	// produced, and log_id must name the directory that really exists. C does
-	// the same, setting evlog->iolog_path from the buffer iolog_mkpath rewrote
+	// (and the legacy-layout fallback of createUUIDSessionDir) makes the
+	// created path differ from the one buildSessionPath produced, and log_id
+	// must name the directory that really exists. C does the same, setting
+	// evlog->iolog_path from the buffer iolog_mkpath rewrote
 	// (logsrvd/iolog_writer.c:622-630).
-	sessionDir, err = createSessionDir(sessionDir, os.FileMode(cfg.EffectiveDirMode()))
+	sessionDir, err := makeSessionDir(sessionUUID, cfg, acceptMsg)
 	if err != nil {
 		return nil, fmt.Errorf("failed to create session directory: %w", err)
 	}
@@ -574,13 +570,9 @@ var _ sessions.MetadataProvider = (*EventSession)(nil)
 // NewEventSession creates a local metadata-only session for an accepted command
 // where ExpectIobufs is false.
 func NewEventSession(sessionUUID uuid.UUID, acceptMsg *pb.AcceptMessage, cfg *config.LocalStorageConfig) (_ *EventSession, retErr error) {
-	sessionDir, err := buildSessionPath(sessionUUID, cfg, acceptMsg)
-	if err != nil {
-		return nil, fmt.Errorf("failed to build event session path: %w", err)
-	}
 	// Create the directory before deriving log_id; see NewSession for why the
 	// order matters when iolog_file is an mkdtemp template.
-	sessionDir, err = createSessionDir(sessionDir, os.FileMode(cfg.EffectiveDirMode()))
+	sessionDir, err := makeSessionDir(sessionUUID, cfg, acceptMsg)
 	if err != nil {
 		return nil, fmt.Errorf("failed to create event session directory: %w", err)
 	}
@@ -833,9 +825,12 @@ func createSessionDir(path string, perm os.FileMode) (string, error) {
 	return "", fmt.Errorf("failed to create unique directory for template %s after %d attempts", path, mkdtempAttempts)
 }
 
-// UUIDHierarchyPath is the default session directory for a UUID: the aa/bb/cc
-// fan-out used when no iolog_dir template is configured, which keeps any single
-// directory from accumulating every session on the host.
+// UUIDHierarchyPath is the default session directory for a UUID, used when no
+// iolog_dir/iolog_file template is configured: an aa/bb/cc fan-out over the
+// first three bytes, which keeps any single directory from accumulating every
+// session on the host, and a leaf named after the whole UUID. The fan-out
+// levels alone are only 24 bits and are shared by unrelated sessions; the leaf
+// is what makes the directory belong to one session.
 //
 // Exported because internal/connection needs the same layout for reject records
 // and previously open-coded it. Two copies of a directory layout is the kind of
@@ -851,14 +846,80 @@ func createSessionDir(path string, perm os.FileMode) (string, error) {
 // pileup this hierarchy exists to avoid. Guarded by
 // TestUUIDHierarchySpreadsSessions.
 func UUIDHierarchyPath(logDirectory string, sessionUUID uuid.UUID) string {
-	sessID := sessionUUID.String()[:6]
-	return filepath.Join(logDirectory, sessID[:2], sessID[2:4], sessID[4:6])
+	sessID := sessionUUID.String()
+	return filepath.Join(logDirectory, sessID[:2], sessID[2:4], sessID[4:6], sessID)
+}
+
+// usesUUIDHierarchy reports whether sessions are filed by UUIDHierarchyPath
+// rather than by the iolog_dir/iolog_file templates.
+func usesUUIDHierarchy(cfg *config.LocalStorageConfig) bool {
+	return cfg.IologDir == "" || cfg.IologFile == ""
+}
+
+// makeSessionDir creates the directory of a NEW session and returns the path
+// that was actually created, which is what log_id must name.
+//
+// The two layouts differ deliberately. A templated path may name a directory
+// that already exists, and is then re-used as C does (IOLOG-049). A UUID-layout
+// leaf is this server's own name for exactly one session, so finding it already
+// there means two sessions are about to share it, and the new one is refused.
+func makeSessionDir(sessionUUID uuid.UUID, cfg *config.LocalStorageConfig, acceptMsg *pb.AcceptMessage) (string, error) {
+	path, err := buildSessionPath(sessionUUID, cfg, acceptMsg)
+	if err != nil {
+		return "", fmt.Errorf("failed to build session path: %w", err)
+	}
+	perm := os.FileMode(cfg.EffectiveDirMode())
+	if usesUUIDHierarchy(cfg) {
+		return createUUIDSessionDir(path, perm)
+	}
+	return createSessionDir(path, perm)
+}
+
+// createUUIDSessionDir exclusively creates the leaf of the UUID layout.
+//
+// The layout used to end at aa/bb/cc, so an upgraded log directory holds
+// sessions AT that level. A new session is not nested inside one of those:
+// `sudoreplay -l` does not descend into a directory that has a `log` file, and
+// expiring the old session by removing its directory would take the new one
+// with it. Such a session goes one level up, to aa/bb/<uuid>.
+func createUUIDSessionDir(path string, perm os.FileMode) (string, error) {
+	parent := filepath.Dir(path)
+	occupied, err := holdsSessionRecord(parent)
+	if err != nil {
+		return "", err
+	}
+	if occupied {
+		parent = filepath.Dir(parent)
+		path = filepath.Join(parent, filepath.Base(path))
+	}
+	if err := os.MkdirAll(parent, perm); err != nil {
+		return "", err
+	}
+	if err := os.Mkdir(path, perm); err != nil {
+		return "", fmt.Errorf("session directory must be new: %w", err)
+	}
+	return path, nil
+}
+
+// holdsSessionRecord reports whether dir is itself a session or event record
+// directory.
+func holdsSessionRecord(dir string) (bool, error) {
+	for _, name := range []string{fileUUID, fileLog, fileLogJSON} {
+		_, err := os.Lstat(filepath.Join(dir, name))
+		if err == nil {
+			return true, nil
+		}
+		if !errors.Is(err, fs.ErrNotExist) {
+			return false, fmt.Errorf("failed to inspect %s: %w", dir, err)
+		}
+	}
+	return false, nil
 }
 
 // buildSessionPath constructs the full path to the log directory based on config settings.
 func buildSessionPath(sessionUUID uuid.UUID, cfg *config.LocalStorageConfig, acceptMsg *pb.AcceptMessage) (string, error) {
 	// If iolog_dir is not configured, use a simple default behavior.
-	if cfg.IologDir == "" || cfg.IologFile == "" {
+	if usesUUIDHierarchy(cfg) {
 		return UUIDHierarchyPath(cfg.LogDirectory, sessionUUID), nil
 	}
 

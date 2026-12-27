@@ -206,8 +206,8 @@ func TestStorageSession(t *testing.T) {
 			t.Fatalf("HandleClientMessage(Accept) failed: %v", err)
 		}
 
-		// The old default path uses the first 6 chars of the log ID.
-		sessDir := filepath.Join(tmpDir, "a1/b2/c3")
+		// The default path fans out on the first 6 chars of the UUID and ends in the whole UUID.
+		sessDir := UUIDHierarchyPath(tmpDir, sessionUUID)
 		if _, err := os.Stat(sessDir); os.IsNotExist(err) {
 			t.Fatalf("Session directory '%s' for old default path was not created", sessDir)
 		}
@@ -547,7 +547,7 @@ func TestStorageSession(t *testing.T) {
 		}
 
 		// Verify log.json contains signal and core dump info
-		sessDir := filepath.Join(tmpDir, "a1/b2/c3")
+		sessDir := UUIDHierarchyPath(tmpDir, sessionUUID)
 		logJSONPath := filepath.Join(sessDir, "log.json")
 		data, err := os.ReadFile(logJSONPath)
 		if err != nil {
@@ -607,7 +607,7 @@ func TestStorageSession(t *testing.T) {
 		}
 
 		// Verify log.json contains the alert
-		sessDir := filepath.Join(tmpDir, "a1/b2/c3")
+		sessDir := UUIDHierarchyPath(tmpDir, sessionUUID)
 		logJSONPath := filepath.Join(sessDir, "log.json")
 		data, err := os.ReadFile(logJSONPath)
 		if err != nil {
@@ -675,7 +675,7 @@ func TestStorageSession(t *testing.T) {
 		}
 
 		// Verify log.json
-		sessDir := filepath.Join(tmpDir, "a1/b2/c3")
+		sessDir := UUIDHierarchyPath(tmpDir, sessionUUID)
 		data, err := os.ReadFile(filepath.Join(sessDir, "log.json"))
 		if err != nil {
 			t.Fatalf("Failed to read log.json: %v", err)
@@ -745,7 +745,7 @@ func TestStorageSession(t *testing.T) {
 		}
 
 		// Verify log.json
-		sessDir := filepath.Join(tmpDir, "a1/b2/c3")
+		sessDir := UUIDHierarchyPath(tmpDir, sessionUUID)
 		data, err := os.ReadFile(filepath.Join(sessDir, "log.json"))
 		if err != nil {
 			t.Fatalf("Failed to read log.json: %v", err)
@@ -813,7 +813,7 @@ func TestStorageSession(t *testing.T) {
 		}
 
 		// Verify log.json has 3 sub-commands
-		sessDir := filepath.Join(tmpDir, "a1/b2/c3")
+		sessDir := UUIDHierarchyPath(tmpDir, sessionUUID)
 		data, err := os.ReadFile(filepath.Join(sessDir, "log.json"))
 		if err != nil {
 			t.Fatalf("Failed to read log.json: %v", err)
@@ -914,7 +914,7 @@ func TestNoLogJSONRewriteOnIoEvents(t *testing.T) {
 
 	// Pin log.json mtime to a known past value; any subsequent write would
 	// update it to "now", detectably different even at coarse FS resolution.
-	sessDir := filepath.Join(tmpDir, "a1/b2/c3")
+	sessDir := UUIDHierarchyPath(tmpDir, sessionUUID)
 	logJSONPath := filepath.Join(sessDir, "log.json")
 	pinnedTime := time.Now().Add(-1 * time.Hour).Truncate(time.Second)
 	if err := os.Chtimes(logJSONPath, pinnedTime, pinnedTime); err != nil {
@@ -1352,7 +1352,7 @@ func TestOnDemandIoFileCreation(t *testing.T) {
 		t.Fatalf("HandleClientMessage(Accept) failed: %v", err)
 	}
 
-	sessDir := filepath.Join(tmpDir, "a1/b2/c3")
+	sessDir := UUIDHierarchyPath(tmpDir, sessionUUID)
 
 	// stdout, stderr, ttyout should exist after initialization
 	for _, name := range []string{"stdout", "stderr", "ttyout"} {
@@ -1441,7 +1441,7 @@ func TestDefaultValuesForAbsentFields(t *testing.T) {
 	}
 
 	// Read log.json and verify defaults
-	sessDir := filepath.Join(tmpDir, "a1/b2/c3")
+	sessDir := UUIDHierarchyPath(tmpDir, sessionUUID)
 	logJSONPath := filepath.Join(sessDir, "log.json")
 	data, err := os.ReadFile(logJSONPath)
 	if err != nil {
@@ -1524,7 +1524,7 @@ func TestTimingFileIntegerFormat(t *testing.T) {
 	}
 
 	// Read and verify timing file
-	sessDir := filepath.Join(tmpDir, "a1/b2/c3")
+	sessDir := UUIDHierarchyPath(tmpDir, sessionUUID)
 	timingContent, err := os.ReadFile(filepath.Join(sessDir, "timing"))
 	if err != nil {
 		t.Fatalf("Failed to read timing file: %v", err)
@@ -1605,7 +1605,7 @@ func TestPasswordFilterIgnoresNonTTYStreams(t *testing.T) {
 		t.Fatalf("HandleClientMessage(StdinBuf) failed: %v", err)
 	}
 
-	sessDir := filepath.Join(tmpDir, "a1/b2/c3")
+	sessDir := UUIDHierarchyPath(tmpDir, sessionUUID)
 	stdinContent, err := os.ReadFile(filepath.Join(sessDir, "stdin"))
 	if err != nil {
 		t.Fatalf("Failed to read stdin file: %v", err)
@@ -1656,7 +1656,7 @@ func TestPasswordFilterMasksTTYStreams(t *testing.T) {
 		t.Fatalf("HandleClientMessage(TtyinBuf) failed: %v", err)
 	}
 
-	ttyinContent, err := os.ReadFile(filepath.Join(tmpDir, "a1/b2/c3", "ttyin"))
+	ttyinContent, err := os.ReadFile(filepath.Join(UUIDHierarchyPath(tmpDir, sessionUUID), "ttyin"))
 	if err != nil {
 		t.Fatalf("Failed to read ttyin file: %v", err)
 	}
