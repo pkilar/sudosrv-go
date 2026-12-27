@@ -43,12 +43,16 @@ var errNotRegularFile = errors.New("not a regular file")
 // sidecarFile is what eventSidecar needs of its open file.
 type sidecarFile interface {
 	io.WriteCloser
+	Sync() error
 	Truncate(size int64) error
 }
 
 // eventSidecar appends records to a session's event sidecar. The file is opened
-// on the first record, so a session without events has none. The caller holds
-// the session's writer claim, which makes this the file's only writer.
+// on the first record, so a session without events has none. Each record is on
+// disk before append returns, as is the file's directory entry: an event is
+// acknowledged or refused by itself, with no later commit point or atomic
+// rewrite to make it durable. The caller holds the session's writer claim, which
+// makes this the file's only writer.
 type eventSidecar struct {
 	root *os.Root
 	perm os.FileMode
@@ -58,6 +62,15 @@ type eventSidecar struct {
 	size   int64       // length of file up to the last complete record
 	torn   bool        // the file ends part way through a line
 	closed bool
+
+	// entrySynced is set once the session directory has been synced. It is not
+	// taken from having created the file: an earlier run, or an earlier attempt,
+	// may have created it and failed before the sync.
+	entrySynced bool
+
+	// Seams for tests; nil otherwise.
+	syncDir    func(*os.Root) error // replaces syncRootDir
+	beforeOpen func()               // runs between examining and opening the file
 }
 
 // append writes record as one line with a single Write. The "type" and
@@ -83,21 +96,50 @@ func (e *eventSidecar) append(kind string, record map[string]any) error {
 			return fmt.Errorf("failed to open %s: %w", fileEvents, err)
 		}
 	}
+	if !e.entrySynced {
+		if err := e.syncEntry(); err != nil {
+			return fmt.Errorf("failed to record %s event: sync session directory: %w", kind, err)
+		}
+		e.entrySynced = true
+	}
 	// A crash or a failed rollback can leave a partial line behind. It stays,
 	// and the new record starts on a line of its own.
 	if e.torn {
 		line = append([]byte{'\n'}, line...)
 	}
-	if _, err := e.file.Write(line); err != nil {
+	step := "write"
+	_, err = e.file.Write(line)
+	if err == nil {
+		step, err = "sync", e.file.Sync()
+	}
+	if err != nil {
 		// The record is not acknowledged, so take back whatever part of it
 		// reached the file. The next record reopens and re-examines the file.
 		err = errors.Join(err, e.file.Truncate(e.size), e.file.Close())
 		e.file = nil
-		return fmt.Errorf("failed to write %s event to %s: %w", kind, fileEvents, err)
+		return fmt.Errorf("failed to %s %s event in %s: %w", step, kind, fileEvents, err)
 	}
 	e.size += int64(len(line))
 	e.torn = false
 	return nil
+}
+
+// syncEntry makes the sidecar's name in the session directory durable.
+func (e *eventSidecar) syncEntry() error {
+	if e.syncDir != nil {
+		return e.syncDir(e.root)
+	}
+	return syncRootDir(e.root)
+}
+
+// syncRootDir syncs the directory root has open, and with it the names in it.
+func syncRootDir(root *os.Root) (retErr error) {
+	dir, err := root.Open(".")
+	if err != nil {
+		return err
+	}
+	defer func() { retErr = errors.Join(retErr, dir.Close()) }()
+	return dir.Sync()
 }
 
 // open opens the sidecar for appending, creating it if it is not there.
@@ -110,6 +152,9 @@ func (e *eventSidecar) open() (retErr error) {
 	const flag = os.O_WRONLY | os.O_APPEND
 
 	before, err := e.root.Lstat(fileEvents)
+	if e.beforeOpen != nil {
+		e.beforeOpen()
+	}
 	if errors.Is(err, fs.ErrNotExist) {
 		f, err := e.root.OpenFile(fileEvents, flag|os.O_CREATE|os.O_EXCL, e.perm)
 		if err != nil {

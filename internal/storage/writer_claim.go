@@ -27,6 +27,11 @@ var sessionWriters = struct {
 	held map[dirIdentity]bool
 }{held: make(map[dirIdentity]bool)}
 
+// beforeSessionLock is a seam for tests, nil otherwise. It runs just before a
+// session's advisory lock is taken, the last moment at which another process can
+// still change the session.
+var beforeSessionLock func()
+
 // writerClaim is the exclusive right to write one session directory. Every
 // session holds one from before its first write until Close. The directory must
 // stay open for as long as the claim is held, which keeps its identity from
@@ -106,6 +111,9 @@ func claimNewSession(root *os.Root, perm os.FileMode, createTiming bool) (_ *wri
 // lockFile takes the advisory lock on f, which keeps other processes out of the
 // session. The claim owns f from here on, and closes it even on failure.
 func (c *writerClaim) lockFile(f *os.File) error {
+	if beforeSessionLock != nil {
+		beforeSessionLock()
+	}
 	if err := lockExclusive(f); err != nil {
 		return errors.Join(fmt.Errorf("failed to lock timing file: %w", err), f.Close())
 	}
