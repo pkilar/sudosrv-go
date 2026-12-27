@@ -648,6 +648,13 @@ func Validate(cfg *Config) error {
 	if cfg.Server.Mode != "local" && cfg.Server.Mode != "relay" {
 		return fmt.Errorf("invalid server mode: %s (must be 'local' or 'relay')", cfg.Server.Mode)
 	}
+	// Checked here, whether or not -log-level overrides it, so that startup
+	// refuses whatever a reload would refuse. Empty means the default.
+	if level := cfg.Server.ServerOperationalLogLevel; level != "" {
+		if _, err := ParseLogLevel(level); err != nil {
+			return fmt.Errorf("server.server_operational_log_level: %w", err)
+		}
+	}
 	if cfg.Server.ListenAddress == "" && cfg.Server.ListenAddressTLS == "" {
 		return fmt.Errorf("at least one listen address must be configured")
 	}

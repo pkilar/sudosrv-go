@@ -294,8 +294,10 @@ A reload is all or nothing. If anything in it fails (the file does not load or v
 a TLS file cannot be read or parsed, the event log cannot be opened, a new listen
 address cannot be bound, the log level is unknown), the reload is rejected, the error is
 logged and the whole previous configuration stays in force: listeners, TLS settings,
-event log and log level. A logfile named by a rejected configuration may already have
-been created, empty. Replace a CA bundle atomically (write a new file, then rename it
+event log and log level. The one thing a rejected reload still does is reopen the event
+logfile in force, so that logrotate's reload keeps working while the file holds a
+mistake. A logfile named by a rejected configuration may already have been created,
+empty. Replace a CA bundle atomically (write a new file, then rename it
 into place): a bundle cut short after its first certificate still parses.
 
 (A certificate and key renewed in place are also picked up without a signal, at the next

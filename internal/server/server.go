@@ -463,34 +463,68 @@ func (s *Server) waitForGoroutines(shutdownTimeout time.Duration) {
 // configuration in place (logsrvd/logsrvd.c:1879-1890). Everything that can
 // fail is done first, by prepareReload, without touching the running server;
 // only when all of it has succeeded is it put in force.
+//
+// The one thing a rejected reload still does is reopen the event logfile in
+// force: see rejectReload.
 func (s *Server) reload() {
-	newCfg, err := config.LoadConfigRequired(s.configPath)
+	newCfg, plan, err := s.buildReload()
 	if err != nil {
-		slog.Error("Config reload failed: could not load config; keeping previous config",
-			"path", s.configPath, "error", err)
-		return
-	}
-	if err := config.Validate(newCfg); err != nil {
-		slog.Error("Config reload rejected: validation failed; keeping previous config", "path", s.configPath, "error", err)
-		return
-	}
-
-	oldCfg := s.config.Load()
-	if reason := restartRequiredReloadChange(oldCfg, newCfg); reason != "" {
-		slog.Error("Config reload rejected: change requires restart; keeping previous config",
-			"path", s.configPath,
-			"reason", reason)
-		return
-	}
-
-	plan, err := s.prepareReload(newCfg)
-	if err != nil {
-		slog.Error("Config reload rejected; keeping previous config", "path", s.configPath, "error", err)
+		s.rejectReload(err)
 		return
 	}
 	s.commitReload(newCfg, plan)
 
 	slog.Info("Config reload complete", "path", s.configPath)
+}
+
+// buildReload reads the configuration file and builds what it asks for,
+// without touching the running server.
+func (s *Server) buildReload() (*config.Config, *reloadPlan, error) {
+	cfg, err := config.LoadConfigRequired(s.configPath)
+	if err != nil {
+		return nil, nil, fmt.Errorf("could not load config: %w", err)
+	}
+	if err := config.Validate(cfg); err != nil {
+		return nil, nil, fmt.Errorf("validation failed: %w", err)
+	}
+	if reason := restartRequiredReloadChange(s.config.Load(), cfg); reason != "" {
+		return nil, nil, fmt.Errorf("change requires restart: %s", reason)
+	}
+	plan, err := s.prepareReload(cfg)
+	if err != nil {
+		return nil, nil, err
+	}
+	return cfg, plan, nil
+}
+
+// rejectReload keeps the running configuration and says so. SIGHUP is also how
+// logrotate asks for the event logfile to be reopened, and a mistake elsewhere
+// in the configuration must not leave events going to the rotated file, to be
+// lost when that is compressed or removed. So the logfile in force is reopened
+// first.
+func (s *Server) rejectReload(cause error) {
+	cfg := s.config.Load()
+	eventLog := eventlog.SettingsFrom(cfg)
+	if eventLog.Type == eventlog.TypeLogfile {
+		if err := eventlog.Global.Configure(eventLog); err != nil {
+			slog.Error("Config reload: could not reopen the event logfile in force; events still go to the file opened before",
+				"path", eventLog.FilePath, "error", err)
+		}
+	}
+
+	level := cfg.Server.ServerOperationalLogLevel
+	if s.logLevel != nil {
+		level = s.logLevel.Level().String()
+	}
+	slog.Error("Config reload rejected; keeping previous config: its listeners, TLS settings, log level and event log stay in force",
+		"path", s.configPath, "error", cause,
+		"listen_address", cfg.Server.ListenAddress,
+		"listen_address_tls", cfg.Server.ListenAddressTLS,
+		"tls_cacert_file", cfg.Server.TLSCACertFile,
+		"tls_check_peer", cfg.Server.TLSCheckPeer,
+		"log_level", level,
+		"eventlog_type", eventLog.Type,
+		"eventlog_path", eventLog.FilePath)
 }
 
 // reloadPlan is everything a new configuration needs, built but not in force.
