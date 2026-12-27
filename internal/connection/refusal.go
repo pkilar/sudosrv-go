@@ -4,6 +4,7 @@
 package connection
 
 import (
+	"fmt"
 	"unicode/utf8"
 
 	"sudosrv/internal/eventlog"
@@ -30,6 +31,46 @@ func (h *Handler) recordRefusal(acceptMsg *pb.AcceptMessage, inSession bool, cau
 		h.logID, h.acceptInfo = "", nil
 	}
 	h.emitEvent(eventlog.Alert, refusedInfo(acceptMsg), refusalReasonPrefix+cause)
+}
+
+// recordUnstored writes the event-log record of a reject, alert or exit inside
+// a session that could not be stored. Like a refused command it is an alert,
+// carrying the session's log ID and the cause. What the message said goes into
+// the reason, since it may now be recorded nowhere else. A sub-command's accept
+// is left to recordRefusal, and I/O has no event-log record.
+func (h *Handler) recordUnstored(clientMsg *pb.ClientMessage, cause string) {
+	var (
+		info *eventInfo
+		what string
+	)
+	switch m := clientMsg.Type.(type) {
+	case *pb.ClientMessage_RejectMsg:
+		info = newEventInfo(m.RejectMsg.GetInfoMsgs())
+		what = fmt.Sprintf("sub-command reject (%s)", m.RejectMsg.GetReason())
+	case *pb.ClientMessage_AlertMsg:
+		info = newEventInfo(m.AlertMsg.GetInfoMsgs())
+		what = fmt.Sprintf("alert (%s)", m.AlertMsg.GetReason())
+	case *pb.ClientMessage_ExitMsg:
+		what = fmt.Sprintf("exit status %d", m.ExitMsg.GetExitValue())
+		if signal := m.ExitMsg.GetSignal(); signal != "" {
+			what = "exit by signal " + signal
+		}
+	default:
+		return
+	}
+	// An exit names nothing, and nor need an alert: the session's command does.
+	incomplete := false
+	if info == nil || len(info.strings) == 0 {
+		info = newEventInfo(nil)
+		if h.acceptInfo != nil {
+			info, incomplete = h.acceptInfo, h.acceptInfo.incomplete
+		}
+	}
+	reason := refusalReasonPrefix + what + " not stored: " + cause
+	if incomplete {
+		reason += "; " + incompleteEventReason
+	}
+	h.emitEvent(eventlog.Alert, info, reason)
 }
 
 // refusedInfo returns what the event log takes from a refused AcceptMessage.

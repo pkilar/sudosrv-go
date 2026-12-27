@@ -236,8 +236,9 @@ func TestSubCommandOfAnEventOnlySessionHasNoOffset(t *testing.T) {
 	}
 }
 
-// The store refusing or failing a message must not cost the audit line.
-func TestSubCommandIsLoggedEvenIfTheSessionCannotStoreIt(t *testing.T) {
+// The store failing a message must not cost the audit line, which is then the
+// alert that every refused command gets.
+func TestSubCommandThatCannotBeStoredIsLoggedAsAnAlert(t *testing.T) {
 	for _, msg := range []*pb.ClientMessage{acceptAt(101, 0, "/bin/sub", false), rejectAt(101, "/bin/sub"), inSessionAlert()} {
 		read := eventLogAs(t, eventlog.FormatJSON)
 		h, done := newEventTestHandler(t)
@@ -249,23 +250,8 @@ func TestSubCommandIsLoggedEvenIfTheSessionCannotStoreIt(t *testing.T) {
 		if _, err := h.processMessage(msg); !errors.Is(err, errDiskFull) {
 			t.Fatalf("processMessage(%T): err = %v, want %v", msg.Type, err, errDiskFull)
 		}
-		// An AcceptMessage answered with an error also leaves the alert
-		// every refused command gets.
-		want := []string{"accept"}
-		switch {
-		case msg.GetAcceptMsg() != nil:
-			want = append(want, "accept", "alert")
-		case msg.GetRejectMsg() != nil:
-			want = append(want, "reject")
-		default:
-			want = append(want, "alert")
-		}
-		var got []string
 		events := decodeEvents(t, read())
-		for _, e := range events {
-			got = append(got, e.Event)
-		}
-		if !slices.Equal(got, want) {
+		if want := []string{"accept", "alert"}; !slices.Equal(eventNames(events), want) {
 			t.Errorf("%T: got events %+v, want %v", msg.Type, events, want)
 		}
 	}

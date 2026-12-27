@@ -378,10 +378,9 @@ func TestRefusedSubCommandNamesItsSession(t *testing.T) {
 	for name, sub := range map[string]struct {
 		replace map[string]string
 		cause   string
-		accepts int
 	}{
-		"store fails":      {map[string]string{"command": "/bin/id"}, "disk on fire", 1},
-		"field over bound": {map[string]string{"command": "/bin/id", "runuser": strings.Repeat("r", protocol.LoginNameMax+1)}, "runuser is 256 bytes", 0},
+		"store fails":      {map[string]string{"command": "/bin/id"}, "disk on fire"},
+		"field over bound": {map[string]string{"command": "/bin/id", "runuser": strings.Repeat("r", protocol.LoginNameMax+1)}, "runuser is 256 bytes"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			records := eventRecordsToFile(t)
@@ -397,8 +396,7 @@ func TestRefusedSubCommandNamesItsSession(t *testing.T) {
 			}
 			lh.expectReturned(t)
 
-			// A sub-command is logged as accepted before it is stored, so
-			// that record is there too unless the message itself was refused.
+			// A sub-command that was not stored is not logged as accepted.
 			var alerts []map[string]any
 			subAccepts := 0
 			for _, record := range records() {
@@ -409,8 +407,8 @@ func TestRefusedSubCommandNamesItsSession(t *testing.T) {
 					subAccepts++
 				}
 			}
-			if subAccepts != sub.accepts {
-				t.Errorf("sub-command accept records = %d, want %d", subAccepts, sub.accepts)
+			if subAccepts != 0 {
+				t.Errorf("sub-command accept records = %d, want none", subAccepts)
 			}
 			if len(alerts) != 1 {
 				t.Fatalf("alerts = %v, want one", alerts)

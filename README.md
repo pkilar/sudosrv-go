@@ -496,9 +496,12 @@ may still have run. sudo sends the accept of a command without I/O logging and
 does not wait for the answer, and by default it ignores log errors. The record
 follows `alert_priority`, so `none` there drops it.
 
-A sub-command inside a session is logged as accepted before it is stored. If
-storing it then fails, the alert follows that line: the command is in the event
-log but not in the session.
+Inside a session, the event log gets a sub-command's accept or reject, an alert
+or the exit only once the session has stored it. A message that cannot be stored
+leaves the same kind of alert instead, with the session's log ID, so the event
+log never claims a record the server does not hold. The reason says what was
+lost, such as `exit status 1 not stored`, and why. An exit is reported this way
+even with `log_exit: false`.
 
 ### Messages the server refuses
 

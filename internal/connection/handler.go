@@ -630,8 +630,7 @@ func (h *Handler) dispatchMessage(clientMsg *pb.ClientMessage) (*pb.ServerMessag
 		if err := protocol.ValidateClientMessage(clientMsg, open); err != nil {
 			return nil, err
 		}
-		h.emitSessionEvent(clientMsg)
-		return h.session.HandleClientMessage(clientMsg)
+		return h.storeInSession(clientMsg)
 	}
 
 	// These are recorded or acted on, so they are checked before anything is
@@ -719,10 +718,38 @@ func (h *Handler) emitEvent(t eventlog.EventType, info *eventInfo, reason string
 	eventlog.Global.Log(e)
 }
 
+// storeInSession hands a message to the running session and only then writes
+// what it reports to the event log, which must not claim a record that is not
+// on disk. A message that could not be stored leaves an alert instead.
+func (h *Handler) storeInSession(clientMsg *pb.ClientMessage) (*pb.ServerMessage, error) {
+	returned := false
+	defer func() {
+		if returned {
+			return
+		}
+		// A panic is passing through, which processMessage does not see.
+		const cause = "the server failed while storing it"
+		if accept := clientMsg.GetAcceptMsg(); accept != nil {
+			h.recordRefusal(accept, true, cause)
+		}
+		h.recordUnstored(clientMsg, cause)
+	}()
+	resp, err := h.session.HandleClientMessage(clientMsg)
+	returned = true
+	switch {
+	case err != nil:
+		h.recordUnstored(clientMsg, err.Error())
+	case resp.GetError() != "":
+		h.recordUnstored(clientMsg, resp.GetError())
+	default:
+		h.emitSessionEvent(clientMsg)
+	}
+	return resp, err
+}
+
 // emitSessionEvent records what a message inside a running session reports: a
 // sub-command's accept or reject, an alert, or the command's exit. C logs each
-// of them (logsrvd/logsrvd_local.c). It runs before the session stores the
-// message, so a failure to store does not lose the audit line too.
+// of them (logsrvd/logsrvd_local.c).
 func (h *Handler) emitSessionEvent(clientMsg *pb.ClientMessage) {
 	switch m := clientMsg.Type.(type) {
 	case *pb.ClientMessage_AcceptMsg:
