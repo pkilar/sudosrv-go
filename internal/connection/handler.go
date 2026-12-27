@@ -41,6 +41,12 @@ type Handler struct {
 	registry   *sessions.Registry // optional; nil when the management API is disabled
 	startedAt  time.Time          // server-side connection start time
 	isTLS      bool
+	// finished is set once a reject or alert that opened no session has been
+	// stored: C's FINISHED state, in which every further message is refused.
+	finished bool
+	// finishedLinger is how long a finished connection is still read, so that
+	// such a message gets its error. Replaced in tests.
+	finishedLinger time.Duration
 	// Rate limiting: token bucket refilled at rateRefillPerSec up to rateBurst.
 	rateTokens     float64
 	rateLastRefill time.Time
@@ -108,6 +114,12 @@ const (
 	rateBurst        = 50000.0
 )
 
+// finishedLinger bounds how long a connection stays open after the reject or
+// alert that completed it. C closes at once, having first refused anything that
+// arrived with that message; reading briefly lets a message already on its way
+// be answered the same way. sudo itself closes as soon as it has sent.
+const finishedLinger = time.Second
+
 // SessionHandler defines the interface for handling session data (either locally or by relay).
 type SessionHandler interface {
 	HandleClientMessage(*pb.ClientMessage) (*pb.ServerMessage, error)
@@ -143,6 +155,7 @@ func NewHandlerWithContext(ctx context.Context, conn net.Conn, cfg *config.Confi
 		rateTokens:     rateBurst,
 		rateLastRefill: time.Now(),
 		newRecordID:    uuid.NewV4,
+		finishedLinger: finishedLinger,
 	}
 
 	// Initialize factories to point to the real session creation functions.
@@ -273,8 +286,15 @@ func (h *Handler) Handle() {
 		// Conformance: docs/logsrvd-reference/ ARCH-024, ARCH-045, CONF-025 (breaking).
 		// Guarded by TestIdleReadDeadlineOptOut (this package) and
 		// TestIdleTimeoutDefaultsToDisabled (internal/config).
-		if h.config.Server.IdleTimeout > 0 {
-			if err := h.conn.SetReadDeadline(time.Now().Add(h.config.Server.IdleTimeout)); err != nil {
+		//
+		// A finished exchange has no command left to protect, so it is always
+		// bounded.
+		idle := h.config.Server.IdleTimeout
+		if h.finished {
+			idle = h.finishedLinger
+		}
+		if idle > 0 {
+			if err := h.conn.SetReadDeadline(time.Now().Add(idle)); err != nil {
 				slog.Error("Failed to set read deadline", "error", err)
 				return
 			}
@@ -496,6 +516,15 @@ func (h *Handler) processMessage(clientMsg *pb.ClientMessage) (*pb.ServerMessage
 
 // dispatchMessage contains the main state machine for the protocol.
 func (h *Handler) dispatchMessage(clientMsg *pb.ClientMessage) (*pb.ServerMessage, error) {
+	// Nothing follows a reject or alert that opened no session, as in C
+	// (logsrvd/logsrvd.c, FINISHED). Without this one connection could store
+	// records without end. The state is checked before the message, as C does.
+	if h.finished {
+		return nil, &stateMachineViolation{
+			detail: fmt.Sprintf("%T received after the exchange finished", clientMsg.Type),
+		}
+	}
+
 	// Field bounds first, before the active-session branch below can hand a
 	// message straight to the store or the relay cache. Accept, Reject and
 	// Alert all arrive DURING a session as well as before one: C says so in
@@ -556,11 +585,14 @@ func (h *Handler) dispatchMessage(clientMsg *pb.ClientMessage) (*pb.ServerMessag
 		}
 		h.emitEvent(eventlog.Alert, infoStrings(protocol.InfoMsgsToMap(event.AlertMsg.GetInfoMsgs())),
 			event.AlertMsg.GetReason())
+		h.finished = true
 		return nil, nil // No response needed for alerts
 
 	case *pb.ClientMessage_RejectMsg:
 		slog.Info("Received RejectMessage", "reason", event.RejectMsg.Reason, "remote_addr", h.conn.RemoteAddr())
-		return h.handleReject(event.RejectMsg)
+		resp, err := h.handleReject(event.RejectMsg)
+		h.finished = err == nil
+		return resp, err
 
 	case *pb.ClientMessage_RestartMsg:
 		slog.Info("Received RestartMessage", "log_id", event.RestartMsg.GetLogId(), "remote_addr", h.conn.RemoteAddr())

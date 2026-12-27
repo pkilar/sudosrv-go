@@ -1241,10 +1241,10 @@
   },
   {
    "id": "PROTO-013",
-   "status": "PARTIAL",
+   "status": "MATCH",
    "severity": "low",
-   "go_source": "internal/connection/handler.go:296-300,366-368,382-385,614-…",
-   "notes": "A peer can reuse a connection after a RejectMessage where C would have dropped it; the stock client closes after a reject on its own (log_client.c:1453-1458 sets FINISHED and deletes both e…"
+   "go_source": "internal/connection/handler.go (dispatchMessage)",
+   "notes": "A RejectMessage or AlertMessage outside a session completes the exchange once stored, as in C: any further message, an AcceptMessage included, gets \"state machine error\" and the connection is closed. A connection that sends nothing more is closed after one second, where C closes at once."
   },
   {
    "id": "PROTO-014",

@@ -88,23 +88,23 @@ func recordReasons(t *testing.T, dir string) map[string]string {
 	return records
 }
 
-// TestConcurrentRejectsAllSurvive makes every directory name be asked for
-// twice, so half of all attempts collide with a record written by another
-// connection. Every reject must still end up on disk.
+// TestConcurrentRejectsAllSurvive makes all connections ask for the same
+// directory name first, so all but one of them collide with a record written by
+// another connection. Every reject must still end up on disk.
 func TestConcurrentRejectsAllSurvive(t *testing.T) {
-	const connections, perConnection = 8, 50
+	const writers, perWriter = 8, 50
 
 	dir := t.TempDir()
 	cfg := localRejectConfig(dir)
-	var issued atomic.Uint32
-	pairedIDs := func() uuid.UUID { return numberedID((issued.Add(1) - 1) / 2) }
-
 	var wg sync.WaitGroup
-	for c := range connections {
-		h := NewHandler(&mockConnForRuncwd{}, cfg)
-		h.newRecordID = pairedIDs
+	for c := range writers {
 		wg.Go(func() {
-			for i := range perConnection {
+			for i := range perWriter {
+				// A connection carries one reject.
+				h := NewHandler(&mockConnForRuncwd{}, cfg)
+				// The second ID is this reject's own, so losing the first
+				// cannot use up the attempts however the writers are scheduled.
+				h.newRecordID = sequenceOf(numberedID(uint32(i)), numberedID(uint32((c+1)*perWriter+i)))
 				msg := rejectFor(fmt.Sprintf("reject %d/%d", c, i))
 				if _, err := h.processMessage(msg); err != nil {
 					t.Errorf("reject %d/%d: %v", c, i, err)
@@ -116,8 +116,8 @@ func TestConcurrentRejectsAllSurvive(t *testing.T) {
 	wg.Wait()
 
 	records := recordReasons(t, dir)
-	if len(records) != connections*perConnection {
-		t.Fatalf("%d records on disk, want %d", len(records), connections*perConnection)
+	if len(records) != writers*perWriter {
+		t.Fatalf("%d records on disk, want %d", len(records), writers*perWriter)
 	}
 	seen := make(map[string]bool, len(records))
 	for path, reason := range records {

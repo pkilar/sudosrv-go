@@ -392,7 +392,8 @@ func TestPreSessionAlertMessage(t *testing.T) {
 		t.Fatalf("Client failed to write AlertMsg: %v", err)
 	}
 
-	// No response expected — send another message to verify connection is alive
+	// No response to the alert. It completes the exchange, as in C, so another
+	// message is a state machine error.
 	helloMsg := &pb.ClientMessage{Type: &pb.ClientMessage_HelloMsg{HelloMsg: &pb.ClientHello{ClientId: "test"}}}
 	if err := clientProc.WriteClientMessage(helloMsg); err != nil {
 		t.Fatalf("Client failed to write Hello after alert: %v", err)
@@ -402,8 +403,8 @@ func TestPreSessionAlertMessage(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Client failed to read response after alert: %v", err)
 	}
-	if resp.GetHello() == nil {
-		t.Fatal("Expected ServerHello after alert, got something else")
+	if resp.GetError() != stateMachineErrorText {
+		t.Fatalf("after the alert: got %v, want error %q", resp, stateMachineErrorText)
 	}
 
 	serverConn.Close()
@@ -452,7 +453,8 @@ func TestPreSessionRejectEventLogging(t *testing.T) {
 		t.Fatalf("Client failed to write RejectMsg: %v", err)
 	}
 
-	// No response expected — verify connection is still alive
+	// No response to the reject. It completes the exchange, as in C, so another
+	// message is a state machine error.
 	helloMsg := &pb.ClientMessage{Type: &pb.ClientMessage_HelloMsg{HelloMsg: &pb.ClientHello{ClientId: "test"}}}
 	if err := clientProc.WriteClientMessage(helloMsg); err != nil {
 		t.Fatalf("Client failed to write Hello after reject: %v", err)
@@ -462,8 +464,8 @@ func TestPreSessionRejectEventLogging(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Client failed to read response after reject: %v", err)
 	}
-	if resp.GetHello() == nil {
-		t.Fatal("Expected ServerHello after reject, got something else")
+	if resp.GetError() != stateMachineErrorText {
+		t.Fatalf("after the reject: got %v, want error %q", resp, stateMachineErrorText)
 	}
 
 	serverConn.Close()

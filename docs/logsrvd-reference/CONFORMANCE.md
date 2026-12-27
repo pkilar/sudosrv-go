@@ -9,19 +9,19 @@
 | Subsystem | Reqs | MATCH | INTENTIONAL | PARTIAL | DIVERGENT | ABSENT | NA |
 |---|--:|--:|--:|--:|--:|--:|--:|
 | [Daemon Architecture & Connection Lifecycle](01-architecture.md) | 45 | 14 | 1 | 17 | 5 | 6 | 2 |
-| [Wire Protocol & Message State Machine](02-protocol.md) | 54 | 24 | 1 | 21 | 5 | 1 | 2 |
+| [Wire Protocol & Message State Machine](02-protocol.md) | 54 | 25 | 1 | 20 | 5 | 1 | 2 |
 | [Configuration Surface & Defaults](03-configuration.md) | 69 | 19 | 15 | 10 | 7 | 13 | 5 |
 | [Local I/O Log Storage Format](04-local-storage.md) | 51 | 27 | 1 | 12 | 9 | 2 | 0 |
 | [Relay Mode & Store-and-Forward](05-relay.md) | 54 | 26 | 8 | 8 | 6 | 1 | 5 |
 | [TLS, Authentication & Security Posture](06-tls-and-security.md) | 41 | 12 | 2 | 15 | 3 | 8 | 1 |
 | [Producer-Side Recording & Timing](07-producer.md) | 8 | 7 | 0 | 0 | 1 | 0 | 0 |
-| **Total** | **322** | **129** | **28** | **83** | **36** | **31** | **15** |
+| **Total** | **322** | **130** | **28** | **82** | **36** | **31** | **15** |
 
-Severity of the 178 requirements that are not `MATCH`/`NA`:
+Severity of the 177 requirements that are not `MATCH`/`NA`:
 
 | breaking | high | medium | low | informational |
 |--:|--:|--:|--:|--:|
-| 0 | 0 | 0 | 147 | 31 |
+| 0 | 0 | 0 | 146 | 31 |
 
 ## Priority findings
 
@@ -101,7 +101,7 @@ Spec: [`02-protocol.md`](02-protocol.md)
 | `PROTO-010` | `redirect` and `servers` are never populated by the C daemon | MATCH | none | `internal/connection/handler.go:488-492` | — |
 | `PROTO-011` | ClientHello is optional, valid only in `INITIAL`, and does… | PARTIAL | low | `internal/connection/handler.go:359-364; internal/storage/se…` | Unreachable from any shipped client; the relay-replay half is the loop scored under PROTO-042. |
 | `PROTO-012` | Six connection states; a new connection starts in `INITIAL` | PARTIAL | informational | `internal/connection/handler.go:351-401` | none — implementation-structure note, not a wire contract. |
-| `PROTO-013` | AcceptMessage is rejected in `EXITED` and `FINISHED`, allow… | PARTIAL | low | `internal/connection/handler.go:296-300,366-368,382-385,614-…` | A peer can reuse a connection after a RejectMessage where C would have dropped it; the stock client closes after a reject on its own (log_client.c:1453-1458 sets FINISHED and deletes both e… |
+| `PROTO-013` | AcceptMessage is rejected in `EXITED` and `FINISHED`, allow… | MATCH | none | `internal/connection/handler.go (dispatchMessage)` | — |
 | `PROTO-014` | AcceptMessage requires `submit_time` and at least one `Info… | PARTIAL | low | `internal/connection/handler.go:717-728; internal/storage/se…` | A hand-built or replayed Accept missing one of the four keys is refused with "Internal Server Error" instead of being stored; sudo and sudo_sendlog on live logs are unaffected. |
 | `PROTO-015` | Only the first Accept sets `log_io` and moves `INITIAL` → `… | MATCH | none | `internal/relay/session.go` | — |
 | `PROTO-016` | A `log_id` is sent after the first Accept with `expect_iobu… | PARTIAL | low | `internal/storage/session.go:918-921,1337; internal/connecti…` | Extra log_id messages a strict protocol validator would flag; the shipped client ignores them (handle_log_id stores only the first). |
