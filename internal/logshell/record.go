@@ -671,11 +671,25 @@ func durationSpec(d time.Duration) *pb.TimeSpec {
 }
 
 // send writes one message, stamping it with the delay since the previous event.
+//
+// Under fail_closed it returns only once the message is written, so that the
+// caller passes on no byte whose record might still fail. Otherwise the message
+// is queued, and a failure is found out later.
 func (r *Recorder) send(build func(delay *pb.TimeSpec) *pb.ClientMessage) error {
+	confirm, err := r.queue(build)
+	if err != nil || confirm == nil {
+		return err
+	}
+	return confirm()
+}
+
+// queue puts the message in order. It does not wait for the write, which would
+// make the other streams wait behind r.mu: confirm does, where it is wanted.
+func (r *Recorder) queue(build func(delay *pb.TimeSpec) *pb.ClientMessage) (confirm func() error, err error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if r.sent {
-		return nil
+		return nil, nil
 	}
 	now := time.Now()
 	// Clamped: a backwards clock step would otherwise make the elapsed total
@@ -684,7 +698,12 @@ func (r *Recorder) send(build func(delay *pb.TimeSpec) *pb.ClientMessage) error 
 	msg := build(durationSpec(delta))
 	r.last = now
 	r.elapsed += delta
-	return r.sink.Send(msg)
+	if q, ok := r.sink.(interface {
+		queue(*pb.ClientMessage) (func() error, error)
+	}); ok && r.cfg.FailClosed {
+		return q.queue(msg)
+	}
+	return nil, r.sink.Send(msg)
 }
 
 // TTYOut records terminal output.

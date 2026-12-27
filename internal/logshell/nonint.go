@@ -226,6 +226,7 @@ func runPassthrough(ctx context.Context, spec RunSpec, nesting Nesting, capture 
 	var pipes streamPipes
 	var cmd *exec.Cmd
 	var wireErr error
+	var ownGroup bool
 
 	build := func() *exec.Cmd {
 		// Any previous attempt's pipes are spent along with its exec.Cmd, so the
@@ -235,6 +236,7 @@ func runPassthrough(ctx context.Context, spec RunSpec, nesting Nesting, capture 
 		cmd = exec.Command(spec.ShellPath) // #nosec G204 -- see .golangci.yml; allowlisted by ResolveShell
 		cmd.Args = argv
 		cmd.Env = spec.childEnv(WithSessionEnv(PrepareEnv(os.Environ(), spec.EnvShell), spec.CmdLog.SessionID()))
+		ownGroup = spec.groupChild(cmd)
 		pipes, wireErr = spec.wireStreams(cmd, rec, capture, hung)
 		beacon.cover(pipes.input, pipes.output)
 		return cmd
@@ -267,7 +269,15 @@ func runPassthrough(ctx context.Context, spec RunSpec, nesting Nesting, capture 
 	defer leader.close()
 	// There is no terminal to hang up: the child is sent the signal itself, and
 	// its input ends as it would if the client had gone.
-	forward := func(sig os.Signal) { _ = cmd.Process.Signal(sig) }
+	forward := func(sig os.Signal) {
+		// A child in a group of its own no longer receives what is sent to
+		// logsh's, so what logsh passes on goes to the whole of it.
+		if s, ok := sig.(syscall.Signal); ok && ownGroup && leader.unreaped() {
+			_ = syscall.Kill(-leader.pid, s)
+			return
+		}
+		_ = cmd.Process.Signal(sig)
+	}
 	finished := hung.supervise(hangupSteps{
 		deliver: func(sig syscall.Signal) {
 			forward(sig)
@@ -281,6 +291,8 @@ func runPassthrough(ctx context.Context, spec RunSpec, nesting Nesting, capture 
 			switch {
 			case !spec.ExpiryDeadline.IsZero():
 				leader.killSession(spec.Info.Auth.Serial)
+			case hung.killing():
+				leader.killCommand(ownGroup)
 			case leader.running():
 				expiryAuditf(syslog.LOG_WARNING, "session_hangup_killed pid=%d: it ignored the hangup", leader.pid)
 				_ = cmd.Process.Kill()
@@ -347,15 +359,18 @@ func (spec RunSpec) wireStreams(cmd *exec.Cmd, rec *Recorder, capture streamCapt
 		pipes.stdin = append(pipes.stdin, stopW)
 		input := stoppableReader{src: spec.Std.In, stop: stopR}
 		pipes.copiers = append(pipes.copiers, func() {
-			defer func() { _ = pw.Close() }()
 			// A write fails when the command closes its input, which is its
 			// right; nothing more can reach it.
 			err := copyRecording(recordedOnly(pw, rec), input, func(b []byte) { rec.check(rec.Stream("stdin", b)) })
-			if errors.Is(err, errNotRecording) {
-				// Closing the pipe now would read as the end of the input, and
-				// could let a script go on. The hangup stops this reader.
+			// Closing the pipe of a session that is cut off would read as the
+			// end of the input, and could let a script go on before it is
+			// killed. It is closed with the other relay descriptors, once the
+			// child has been collected or killed.
+			if errors.Is(err, errNotRecording) || rec.cutOff() {
 				_, _ = io.Copy(io.Discard, input)
+				return
 			}
+			_ = pw.Close()
 		})
 	}
 	if capture.stdout {
@@ -373,7 +388,7 @@ func (spec RunSpec) wireStreams(cmd *exec.Cmd, rec *Recorder, capture streamCapt
 		}
 		pipes.copiers = append(pipes.copiers, func() {
 			defer func() { _ = pr.Close() }()
-			relayStream(output, pr, hung, rec, "stdout")
+			relayStream(shownOnly(output, rec), pr, hung, rec, "stdout")
 		})
 	}
 	if capture.stderr {
@@ -391,7 +406,7 @@ func (spec RunSpec) wireStreams(cmd *exec.Cmd, rec *Recorder, capture streamCapt
 		}
 		pipes.copiers = append(pipes.copiers, func() {
 			defer func() { _ = pr.Close() }()
-			relayStream(output, pr, hung, rec, "stderr")
+			relayStream(shownOnly(output, rec), pr, hung, rec, "stderr")
 		})
 	}
 	return pipes, nil

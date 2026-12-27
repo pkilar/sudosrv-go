@@ -443,7 +443,7 @@ streamed session does.
 
 | `fail_closed` | What happens |
 |---|---|
-| `true` (default) | The session is ended: no further input reaches the shell, it is hung up, and killed if it is still running 5s later. The user is told why, one `crit` alert goes to local syslog, and the exit status is not 0 (129 when logsh ended the session). |
+| `true` (default) | From the moment the failure is known nothing more passes in either direction: input is not handed to the shell, output is read and discarded, and the shell is killed (`SIGKILL`, with no grace period) together with its session or process group. The user is told why, one `crit` alert goes to local syslog, and the exit status is not 0 (129 when logsh ended the session). |
 | `false` | The session carries on, **unrecorded**. The user is told once and one `crit` alert goes to local syslog. |
 
 In both cases:
@@ -477,8 +477,21 @@ What this cannot see:
   limit.
 - A server that stops reading without closing the connection produces no error;
   the session stalls instead.
-- A shell that ignores the hangup runs, unrecorded, for up to 5s under
-  `fail_closed`. A job that left the session (`setsid`) is not reached.
+- Under `fail_closed` a record is confirmed written (to the journal, or sent on
+  the stream) before the bytes it covers are passed on, so a failure is known
+  before they are acted on or shown. This adds some tens of microseconds to
+  each keystroke and burst of output. "Sent" on a stream means handed to the
+  network, not stored by the server.
+- What is not relayed cannot be withheld, only cut short by the kill: the
+  streams of a route that is not recorded, `log_stdin` or `log_stdout`
+  set to false, and with `log_ttyin: false` the keystrokes themselves, whose
+  only record is the echo that follows them.
+- The kill reaches the shell's session when it has a terminal, and its process
+  group when it has none. A job that left them (`setsid`) is not reached,
+  though nothing more passes to or from it through `logsh`. Where `logsh`
+  itself was run from a terminal without one on its standard input, the shell
+  stays in `logsh`'s process group and only the processes still descended from
+  it are killed.
 - A recorder that is killed between a failed write and the alert leaves a
   journal with no exit record. Delivery refuses such a journal of a session with
   I/O as `.corrupt`; an event-only one is delivered and shows no exit.

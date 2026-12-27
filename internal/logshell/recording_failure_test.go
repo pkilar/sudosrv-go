@@ -79,12 +79,15 @@ func (s *gatedSink) Send(msg *pb.ClientMessage) error {
 func (s *gatedSink) Finish(context.Context, time.Duration) error { return nil }
 
 // Records already queued when one fails are not sent behind the hole; the
-// marker and the end of the session are.
+// marker and the end of the session are. Records queue up under fail_open;
+// under fail_closed each is waited for.
 func TestQueuedRecordsAreNotSentBehindAFailure(t *testing.T) {
 	inner := &gatedSink{release: make(chan struct{})}
 	sink := newBufferedSink(inner)
 	accept := &pb.ClientMessage{Type: &pb.ClientMessage_AcceptMsg{AcceptMsg: &pb.AcceptMessage{}}}
-	rec := newRecorder(sink, DefaultConfig(), time.Now(), "", accept)
+	cfg := DefaultConfig()
+	cfg.FailClosed = false
+	rec := newRecorder(sink, cfg, time.Now(), "", accept)
 	for _, data := range []string{"one", "two", "three"} {
 		if err := rec.TTYOut([]byte(data)); err != nil {
 			t.Fatal(err)

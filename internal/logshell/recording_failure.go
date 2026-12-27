@@ -8,14 +8,16 @@ import (
 	"log/syslog"
 	"os"
 	"sync"
-	"syscall"
 	"time"
 )
 
 // A session does not outlive its record unnoticed. The first thing that cannot
 // be recorded is acted on as soon as it is known: under fail_closed the session
-// is ended, under fail_open it carries on and both the operator and the user are
-// told, once.
+// is killed and nothing more passes between it and the user, under fail_open it
+// carries on and both the operator and the user are told, once.
+//
+// For that to hold, under fail_closed a record is confirmed written before the
+// bytes it covers are passed on, in either direction (see Recorder.send).
 
 // noticeTimeout bounds how long telling the user something may take.
 const noticeTimeout = time.Second
@@ -49,7 +51,7 @@ func guardRecording(rec *Recorder, cfg *Config, hung *hangup, beacon *recorderBe
 
 		message := "session recording failed; this session continues and is NOT being recorded: " + rec.Err().Error()
 		if cfg.FailClosed {
-			hung.begin(syscall.SIGHUP)
+			hung.killNow()
 			message = "session recording failed, ending the session: " + rec.Err().Error()
 		}
 		recordingAlert(message)
@@ -91,6 +93,11 @@ func tellUser(user io.Writer, message string) {
 	closeAll(owned) // ends a write still waiting, where that is possible
 }
 
+// cutOff reports that nothing more may pass between the session and the user.
+func (r *Recorder) cutOff() bool {
+	return r.cfg != nil && r.cfg.FailClosed && r.Err() != nil
+}
+
 // recordedOnly passes input on to w for as long as it may: under fail_closed,
 // nothing reaches the shell once the session can no longer be recorded.
 func recordedOnly(w io.Writer, rec *Recorder) io.Writer {
@@ -103,8 +110,26 @@ type guardedInput struct {
 }
 
 func (g guardedInput) Write(p []byte) (int, error) {
-	if g.rec.cfg != nil && g.rec.cfg.FailClosed && g.rec.Err() != nil {
+	if g.rec.cutOff() {
 		return 0, errNotRecording
+	}
+	return g.w.Write(p)
+}
+
+// shownOnly is recordedOnly for output: what the session writes once it is cut
+// off is read, so that nothing blocks on it, and discarded.
+func shownOnly(w io.Writer, rec *Recorder) io.Writer {
+	return guardedOutput{w: w, rec: rec}
+}
+
+type guardedOutput struct {
+	w   io.Writer
+	rec *Recorder
+}
+
+func (g guardedOutput) Write(p []byte) (int, error) {
+	if g.rec.cutOff() {
+		return len(p), nil
 	}
 	return g.w.Write(p)
 }

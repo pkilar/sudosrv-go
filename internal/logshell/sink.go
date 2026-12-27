@@ -610,7 +610,7 @@ func transmitJournal(ctx context.Context, path string, client logsrvclient.Confi
 // reason.
 type bufferedSink struct {
 	inner Sink
-	ch    chan *pb.ClientMessage
+	ch    chan queuedMessage
 	wg    sync.WaitGroup
 
 	mu      sync.Mutex
@@ -649,45 +649,61 @@ func (b *bufferedSink) onFailure(failed func(error) *pb.ClientMessage) {
 const sinkBufferDepth = 1024
 
 func newBufferedSink(inner Sink) *bufferedSink {
-	b := &bufferedSink{inner: inner, ch: make(chan *pb.ClientMessage, sinkBufferDepth)}
+	b := &bufferedSink{inner: inner, ch: make(chan queuedMessage, sinkBufferDepth)}
 	b.wg.Add(1)
 	go b.run()
 	return b
 }
 
+// queuedMessage is one message on its way to the inner sink.
+type queuedMessage struct {
+	msg *pb.ClientMessage
+	// done, if anyone is waiting, is told whether the message was written.
+	done chan<- error
+}
+
 func (b *bufferedSink) run() {
 	defer b.wg.Done()
-	for msg := range b.ch {
-		b.mu.Lock()
-		broken := b.sendErr != nil
-		b.mu.Unlock()
-		// The marker may not have fitted when it was first tried. Nothing goes
-		// in ahead of it, least of all an exit, which would make the record
-		// look complete.
-		if broken && (!closesRecord(msg) || !b.mark()) {
-			continue
+	for q := range b.ch {
+		err := b.write(q.msg)
+		if q.done != nil {
+			q.done <- err
 		}
-		err := b.inner.Send(msg)
-		if err == nil {
-			b.exitKept = b.exitKept || msg.GetExitMsg() != nil
-			continue
-		}
-		b.mu.Lock()
-		if b.sendErr == nil {
-			b.sendErr = err
-		}
-		failed := b.failed
-		b.failed = nil
-		b.mu.Unlock()
-		if failed == nil {
-			continue
-		}
+	}
+}
+
+// write gives msg to the inner sink, unless it may no longer have it, and
+// returns nil only if it was written.
+func (b *bufferedSink) write(msg *pb.ClientMessage) error {
+	b.mu.Lock()
+	broken := b.sendErr
+	b.mu.Unlock()
+	// The marker may not have fitted when it was first tried. Nothing goes in
+	// ahead of it, least of all an exit, which would make the record look
+	// complete.
+	if broken != nil && (!closesRecord(msg) || !b.mark()) {
+		return broken
+	}
+	err := b.inner.Send(msg)
+	if err == nil {
+		b.exitKept = b.exitKept || msg.GetExitMsg() != nil
+		return nil
+	}
+	b.mu.Lock()
+	if b.sendErr == nil {
+		b.sendErr = err
+	}
+	failed := b.failed
+	b.failed = nil
+	b.mu.Unlock()
+	if failed != nil {
 		// The marker goes in here, directly behind the last record that was
 		// kept, so that the record says it is incomplete however soon the
 		// session ends.
 		b.marker = failed(err)
 		b.mark()
 	}
+	return err
 }
 
 // mark puts the marker of the gap into the record, if it is not there yet, and
@@ -711,7 +727,23 @@ func (b *bufferedSink) Start(ctx context.Context, accept *pb.ClientMessage) (str
 	return b.inner.Start(ctx, accept)
 }
 
+// Send queues msg. That it returns nil says nothing of whether msg was written:
+// see queue.
 func (b *bufferedSink) Send(msg *pb.ClientMessage) error {
+	return b.enqueue(queuedMessage{msg: msg})
+}
+
+// queue is Send for a caller that must know the message is written before it
+// goes on: confirm waits for that, and returns why it was not.
+func (b *bufferedSink) queue(msg *pb.ClientMessage) (confirm func() error, err error) {
+	done := make(chan error, 1)
+	if err := b.enqueue(queuedMessage{msg: msg, done: done}); err != nil {
+		return nil, err
+	}
+	return func() error { return <-done }, nil
+}
+
+func (b *bufferedSink) enqueue(q queuedMessage) error {
 	b.mu.Lock()
 	if b.closed {
 		b.mu.Unlock()
@@ -719,10 +751,10 @@ func (b *bufferedSink) Send(msg *pb.ClientMessage) error {
 	}
 	err := b.sendErr
 	b.mu.Unlock()
-	if err != nil && !closesRecord(msg) {
+	if err != nil && !closesRecord(q.msg) {
 		return err
 	}
-	b.ch <- msg
+	b.ch <- q
 	return nil
 }
 

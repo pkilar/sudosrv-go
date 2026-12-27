@@ -75,8 +75,9 @@ type Config struct {
 	// FailClosed refuses the session when it cannot be recorded at all: it fires
 	// only when the local journal cannot be opened AND the server is
 	// unreachable, never on a mere network blip, because a blip must not lock
-	// out a fleet. It also ends a session whose recording fails once it is under
-	// way (see guardRecording).
+	// out a fleet. It also kills a session whose recording fails once it is
+	// under way (see guardRecording), and has each record confirmed written
+	// before the bytes it covers are passed on (see Recorder.send).
 	FailClosed bool `yaml:"fail_closed"`
 
 	// NestedSessions decides what to do when logsh finds itself inside something

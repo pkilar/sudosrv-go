@@ -481,6 +481,9 @@ func relayInput(from io.Reader, to io.Writer, rec *Recorder) {
 // reading: what the shell still produces belongs in the record. lost, when not
 // nil, is told about a failure that was not logsh's own doing.
 func relayOutput(from *os.File, to io.Writer, rec *Recorder, lost func(error)) {
+	if rec != nil && to != nil {
+		to = shownOnly(to, rec)
+	}
 	buf := make([]byte, relayBufSize)
 	for {
 		n, err := from.Read(buf)

@@ -46,6 +46,10 @@ type hangup struct {
 	start   sync.Once
 	wg      sync.WaitGroup
 
+	// kill is closed once the session may not run a moment longer.
+	kill     chan struct{}
+	killOnce sync.Once
+
 	// closed is closed once a consumer of the output has gone, after lingering
 	// says what to do if the session outlives it.
 	closed    chan struct{}
@@ -60,6 +64,7 @@ func watchHangup() *hangup {
 		began:   make(chan struct{}),
 		quit:    make(chan struct{}),
 		closed:  make(chan struct{}),
+		kill:    make(chan struct{}),
 	}
 	signal.Notify(h.signals, interruptibleSignals...)
 	h.wg.Go(func() {
@@ -80,6 +85,26 @@ func (h *hangup) begin(sig syscall.Signal) {
 		h.sig = sig
 		close(h.began)
 	})
+}
+
+// killNow ends the session at once, as a hangup that waits for nothing: the
+// child is killed before anything else is done. It is for a session that may
+// not run unwatched, where only a child that cooperates would use a grace
+// period.
+func (h *hangup) killNow() {
+	// First, so that whoever sees the hangup begun sees this too.
+	h.killOnce.Do(func() { close(h.kill) })
+	h.begin(syscall.SIGHUP)
+}
+
+// killing reports whether killNow has been called.
+func (h *hangup) killing() bool {
+	select {
+	case <-h.kill:
+		return true
+	default:
+		return false
+	}
 }
 
 // outputClosed notes that a consumer of the session's output has stopped
@@ -150,26 +175,41 @@ func (h *hangup) supervise(steps hangupSteps) (finished func()) {
 			}
 		}
 		expiryAuditf(syslog.LOG_NOTICE, "session_hangup signal=%s: ending the recorded session", signalName(h.sig))
-		steps.deliver(h.sig)
-		for _, step := range []struct {
-			after time.Duration
-			run   func()
-		}{{hangupGrace, steps.kill}, {hangupDrain, steps.abandon}} {
-			timer := time.NewTimer(step.after)
-			for waiting := true; waiting; {
+		// wait lets after pass, or until cut is closed, and reports false if the
+		// session finished first.
+		wait := func(after time.Duration, cut <-chan struct{}) bool {
+			timer := time.NewTimer(after)
+			defer timer.Stop()
+			for {
 				select {
 				case <-done:
-					timer.Stop()
-					return
+					return false
 				case s := <-h.signals:
 					if steps.forward != nil {
 						steps.forward(s)
 					}
+				case <-cut:
+					return true
 				case <-timer.C:
-					waiting = false
+					return true
 				}
 			}
-			step.run()
+		}
+		// A child to be killed at once is killed before its input ends, which
+		// it could otherwise act on.
+		killed := h.killing()
+		if killed {
+			steps.kill()
+		}
+		steps.deliver(h.sig)
+		if !killed {
+			if !wait(hangupGrace, h.kill) {
+				return
+			}
+			steps.kill()
+		}
+		if wait(hangupDrain, nil) {
+			steps.abandon()
 		}
 	})
 	var once sync.Once
