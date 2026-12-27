@@ -206,7 +206,7 @@ func runPassthrough(ctx context.Context, spec RunSpec, nesting Nesting, capture 
 	if err != nil {
 		return Outcome{}, unavailable(err)
 	}
-	defer func() { _ = rec.Close() }()
+	defer rec.release()
 
 	spec.CmdLog.Bind(meta, rec.LogID())
 
@@ -217,6 +217,8 @@ func runPassthrough(ctx context.Context, spec RunSpec, nesting Nesting, capture 
 		beacon = startRecorderBeacon(meta.SessionID)
 	}
 	defer beacon.close()
+	stopGuard := guardRecording(rec, spec.Config, hung, beacon, spec.Std.Err)
+	defer stopGuard()
 
 	var wg sync.WaitGroup
 	var pipes streamPipes
@@ -291,6 +293,7 @@ func runPassthrough(ctx context.Context, spec RunSpec, nesting Nesting, capture 
 	// closes its end of stdin.
 	closeAll(pipes.stdin)
 	wg.Wait()
+	stopGuard()
 	finished()
 	sig, hungUp := hung.signalled()
 	stopExpiry()
@@ -300,7 +303,7 @@ func runPassthrough(ctx context.Context, spec RunSpec, nesting Nesting, capture 
 	if hungUp {
 		outcome = signalOutcome(sig)
 	}
-	return outcome, err
+	return rec.conclude(outcome, err)
 }
 
 // streamPipes is what relaying the captured streams of one child takes.
@@ -345,7 +348,12 @@ func (spec RunSpec) wireStreams(cmd *exec.Cmd, rec *Recorder, capture streamCapt
 			defer func() { _ = pw.Close() }()
 			// A write fails when the command closes its input, which is its
 			// right; nothing more can reach it.
-			_ = copyRecording(pw, input, func(b []byte) { _ = rec.Stream("stdin", b) })
+			err := copyRecording(recordedOnly(pw, rec), input, func(b []byte) { rec.check(rec.Stream("stdin", b)) })
+			if errors.Is(err, errNotRecording) {
+				// Closing the pipe now would read as the end of the input, and
+				// could let a script go on. The hangup stops this reader.
+				_, _ = io.Copy(io.Discard, input)
+			}
 		})
 	}
 	if capture.stdout {
@@ -441,8 +449,7 @@ func StartEventRecorder(ctx context.Context, cfg *Config, meta SessionMeta, expe
 		_ = sink.Close()
 		return nil, err
 	}
-	return &Recorder{sink: sink, cfg: cfg, start: now, last: now, logID: logID,
-		info: accept.GetAcceptMsg().GetInfoMsgs()}, nil
+	return newRecorder(sink, cfg, now, logID, accept), nil
 }
 
 // Stream records a buffer on one of the non-tty streams.

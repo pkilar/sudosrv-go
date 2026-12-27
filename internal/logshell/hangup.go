@@ -289,5 +289,5 @@ func interruptibleOutput(f *os.File, required bool, owned *[]*os.File) (io.Write
 func recordUnstarted(ctx context.Context, rec *Recorder, cmdLog *CommandLog, sig syscall.Signal) (Outcome, error) {
 	outcome := signalOutcome(sig)
 	cmdLog.End(outcome)
-	return outcome, rec.Exit(ctx, outcome.ExitCode, outcome.Signal, false)
+	return rec.conclude(outcome, rec.Exit(ctx, outcome.ExitCode, outcome.Signal, false))
 }

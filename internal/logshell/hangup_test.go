@@ -32,6 +32,9 @@ const (
 	hangupEnvGrace   = "LOGSH_HANGUP_GRACE"
 	hangupEnvExpiry  = "LOGSH_HANGUP_EXPIRY"
 	hangupEnvCmdLog  = "LOGSH_HANGUP_CMDLOG"
+	// The largest file the helper may write, to stand in for a full spool.
+	hangupEnvFileLimit = "LOGSH_HANGUP_FSIZE"
+	hangupEnvFailOpen  = "LOGSH_HANGUP_FAIL_OPEN"
 )
 
 // unreachableServer is an address nothing listens on, so that a journalled
@@ -50,6 +53,13 @@ func TestHangupHelperProcess(t *testing.T) {
 
 	cfg := testConfig(os.Getenv(hangupEnvServer))
 	cfg.Server.JournalDirectory = os.Getenv(hangupEnvJournal)
+	cfg.FailClosed = os.Getenv(hangupEnvFailOpen) == ""
+	if n, err := strconv.ParseUint(os.Getenv(hangupEnvFileLimit), 10, 64); err == nil {
+		// The runtime ignores SIGXFSZ, so a write past the limit fails.
+		if err := syscall.Setrlimit(syscall.RLIMIT_FSIZE, &syscall.Rlimit{Cur: n, Max: n}); err != nil {
+			os.Exit(125)
+		}
+	}
 	spec := RunSpec{
 		Config:     cfg,
 		Invocation: Invocation{Name: "lsh", Args: []string{"-c", os.Getenv(hangupEnvScript)}},

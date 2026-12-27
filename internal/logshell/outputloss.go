@@ -40,6 +40,7 @@ func outputLost(hung *hangup, rec *Recorder, stream string, cause error) {
 	hung.begin(syscall.SIGHUP)
 	expiryAuditf(syslog.LOG_ERR, "session_output_lost %s", reason)
 	if err := rec.Alert(reason); err != nil {
+		rec.check(err)
 		expiryAuditf(syslog.LOG_ERR, "session_output_lost could not be recorded: %v", err)
 	}
 }
@@ -52,7 +53,7 @@ func outputLost(hung *hangup, rec *Recorder, stream string, cause error) {
 // other failure hangs it up at once, and the stream is read to its end for the
 // record.
 func relayStream(dst io.Writer, src *os.File, hung *hangup, rec *Recorder, stream string) {
-	record := func(b []byte) { _ = rec.Stream(stream, b) }
+	record := func(b []byte) { rec.check(rec.Stream(stream, b)) }
 	err := copyRecording(dst, src, record)
 	switch {
 	case err == nil || gaveUp(err):

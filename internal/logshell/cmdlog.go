@@ -4,7 +4,9 @@ package logshell
 
 import (
 	"fmt"
+	"io"
 	"log/syslog"
+	"os"
 	"strconv"
 	"strings"
 	"sudosrv/internal/eventlog"
@@ -97,10 +99,26 @@ func OpenCommandLog(cfg *Config) (*CommandLog, error) {
 	if err != nil {
 		return c, err
 	}
-	c.out = func(line string) { _, _ = w.Write([]byte(line)) }
+	c.out = reportingWrites(w, os.Stderr)
 	c.closer = w.Close
 	c.maxLen = maxLen
 	return c, nil
+}
+
+// reportingWrites writes command log lines to w. The first line that cannot be
+// written is reported, to the operator and to the user: the commands after it
+// may be missing from the log.
+func reportingWrites(w io.Writer, user io.Writer) func(string) {
+	var once sync.Once
+	return func(line string) {
+		if _, err := w.Write([]byte(line)); err != nil {
+			once.Do(func() {
+				message := "command log write failed, commands may be missing from it: " + err.Error()
+				recordingAlert(message)
+				tellUser(user, "\r\nlogsh: "+message+"\r\n")
+			})
+		}
+	}
 }
 
 // SessionID is the UUID stamped on every record and attached to the recorded

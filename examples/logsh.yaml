@@ -224,6 +224,10 @@ command_log:
 # This fires only when the local journal cannot be opened AND the server is
 # unreachable -- never on a transient network failure, which the store-and-
 # forward journal absorbs. A blip must not lock out a fleet.
+#
+# It also decides what happens when recording fails DURING a session (a full
+# spool, a broken stream): true ends the session, false lets it carry on
+# unrecorded. Either way the failure is alerted and the user is told.
 fail_closed: true
 
 # Break-glass: while this root-owned file exists, sessions proceed UNRECORDED

@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"log/syslog"
 	"os"
 	"path/filepath"
 	"strings"
@@ -98,7 +99,7 @@ func OpenSink(ctx context.Context, cfg *Config) (Sink, error) {
 	if dir := cfg.Server.JournalDirectory; dir != "" {
 		s, err := newJournalSink(dir, cfg)
 		if err == nil {
-			return newBufferedSink(s), nil
+			return newBufferedSink(wrapSink(s)), nil
 		}
 		journalErr = err
 		slog.Warn("logsh journal unavailable, trying the log server directly", "dir", dir, "error", err)
@@ -128,7 +129,7 @@ func OpenSink(ctx context.Context, cfg *Config) (Sink, error) {
 			if ctx.Value(recordingLifetimeKey{}) == true {
 				s.lifetime = ctx
 			}
-			return newBufferedSink(s), nil
+			return newBufferedSink(wrapSink(s)), nil
 		}
 		streamErr = err
 	}
@@ -138,6 +139,9 @@ func OpenSink(ctx context.Context, cfg *Config) (Sink, error) {
 	}
 	return nil, streamErr
 }
+
+// wrapSink is the seam through which tests make a sink fail.
+var wrapSink = func(s Sink) Sink { return s }
 
 // connectAny dials each configured log server in the order written and returns
 // the first connection that succeeds, together with the config it was made
@@ -253,6 +257,9 @@ type journalSink struct {
 	path string
 	file *os.File
 	cfg  *Config
+	// torn is set when a partial record could not be removed, after which
+	// anything appended would be unreadable.
+	torn error
 }
 
 func newJournalSink(dir string, cfg *Config) (*journalSink, error) {
@@ -274,12 +281,36 @@ func newJournalSink(dir string, cfg *Config) (*journalSink, error) {
 // yet: the server assigns one when the journal is finally delivered, and nothing
 // in the session needs it before then.
 func (j *journalSink) Start(_ context.Context, accept *pb.ClientMessage) (string, error) {
-	return "", logsrvclient.WriteMessage(j.file, accept)
+	return "", j.append(accept)
 }
 
-func (j *journalSink) Send(msg *pb.ClientMessage) error {
-	return logsrvclient.WriteMessage(j.file, msg)
+func (j *journalSink) Send(msg *pb.ClientMessage) error { return j.append(msg) }
+
+// append writes one record whole or not at all. A journal that ends in half a
+// record cannot be read past it, or delivered.
+func (j *journalSink) append(msg *pb.ClientMessage) error {
+	if j.torn != nil {
+		return j.torn
+	}
+	end, err := j.file.Seek(0, io.SeekCurrent)
+	if err != nil {
+		return fmt.Errorf("journal %s: %w", j.path, err)
+	}
+	if err := logsrvclient.WriteMessage(j.file, msg); err != nil {
+		undo := j.file.Truncate(end)
+		if undo == nil {
+			_, undo = j.file.Seek(end, io.SeekStart)
+		}
+		if undo != nil {
+			j.torn = fmt.Errorf("journal %s ends in a partial record: %w", j.path, undo)
+		}
+		return errors.Join(fmt.Errorf("write journal %s: %w", j.path, err), j.torn)
+	}
+	return nil
 }
+
+// intact reports that the journal can still be completed and delivered.
+func (j *journalSink) intact() bool { return j.torn == nil }
 
 // Finish flushes the completed journal to the log server.
 //
@@ -398,7 +429,10 @@ func FlushJournal(ctx context.Context, path string, cfg *Config) error {
 		// Delivered but not removable. Renaming it out of the way is essential:
 		// left as-is it would be replayed again on the next sweep and the server
 		// would store the same session twice under two log ids.
-		_ = os.Rename(flushing, path+".delivered")
+		if rnErr := os.Rename(flushing, path+".delivered"); rnErr != nil {
+			expiryAuditf(syslog.LOG_ERR, "journal %s was delivered but can be neither removed (%v) nor renamed (%v); replaying it would duplicate the session",
+				flushing, err, rnErr)
+		}
 	}
 	return nil
 }
@@ -527,6 +561,26 @@ type bufferedSink struct {
 	mu      sync.Mutex
 	sendErr error
 	closed  bool
+	// failed is told of the first failure, and returns what to put in the
+	// record to say so.
+	failed func(error) *pb.ClientMessage
+}
+
+// closesRecord reports the messages still worth trying to send after a failure:
+// the ones that say how the session ended and that its record is incomplete.
+// Anything else would sit after a hole that nothing marks.
+func closesRecord(msg *pb.ClientMessage) bool {
+	switch msg.Type.(type) {
+	case *pb.ClientMessage_AlertMsg, *pb.ClientMessage_ExitMsg:
+		return true
+	}
+	return false
+}
+
+func (b *bufferedSink) onFailure(failed func(error) *pb.ClientMessage) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.failed = failed
 }
 
 const sinkBufferDepth = 1024
@@ -541,12 +595,33 @@ func newBufferedSink(inner Sink) *bufferedSink {
 func (b *bufferedSink) run() {
 	defer b.wg.Done()
 	for msg := range b.ch {
-		if err := b.inner.Send(msg); err != nil {
-			b.mu.Lock()
-			if b.sendErr == nil {
-				b.sendErr = err
+		b.mu.Lock()
+		broken := b.sendErr != nil
+		b.mu.Unlock()
+		if broken && !closesRecord(msg) {
+			continue
+		}
+		err := b.inner.Send(msg)
+		if err == nil {
+			continue
+		}
+		b.mu.Lock()
+		if b.sendErr == nil {
+			b.sendErr = err
+		}
+		failed := b.failed
+		b.failed = nil
+		b.mu.Unlock()
+		if failed == nil {
+			continue
+		}
+		// The marker goes in here, directly behind the last record that was
+		// kept, so that the record says it is incomplete however soon the
+		// session ends.
+		if marker := failed(err); marker != nil {
+			if merr := b.inner.Send(marker); merr != nil {
+				expiryAuditf(syslog.LOG_ERR, "session record could not be marked incomplete: %v", merr)
 			}
-			b.mu.Unlock()
 		}
 	}
 }
@@ -565,7 +640,7 @@ func (b *bufferedSink) Send(msg *pb.ClientMessage) error {
 	}
 	err := b.sendErr
 	b.mu.Unlock()
-	if err != nil {
+	if err != nil && !closesRecord(msg) {
 		return err
 	}
 	b.ch <- msg
@@ -588,7 +663,12 @@ func (b *bufferedSink) Finish(ctx context.Context, elapsed time.Duration) error 
 	sendErr := b.sendErr
 	b.mu.Unlock()
 	if sendErr != nil {
-		return sendErr
+		// A journal that is still readable is delivered for what it holds. A
+		// broken stream has nothing left to finish.
+		if s, ok := b.inner.(interface{ intact() bool }); ok && s.intact() {
+			return fmt.Errorf("records were lost: %w", errors.Join(sendErr, b.inner.Finish(ctx, elapsed)))
+		}
+		return fmt.Errorf("records were lost: %w", sendErr)
 	}
 	return b.inner.Finish(ctx, elapsed)
 }

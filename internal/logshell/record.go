@@ -4,7 +4,9 @@ package logshell
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"log/syslog"
 	"net"
 	"os"
 	"os/user"
@@ -497,6 +499,99 @@ type Recorder struct {
 	logID string
 	// info describes the session, for the alerts raised against it.
 	info []*pb.InfoMessage
+
+	// failure is the first error that kept something out of the record.
+	// failed is closed once it is set.
+	failMu  sync.Mutex
+	failed  chan struct{}
+	failure error
+	// reported is set once the failure has been alerted and the user told.
+	reported bool
+}
+
+// ErrFailureReported marks an error for a recording failure that was alerted,
+// and shown to the user, when it happened: a caller need not say it again.
+var ErrFailureReported = errors.New("recording failure already reported")
+
+// newRecorder wraps a sink that has accepted the session.
+func newRecorder(sink Sink, cfg *Config, start time.Time, logID string, accept *pb.ClientMessage) *Recorder {
+	r := &Recorder{sink: sink, cfg: cfg, start: start, last: start, logID: logID,
+		info: accept.GetAcceptMsg().GetInfoMsgs()}
+	if s, ok := sink.(interface {
+		onFailure(func(error) *pb.ClientMessage)
+	}); ok {
+		s.onFailure(func(err error) *pb.ClientMessage {
+			r.fail(err)
+			return r.alertMessage("recording failed, this record is incomplete: " + err.Error())
+		})
+	}
+	return r
+}
+
+// Failed is closed as soon as anything could not be recorded.
+func (r *Recorder) Failed() <-chan struct{} {
+	r.failMu.Lock()
+	defer r.failMu.Unlock()
+	if r.failed == nil {
+		r.failed = make(chan struct{})
+	}
+	return r.failed
+}
+
+// Err is the first recording failure, or nil.
+func (r *Recorder) Err() error {
+	r.failMu.Lock()
+	defer r.failMu.Unlock()
+	return r.failure
+}
+
+func (r *Recorder) fail(err error) {
+	r.Failed() // make the channel
+	r.failMu.Lock()
+	defer r.failMu.Unlock()
+	if r.failure == nil {
+		r.failure = err
+		close(r.failed)
+	}
+}
+
+// conclude is what a runner returns for a session that ended with o and err:
+// under fail_closed, one that lost part of its record is never a success.
+func (r *Recorder) conclude(o Outcome, err error) (Outcome, error) {
+	r.failMu.Lock()
+	failure, reported := r.failure, r.reported
+	r.failMu.Unlock()
+	if failure != nil && o.ExitCode == 0 && r.cfg.FailClosed {
+		o.ExitCode = 1
+	}
+	if err != nil && reported {
+		// Whether what was left of the record got through is still worth knowing.
+		expiryAuditf(syslog.LOG_WARNING, "session ended after the recording failure: %v", err)
+		err = fmt.Errorf("%w: %w", ErrFailureReported, err)
+	}
+	return o, err
+}
+
+func (r *Recorder) markReported() {
+	r.failMu.Lock()
+	defer r.failMu.Unlock()
+	r.reported = true
+}
+
+// check is for the callers of TTYOut and its like, which carry on whatever the
+// error: it is acted on by whoever watches Failed.
+func (r *Recorder) check(err error) {
+	if err != nil {
+		r.fail(err)
+	}
+}
+
+func (r *Recorder) alertMessage(reason string) *pb.ClientMessage {
+	return &pb.ClientMessage{Type: &pb.ClientMessage_AlertMsg{AlertMsg: &pb.AlertMessage{
+		AlertTime: timeSpec(time.Now()),
+		Reason:    reason,
+		InfoMsgs:  r.info,
+	}}}
 }
 
 // StartRecorder opens a sink for the session and delivers its AcceptMessage.
@@ -524,8 +619,7 @@ func StartRecorder(ctx context.Context, cfg *Config, meta SessionMeta) (*Recorde
 		return nil, err
 	}
 
-	return &Recorder{sink: sink, cfg: cfg, start: now, last: now, logID: logID,
-		info: accept.GetAcceptMsg().GetInfoMsgs()}, nil
+	return newRecorder(sink, cfg, now, logID, accept), nil
 }
 
 // Alert records that something happened to the session itself, as opposed to
@@ -537,11 +631,7 @@ func (r *Recorder) Alert(reason string) error {
 		return nil
 	}
 	// An alert has no delay: it takes no part in the elapsed clock.
-	return r.sink.Send(&pb.ClientMessage{Type: &pb.ClientMessage_AlertMsg{AlertMsg: &pb.AlertMessage{
-		AlertTime: timeSpec(time.Now()),
-		Reason:    reason,
-		InfoMsgs:  r.info,
-	}}})
+	return r.sink.Send(r.alertMessage(reason))
 }
 
 // LogID is the server-assigned identifier for this session.
@@ -665,6 +755,13 @@ func (r *Recorder) Exit(ctx context.Context, code int, signal string, coreDumped
 
 // Close releases the sink. Safe to call after Exit.
 func (r *Recorder) Close() error { return r.sink.Close() }
+
+// release is Close for a runner, whose session is over either way.
+func (r *Recorder) release() {
+	if err := r.Close(); err != nil {
+		expiryAuditf(syslog.LOG_WARNING, "closing the session recorder: %v", err)
+	}
+}
 
 // hostsPath is the static name table, consulted before DNS to match the
 // "hosts: files dns" order of a default nsswitch.conf.

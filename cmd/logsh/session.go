@@ -182,6 +182,9 @@ func runSession(s session) int {
 			// meaningful choice to make.
 			return refuseRecording(err.Error())
 		}
+		if errors.Is(err, logshell.ErrFailureReported) {
+			return outcome.ExitCode
+		}
 		// The child ran. The audit gap has already happened and cannot be undone
 		// by refusing; the user's exit status is a fact they are owed. Report
 		// loudly and pass it through.

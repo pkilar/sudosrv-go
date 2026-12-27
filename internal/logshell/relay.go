@@ -142,6 +142,7 @@ func runRecorded(ctx context.Context, spec RunSpec, tio TerminalIO, metadataNest
 			return Outcome{}, unavailable(err)
 		}
 	}
+	userTerminal := tio.Out // for notices; tio.Out becomes the relay's own view
 	if output, ok := tio.Out.(*os.File); ok {
 		var err error
 		tio.Out, err = interruptibleOutput(output, !spec.ExpiryDeadline.IsZero(), &userOut)
@@ -196,7 +197,7 @@ func runRecorded(ctx context.Context, spec RunSpec, tio TerminalIO, metadataNest
 	if err != nil {
 		return Outcome{}, unavailable(err)
 	}
-	defer func() { _ = rec.Close() }()
+	defer rec.release()
 
 	// Bound only now: the tty name is part of every command record and does not
 	// exist until the pty does.
@@ -215,6 +216,8 @@ func runRecorded(ctx context.Context, spec RunSpec, tio TerminalIO, metadataNest
 		beacon.cover([]*os.File{slave}, []*os.File{slave})
 	}
 	defer beacon.close()
+	stopGuard := guardRecording(rec, cfg, hung, beacon, userTerminal)
+	defer stopGuard()
 	stopNotice := spec.startTerminalExpiryNotice(stdin, &owned, spec.Config)
 	defer stopNotice()
 
@@ -311,6 +314,8 @@ func runRecorded(ctx context.Context, spec RunSpec, tio TerminalIO, metadataNest
 	beacon.close()
 
 	outcome = child.Wait()
+	// Before the hangup is put away: a failure found now may still begin one.
+	stopGuard()
 	finished()
 	// Asked now: a signal that arrives while the record is being finalised does
 	// not change how the session ended.
@@ -327,7 +332,7 @@ func runRecorded(ctx context.Context, spec RunSpec, tio TerminalIO, metadataNest
 	if hungUp {
 		outcome = signalOutcome(sig)
 	}
-	return outcome, err
+	return rec.conclude(outcome, err)
 }
 
 // childProc is a started child whose exit status can be collected.
@@ -437,6 +442,9 @@ func startChild(build func() *exec.Cmd, cfg *Config, cmdLog *CommandLog, hooks .
 // session alive after the shell has already exited -- the user would have to
 // press a key to get their prompt back.
 func relayInput(from io.Reader, to io.Writer, rec *Recorder) {
+	if rec != nil {
+		to = recordedOnly(to, rec)
+	}
 	go func() {
 		buf := make([]byte, relayBufSize)
 		for {
@@ -446,7 +454,7 @@ func relayInput(from io.Reader, to io.Writer, rec *Recorder) {
 				// but not the log is an audit gap, and the shell cannot act on
 				// it any faster than we can note it.
 				if rec != nil {
-					_ = rec.TTYIn(buf[:n])
+					rec.check(rec.TTYIn(buf[:n]))
 				}
 				if _, werr := to.Write(buf[:n]); werr != nil {
 					return
@@ -476,7 +484,7 @@ func relayOutput(from *os.File, to io.Writer, rec *Recorder, lost func(error)) {
 		n, err := from.Read(buf)
 		if n > 0 {
 			if rec != nil {
-				_ = rec.TTYOut(buf[:n])
+				rec.check(rec.TTYOut(buf[:n]))
 			}
 			if to != nil {
 				if _, werr := to.Write(buf[:n]); werr != nil {
@@ -514,7 +522,7 @@ func watchWindowSize(outer *os.File, pty *PTY, rec *Recorder) func() {
 				}
 				_ = pty.SetWinSize(size)
 				if rec != nil {
-					_ = rec.WinSize(size)
+					rec.check(rec.WinSize(size))
 				}
 			case <-done:
 				return

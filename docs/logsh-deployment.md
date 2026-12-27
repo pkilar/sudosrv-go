@@ -435,6 +435,44 @@ Closing standard output (`>&-`) is not a failure: the Go runtime puts
 `SIGKILL` and `SIGSTOP` cannot be handled. The recorded user owns the recorder
 process and can send either; the journal is then left as `*.journal`.
 
+### Recording that fails during a session
+
+A session does not carry on unnoticed once part of it could not be recorded: a
+write to the journal fails (a full or broken spool), or the connection of a
+streamed session does.
+
+| `fail_closed` | What happens |
+|---|---|
+| `true` (default) | The session is ended: no further input reaches the shell, it is hung up, and killed if it is still running 5s later. The user is told why, one `crit` alert goes to local syslog, and the exit status is not 0 (129 when logsh ended the session). |
+| `false` | The session carries on, **unrecorded**. The user is told once and one `crit` alert goes to local syslog. |
+
+In both cases:
+
+- Nothing is appended behind the gap. After the failure only an alert record
+  saying the recording is incomplete and the record of how the session ended are
+  still written. A journal keeps everything before the failure and is delivered
+  as usual; a half-written record is removed first. A broken stream cannot take
+  either, so the server is left with a session that never exited.
+- A `logsh` started inside the session records itself again instead of relying on
+  the recorder that failed.
+
+A command log line that cannot be written is reported the same way (once), but
+does not end the session.
+
+What this cannot see:
+
+- A streamed session notices a lost server only when it next has something to
+  record, and the buffer written as the connection broke may be lost without an
+  error. An idle session notices nothing. The journal does not have either
+  limit.
+- A server that stops reading without closing the connection produces no error;
+  the session stalls instead.
+- A shell that ignores the hangup runs, unrecorded, for up to 5s under
+  `fail_closed`. A job that left the session (`setsid`) is not reached.
+- If the spool is so full that not even the closing records fit, the journal has
+  no exit record and is parked as `.corrupt` instead of delivered. It is still
+  on disk.
+
 ### Parked journals
 
 A journal is never deleted on failure — it is frequently the only copy of a
