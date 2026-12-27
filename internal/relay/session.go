@@ -349,7 +349,16 @@ func (s *Session) run() {
 		// was a no-op because the registry entry did not yet exist).
 		s.done.Store(true)
 		if s.onDone != nil {
+			defer recoverTask("relay session onDone", "log_id", s.logID)
 			s.onDone()
+		}
+	}()
+	// Registered last, so it stops the session before the cleanup above
+	// gives up the journal.
+	defer func() {
+		if r := recover(); r != nil {
+			reportPanic(r, "relay session", "log_id", s.logID, "file", s.cacheFileName)
+			s.abandon()
 		}
 	}()
 	slog.Debug("Relay session runner started", "log_id", s.logID)
@@ -378,7 +387,7 @@ func (s *Session) run() {
 		default:
 		}
 
-		proc, err := connectToUpstream(s.ctx, s.config)
+		proc, err := dialUpstream(s.ctx, s.config)
 		if err != nil {
 			slog.Warn("Upstream connection attempt failed", "log_id", s.logID, "error", err)
 			if !s.waitBeforeRetry(attempt) {
@@ -390,8 +399,7 @@ func (s *Session) run() {
 		// Connection successful, now flush the file. Protocol operations use
 		// context-aware reads/writes, so shutdown can interrupt stalled upstream I/O.
 		slog.Info("Upstream connection successful, flushing cache.", "log_id", s.logID, "file", s.cacheFileName)
-		err = flushFile(s.ctx, proc, s.cacheFileName, s.config)
-		_ = proc.Close()
+		err = flushAndClose(s.ctx, proc, s.cacheFileName, s.config)
 		if err != nil {
 			// If ctx was cancelled, the error is expected (we closed the conn).
 			if s.ctx.Err() != nil {
@@ -825,7 +833,7 @@ func FlushOrphans(ctx context.Context, cfg *config.RelayConfig, files []string) 
 					return
 				}
 				slog.Debug("Flushing orphaned relay file", "file", filename)
-				errChan <- FlushOrphanedFile(ctx, filename, cfg)
+				errChan <- flushOrphan(ctx, filename, cfg)
 			}
 		})
 	}
@@ -878,7 +886,7 @@ func FlushOrphanedFile(ctx context.Context, filePath string, cfg *config.RelayCo
 		return fmt.Errorf("could not rename orphaned file %s: %w", filePath, err)
 	}
 
-	proc, err := connectToUpstream(ctx, cfg)
+	proc, err := dialUpstream(ctx, cfg)
 	if err != nil {
 		slog.Error("Failed to connect to upstream for orphaned file flush", "path", flushingFileName, "error", err)
 		if renameErr := os.Rename(flushingFileName, filePath); renameErr != nil {
@@ -887,8 +895,7 @@ func FlushOrphanedFile(ctx context.Context, filePath string, cfg *config.RelayCo
 		return fmt.Errorf("failed to connect to upstream for %s: %w", filePath, err)
 	}
 
-	err = flushFile(ctx, proc, flushingFileName, cfg)
-	_ = proc.Close()
+	err = flushAndClose(ctx, proc, flushingFileName, cfg)
 	if err != nil {
 		// A definitive rejection is not a retryable failure. Renaming it back
 		// puts it in front of the next startup's orphan sweep, which gets the

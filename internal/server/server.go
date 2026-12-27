@@ -317,6 +317,7 @@ func recoverConnection(conn net.Conn) {
 		"panic", r,
 		"remote_addr", conn.RemoteAddr(),
 		"connection_panics", metrics.Global.GetConnectionPanics(),
+		"background_panics", metrics.Global.GetBackgroundPanics(),
 		"stack", string(debug.Stack()))
 	// Bound the close: a TLS peer that stopped reading must not be able to hold
 	// it on the closing alert.
@@ -548,6 +549,7 @@ func (s *Server) logMetricsPeriodically() {
 				"messages_processed", metrics.Global.GetMessagesProcessed(),
 				"message_errors", metrics.Global.GetMessageErrors(),
 				"connection_panics", metrics.Global.GetConnectionPanics(),
+				"background_panics", metrics.Global.GetBackgroundPanics(),
 			)
 		}
 	}

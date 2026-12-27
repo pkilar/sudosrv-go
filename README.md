@@ -307,6 +307,10 @@ journal
 - is asked to resume at a `resume_point` that is missing, malformed, or beyond
   the elapsed time it holds.
 
+A panic while a journal is being forwarded does not stop the server. It is
+logged at `ERROR` with its stack, that journal stays in the cache directory, and
+orphan recovery retries it at the next start.
+
 ### A note on `require_upstream`
 
 Because relay mode is store-and-forward, an upstream outage does not stop people
