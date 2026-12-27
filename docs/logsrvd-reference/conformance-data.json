@@ -1080,10 +1080,10 @@
   },
   {
    "id": "IOLOG-041",
-   "status": "MATCH",
-   "severity": "none",
-   "go_source": "internal/storage/filter.go",
-   "notes": "Per-session filter state (PasswordFilter is constructed per session in session.go and owns isFiltering plus the rolling tail). Upstream converged on this model in bcecbce99, which moved is_filtered out of the process-wide pwfilt handle into per-connection closure->pwfilt_active."
+   "status": "INTENTIONAL",
+   "severity": "informational",
+   "go_source": "internal/storage/filter.go, internal/storage/filter_prime.go",
+   "notes": "Per-session filter state (PasswordFilter is constructed per session in session.go and owns isFiltering plus the rolling tail). Upstream converged on this model in bcecbce99, which moved is_filtered out of the process-wide pwfilt handle into per-connection closure->pwfilt_active. Deviates from C on a restart: closure->pwfilt_active starts off, so a password re-sent after its prompt is stored in clear. Here the stored ttyout and ttyin are replayed up to the resume point to restore the state, and the filter is left armed if they cannot be read."
   },
   {
    "id": "IOLOG-042",

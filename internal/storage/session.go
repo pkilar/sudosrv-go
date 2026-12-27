@@ -2282,6 +2282,12 @@ func NewRestartSession(restartMsg *pb.RestartMessage, cfg *config.LocalStorageCo
 		if err != nil {
 			return nil, fmt.Errorf("failed to build password filter: %w", err)
 		}
+		// A prompt recorded before the resume point is still waiting for its
+		// answer. A failure leaves the filter armed, so the restart goes on.
+		if err := filter.prime(root, timingOffset); err != nil {
+			slog.Warn("Failed to read the stored terminal session; masking input until the next newline",
+				"log_id", session.logID, "error", err)
+		}
 		session.passwordFilter = filter
 	}
 

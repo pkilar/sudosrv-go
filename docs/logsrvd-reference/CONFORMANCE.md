@@ -11,17 +11,17 @@
 | [Daemon Architecture & Connection Lifecycle](01-architecture.md) | 45 | 14 | 2 | 16 | 5 | 6 | 2 |
 | [Wire Protocol & Message State Machine](02-protocol.md) | 54 | 27 | 1 | 17 | 6 | 1 | 2 |
 | [Configuration Surface & Defaults](03-configuration.md) | 69 | 16 | 17 | 10 | 8 | 13 | 5 |
-| [Local I/O Log Storage Format](04-local-storage.md) | 51 | 26 | 2 | 12 | 9 | 2 | 0 |
+| [Local I/O Log Storage Format](04-local-storage.md) | 51 | 25 | 3 | 12 | 9 | 2 | 0 |
 | [Relay Mode & Store-and-Forward](05-relay.md) | 54 | 25 | 9 | 8 | 6 | 1 | 5 |
 | [TLS, Authentication & Security Posture](06-tls-and-security.md) | 41 | 12 | 2 | 15 | 3 | 8 | 1 |
 | [Producer-Side Recording & Timing](07-producer.md) | 8 | 7 | 0 | 0 | 1 | 0 | 0 |
-| **Total** | **322** | **127** | **33** | **78** | **38** | **31** | **15** |
+| **Total** | **322** | **126** | **34** | **78** | **38** | **31** | **15** |
 
-Severity of the 180 requirements that are not `MATCH`/`NA`:
+Severity of the 181 requirements that are not `MATCH`/`NA`:
 
 | breaking | high | medium | low | informational |
 |--:|--:|--:|--:|--:|
-| 0 | 0 | 0 | 144 | 36 |
+| 0 | 0 | 0 | 144 | 37 |
 
 ## Priority findings
 
@@ -266,7 +266,7 @@ Spec: [`04-local-storage.md`](04-local-storage.md)
 | `IOLOG-038` | `iolog_flush` controls per-write flushing; commit points al… | MATCH | none | `internal/storage/session.go:1189-1204,1215` | — |
 | `IOLOG-039` | The password filter applies only to `ttyin`/`ttyout` | MATCH | none | `internal/storage/session.go (writeIoEntry)` | — |
 | `IOLOG-040` | Masking semantics: prompt on ttyout arms it, ttyin is starr… | DIVERGENT | low | `internal/storage/filter.go:85-149` | Downgraded from medium. Both divergences push the same way - more masking than C, never less - so no secret leaks. After a spurious match (`grep password /etc/*.conf`) the next typed line i… |
-| `IOLOG-041` | Default passprompt regex, and the filter's state is process… | MATCH | none | `internal/storage/filter.go` | — |
+| `IOLOG-041` | Default passprompt regex, and the filter's state is process… | INTENTIONAL | informational | `internal/storage/filter.go, internal/storage/filter_prime.go` | Per-session filter state (PasswordFilter is constructed per session in session.go and owns isFiltering plus the rolling tail). Upstream converged on this model in bcecbce99, which moved is_… |
 | `IOLOG-042` | `log_id` is base64 of the 16-byte UUID concatenated with th… | PARTIAL | low | `internal/storage/session.go:315-340,350-351,1366-1380` | No amplification: an empty-path log_id resolves to log_directory itself, which then fails the uuid check; a NUL-bearing path fails the os.Stat. Only sendlog or a hand-rolled client reaches… |
 | `IOLOG-043` | Restart verifies the decoded UUID against the session's `uu… | PARTIAL | low | `internal/storage/session.go:1551-1558` | none beyond IOLOG-020's mixed-tree case. The security-relevant half (a caller cannot resume a directory whose UUID it does not already hold) is intact. |
 | `IOLOG-044` | A completed log cannot be restarted | MATCH | none | `internal/storage/session.go:1561-1567` | — |

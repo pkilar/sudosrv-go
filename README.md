@@ -645,6 +645,12 @@ behind the new ones. What is cut off is kept beside each file as
 `iolog_mode` permissions; delete them with the session. A restart that sends
 no I/O cuts nothing. `sudo_logsrvd` overwrites in place instead.
 
+With `password_filter` on, a restart first replays the stored terminal session
+up to the resume point, so a password that is re-sent after its prompt is masked
+as it was the first time. If the stored streams are shorter than `timing` says,
+input is masked until the next newline. `sudo_logsrvd` starts a restarted
+session with nothing armed.
+
 A refused restart changes nothing on disk. The `log_id` is not a secret, and
 anyone who holds it can still resume a session while it is interrupted, so
 restrict access to the event log and the management API accordingly.
