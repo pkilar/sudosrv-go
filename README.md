@@ -369,7 +369,11 @@ A journal is deleted only once it has been read to its end and delivered. One
 that cannot get that far is renamed and kept, and nothing retries or removes it:
 
 - `*.log.incomplete`: an I/O session with no `ExitMessage`, or a journal with a
-  torn or empty record. The records before the damage were sent upstream.
+  damaged record: a length over the limit, content that does not parse, no
+  message type, or an end inside it. The journal is read through before any of it
+  is sent; the records before the damage are then sent upstream and the file is
+  set aside, and a `WARN` gives the offset of the damage. Only a failure to read
+  the file is retried.
 - `*.log.rejected`: the upstream answered with an error or abort.
 - `*.log.failed`: a write or fsync of the journal of an unfinished session
   failed on the relay (a full or failing disk). Acknowledged records may not be

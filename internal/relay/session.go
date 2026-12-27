@@ -3,6 +3,7 @@
 package relay
 
 import (
+	"bufio"
 	"context"
 	"encoding/base64"
 	"errors"
@@ -51,8 +52,8 @@ const (
 	// IncompleteSuffix marks a journal whose whole records were transmitted but
 	// which must not be retired: it holds an I/O session with no ExitMessage, so
 	// no commit point is coming for it however many times it is replayed (a
-	// client that died mid-session), or it holds a torn or empty record, so it
-	// was not read to its end.
+	// client that died mid-session), or it holds a damaged record, so it was
+	// not read to its end.
 	//
 	// It is kept rather than removed so the bytes stay recoverable, and renamed
 	// rather than retried so a session that cannot complete does not replay
@@ -1100,12 +1101,38 @@ func deadLetter(filePath, suffix, reason string) {
 // The event-only case cannot tell a close by an upstream that stored the session
 // from one by an upstream killed after reading it: the protocol has no message
 // that would.
-func flushFile(ctx context.Context, proc protocol.Processor, filePath string, cfg *config.RelayConfig) (outcome error) {
+func flushFile(ctx context.Context, proc protocol.Processor, filePath string, cfg *config.RelayConfig) error {
 	f, err := os.Open(filePath)
 	if err != nil {
 		return fmt.Errorf("failed to open cache file for flushing: %w", err)
 	}
 	defer f.Close()
+	return flushRecords(ctx, proc, f, filePath, cfg)
+}
+
+// flushRecords is flushFile once the journal at filePath is open.
+//
+// The whole journal is read before any of it is sent. Damage is then known
+// before an attempt puts anything upstream, so the records before it are sent
+// once and the file is parked, and a failure to read the file costs the upstream
+// nothing.
+func flushRecords(ctx context.Context, proc protocol.Processor, journal io.ReadSeeker, filePath string, cfg *config.RelayConfig) (outcome error) {
+	whole, damage, err := scanJournal(journal)
+	if err != nil {
+		return err
+	}
+	if damage != nil {
+		slog.Warn("Relay journal is damaged; only the records before the damage are sent",
+			"file", journalKey(filePath), "offset", whole, "error", damage)
+		if whole == 0 {
+			deadLetter(filePath, IncompleteSuffix, fmt.Sprintf("damaged at offset 0, so nothing of it was sent: %v", damage))
+			return nil
+		}
+	}
+	if _, err := journal.Seek(0, io.SeekStart); err != nil {
+		return fmt.Errorf("rewind relay journal: %w", err)
+	}
+	records := bufio.NewReader(io.LimitReader(journal, whole))
 
 	var (
 		sawAccept bool // first AcceptMessage seen; later ones are sub-commands
@@ -1115,9 +1142,8 @@ func flushFile(ctx context.Context, proc protocol.Processor, filePath string, cf
 		// exactly the clock the upstream accumulates and reports back in commit
 		// points. It is what tells the final commit point apart from the interim
 		// ones emitted during the replay.
-		elapsed    time.Duration
-		incomplete bool // cache file ends in a torn record
-		sent       bool // at least one record was written to the upstream
+		elapsed time.Duration
+		sent    bool // at least one record was written to the upstream
 	)
 	defer func() {
 		if sent {
@@ -1126,17 +1152,8 @@ func flushFile(ctx context.Context, proc protocol.Processor, filePath string, cf
 	}()
 
 	for {
-		msg, readErr := readProtoMessage(f)
+		msg, readErr := readProtoMessage(records)
 		if errors.Is(readErr, io.EOF) {
-			break
-		}
-		if errors.Is(readErr, io.ErrUnexpectedEOF) || errors.Is(readErr, errNoMessage) {
-			// A torn or zero-filled tail (e.g. crash mid-write). Everything before
-			// it has been sent. Stop here rather than looping forever on the
-			// damage; the file is parked, not retired.
-			slog.Warn("Cache file has a damaged record; flushing what was read before it",
-				"path", filePath, "error", readErr)
-			incomplete = true
 			break
 		}
 		if readErr != nil {
@@ -1181,7 +1198,7 @@ func flushFile(ctx context.Context, proc protocol.Processor, filePath string, cf
 
 	case expectAck:
 		// An I/O session whose journal holds no ExitMessage: the client died
-		// mid-session, or `incomplete` says the tail was damaged by a crash.
+		// mid-session, or damage hides the rest of it.
 		// The upstream is still waiting for more of a session that has no more,
 		// so no commit point is coming -- not on this attempt and not on any
 		// future one.
@@ -1194,8 +1211,8 @@ func flushFile(ctx context.Context, proc protocol.Processor, filePath string, cf
 		// stay on disk for an operator, and the loop ends.
 		// Conformance: docs/logsrvd-reference/ RELAY-042.
 		reason := "I/O session journal has no ExitMessage, so the upstream can never acknowledge it"
-		if incomplete {
-			reason = "cache file is damaged, so the session has no ExitMessage and can never be acknowledged"
+		if damage != nil {
+			reason = fmt.Sprintf("cache file is damaged at offset %d, so the session has no ExitMessage and can never be acknowledged: %v", whole, damage)
 		}
 		deadLetter(filePath, IncompleteSuffix, reason)
 		return nil
@@ -1211,8 +1228,8 @@ func flushFile(ctx context.Context, proc protocol.Processor, filePath string, cf
 
 	// A journal is retired only if it parsed to its end. Behind the records
 	// that were sent this one holds bytes nothing has read, so it is kept.
-	if incomplete {
-		deadLetter(filePath, IncompleteSuffix, "cache file holds a torn or empty record; the records before it were sent")
+	if damage != nil {
+		deadLetter(filePath, IncompleteSuffix, fmt.Sprintf("cache file is damaged at offset %d; the records before it were sent: %v", whole, damage))
 		return nil
 	}
 
