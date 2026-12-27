@@ -600,6 +600,21 @@ Should two field names differ only in this way, the second gets a `#2` suffix
 rather than overwriting the first. A NUL byte, which no file name can hold,
 becomes `_` in a path component, as `/` does.
 
+### Storage Failures
+
+Nothing is acknowledged unless it was stored. If a write, flush, sync, close or
+permission change fails (a full disk, a quota, an I/O error), the client gets
+an error instead of the `log_id` or `commit_point`, the connection is closed
+and the daemon logs `Error processing message`. Sudo then terminates a command
+that is still running unless `ignore_iolog_errors` is set.
+
+A session that failed stays visibly incomplete: its `timing` file is left
+writable and `log.json` has no `exit_value`, so it can be restarted once the
+cause is fixed (compressed sessions cannot be restarted). The one exception is
+a failure to make `timing` read-only: by then the whole session, exit included,
+is on disk, so it counts as complete and a restart is refused, although
+`timing` is still writable.
+
 ### One Writer per Session, and Restarts
 
 A session directory has exactly one writer at a time. The server holds an

@@ -390,7 +390,10 @@ func TestEventWriteFailureFailsTheMessageAndLeavesNoPartialRecord(t *testing.T) 
 					t.Fatalf("after the failed write the sidecar holds %v, want only the first record", got)
 				}
 
-				send(t, s, alertClientMsg("stored after"))
+				// The session stops at its first failure; the sidecar itself has
+				// recovered.
+				assertSessionStopped(t, s)
+				appendAlert(t, events, "stored after")
 				got := readEvents(t, dir, "")
 				if len(got) != 2 || got[0]["reason"] != "stored before" || got[1]["reason"] != "stored after" {
 					t.Errorf("records = %v", got)

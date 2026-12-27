@@ -86,7 +86,16 @@ type Session struct {
 	msgCount      atomic.Int64
 	bytesReceived atomic.Int64
 	lastActivity  atomic.Pointer[time.Time]
+	// failed is the first failure to store part of this session, guarded by
+	// fileMux. Once set, no later message is stored or acknowledged.
+	failed error
+	// filesClosed records that closeFiles has run.
+	filesClosed bool
 }
+
+// errSessionFailed refuses a message of a session that has already failed to
+// store something.
+var errSessionFailed = errors.New("session stopped after an earlier storage failure")
 
 // Compile-time check that Session satisfies the sessions.MetadataProvider
 // contract consumed by the management API.
@@ -393,11 +402,7 @@ func writeSessionFileAt(root *os.Root, name string, data []byte, perm os.FileMod
 	if err != nil {
 		return err
 	}
-	defer func() {
-		if closeErr := f.Close(); closeErr != nil && err == nil {
-			err = closeErr
-		}
-	}()
+	defer func() { err = errors.Join(err, f.Close()) }()
 	_, err = f.Write(data)
 	return err
 }
@@ -442,7 +447,7 @@ func openSessionFileAt(root *os.Root, name string, flag int, perm os.FileMode) (
 		return nil, err
 	}
 	if chmodErr := root.Chmod(name, info.Mode().Perm()|0200); chmodErr != nil {
-		return nil, err
+		return nil, errors.Join(err, chmodErr)
 	}
 	slog.Debug("Restored write bit on a read-only session file from a previous session",
 		"file", name, "previous_mode", info.Mode().Perm())
@@ -453,7 +458,7 @@ func openSessionFileAt(root *os.Root, name string, flag int, perm os.FileMode) (
 	}
 	// Put the intended mode back; the restore above was only to get the fd.
 	if chmodErr := root.Chmod(name, perm); chmodErr != nil {
-		slog.Warn("Failed to reset mode on a re-used session file", "file", name, "error", chmodErr)
+		return nil, errors.Join(fmt.Errorf("failed to reset the mode of %s: %w", name, chmodErr), f.Close())
 	}
 	return f, nil
 }
@@ -539,13 +544,11 @@ func NewSession(sessionUUID uuid.UUID, acceptMsg *pb.AcceptMessage, cfg *config.
 	// directory of a session another connection is still recording.
 	claim, err := claimNewSession(root, os.FileMode(cfg.EffectiveFileMode()), true)
 	if err != nil {
-		_ = root.Close() // constructor failed; the claim error is what matters
-		return nil, fmt.Errorf("session directory %s: %w", sessionDir, err)
+		return nil, errors.Join(fmt.Errorf("session directory %s: %w", sessionDir, err), root.Close())
 	}
 	defer func() {
 		if retErr != nil {
-			_ = claim.release() // constructor failed; retErr is what the caller needs
-			_ = root.Close()
+			retErr = errors.Join(retErr, claim.release(), root.Close())
 		}
 	}()
 
@@ -595,6 +598,9 @@ type EventSession struct {
 	msgCount      atomic.Int64
 	bytesReceived atomic.Int64
 	lastActivity  atomic.Pointer[time.Time]
+	// failed is the first failure to store part of this session; see
+	// Session.failed.
+	failed atomic.Pointer[error]
 }
 
 // Compile-time check that EventSession satisfies sessions.MetadataProvider.
@@ -625,9 +631,9 @@ func NewEventSession(sessionUUID uuid.UUID, acceptMsg *pb.AcceptMessage, cfg *co
 	defer func() {
 		if retErr != nil {
 			if claim != nil {
-				_ = claim.release() // constructor failed; retErr is what the caller needs
+				retErr = errors.Join(retErr, claim.release())
 			}
-			_ = root.Close()
+			retErr = errors.Join(retErr, root.Close())
 		}
 	}()
 	claim, err = claimNewSession(root, os.FileMode(cfg.EffectiveFileMode()), false)
@@ -687,45 +693,45 @@ func (s *EventSession) HandleClientMessage(msg *pb.ClientMessage) (*pb.ServerMes
 	s.bytesReceived.Add(int64(proto.Size(msg)))
 	now := time.Now()
 	s.lastActivity.Store(&now)
+	if first := s.failed.Load(); first != nil {
+		return nil, fmt.Errorf("%w: %w", errSessionFailed, *first)
+	}
 	if err := protocol.ValidateClientMessage(msg, protocol.EventSession); err != nil {
 		return nil, err
 	}
+	err := s.store(msg)
+	if err != nil {
+		s.failed.CompareAndSwap(nil, &err)
+	}
+	return nil, err
+}
+
+// store records one validated message. An event-only session never replies.
+func (s *EventSession) store(msg *pb.ClientMessage) error {
 	switch event := msg.Type.(type) {
 	case *pb.ClientMessage_ExitMsg:
-		s.finalize(event.ExitMsg)
-		return nil, nil
+		return s.finalize(event.ExitMsg)
 	case *pb.ClientMessage_AlertMsg:
-		return nil, s.events.append(eventAlert, alertRecord(event.AlertMsg))
+		return s.events.append(eventAlert, alertRecord(event.AlertMsg))
 	case *pb.ClientMessage_AcceptMsg:
-		return nil, s.events.append(eventSubCommandAccept, subCommandAcceptRecord(event.AcceptMsg))
+		return s.events.append(eventSubCommandAccept, subCommandAcceptRecord(event.AcceptMsg))
 	case *pb.ClientMessage_RejectMsg:
-		return nil, s.events.append(eventSubCommandReject, subCommandRejectRecord(event.RejectMsg))
+		return s.events.append(eventSubCommandReject, subCommandRejectRecord(event.RejectMsg))
 	default:
-		return nil, fmt.Errorf("event-only session received unexpected message type %T", event)
+		return fmt.Errorf("event-only session received unexpected message type %T", event)
 	}
 }
 
 func (s *EventSession) Close() error {
-	var lastErr error
+	var closeErr error
 	s.closeOnce.Do(func() {
-		if err := s.events.close(); err != nil {
-			slog.Error("Failed to close event sidecar", "log_id", s.logID, "error", err)
-			lastErr = err
-		}
-		if err := s.claim.release(); err != nil {
-			slog.Error("Failed to release event session directory", "log_id", s.logID, "error", err)
-			lastErr = err
-		}
-		if err := s.root.Close(); err != nil {
-			slog.Error("Failed to close event session directory handle", "log_id", s.logID, "error", err)
-			lastErr = err
-		}
+		closeErr = errors.Join(s.events.close(), s.claim.release(), s.root.Close())
 		slog.Info("Closed local event-only session", "log_id", s.logID)
 	})
-	return lastErr
+	return closeErr
 }
 
-func (s *EventSession) finalize(exitMsg *pb.ExitMessage) {
+func (s *EventSession) finalize(exitMsg *pb.ExitMessage) error {
 	s.logMeta["exit_value"] = exitMsg.GetExitValue()
 	if runTime := exitMsg.GetRunTime(); runTime != nil {
 		s.logMeta["run_time"] = struct {
@@ -743,8 +749,9 @@ func (s *EventSession) finalize(exitMsg *pb.ExitMessage) {
 		s.logMeta["dumped_core"] = true
 	}
 	if err := s.updateLogJSON(); err != nil {
-		slog.Error("Failed to update event-only log.json with final exit information", "log_id", s.logID, "error", err)
+		return fmt.Errorf("failed to record the exit in event log.json: %w", err)
 	}
+	return nil
 }
 
 func (s *EventSession) updateLogJSON() (err error) {
@@ -762,23 +769,29 @@ func (s *EventSession) updateLogJSON() (err error) {
 	}
 	defer func() {
 		if err != nil {
-			_ = s.root.Remove(fileLogJSONTmp) // best-effort cleanup on failure
+			err = errors.Join(err, removeTempfile(s.root))
 		}
 	}()
 
 	if _, err = f.Write(data); err != nil {
-		f.Close()
-		return fmt.Errorf("failed to write event log.json tempfile: %w", err)
+		return errors.Join(fmt.Errorf("failed to write event log.json tempfile: %w", err), f.Close())
 	}
 	if err = f.Sync(); err != nil {
-		f.Close()
-		return fmt.Errorf("failed to fsync event log.json tempfile: %w", err)
+		return errors.Join(fmt.Errorf("failed to fsync event log.json tempfile: %w", err), f.Close())
 	}
 	if err = f.Close(); err != nil {
 		return fmt.Errorf("failed to close event log.json tempfile: %w", err)
 	}
 	if err = s.root.Rename(fileLogJSONTmp, fileLogJSON); err != nil {
 		return fmt.Errorf("failed to rename event log.json tempfile into place: %w", err)
+	}
+	return nil
+}
+
+// removeTempfile cleans up after a log.json replace that did not happen.
+func removeTempfile(root *os.Root) error {
+	if err := root.Remove(fileLogJSONTmp); err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return fmt.Errorf("failed to remove %s: %w", fileLogJSONTmp, err)
 	}
 	return nil
 }
@@ -1085,12 +1098,12 @@ func mergePreservingExisting(dst, src map[string]any) {
 // handle scoped to this helper prevents the double-close hazard that arose
 // when the decode-then-close sequence was inlined into a restart path with
 // multiple downstream error returns.
-func readLogJSONAt(root *os.Root, name string) (map[string]any, error) {
+func readLogJSONAt(root *os.Root, name string) (_ map[string]any, retErr error) {
 	f, err := root.Open(name)
 	if err != nil {
 		return nil, fmt.Errorf("failed to open log.json for restart: %w", err)
 	}
-	defer f.Close()
+	defer func() { retErr = errors.Join(retErr, f.Close()) }()
 
 	logMeta := make(map[string]any)
 	if err := json.NewDecoder(f).Decode(&logMeta); err != nil {
@@ -1100,7 +1113,7 @@ func readLogJSONAt(root *os.Root, name string) (map[string]any, error) {
 }
 
 // getNextSeq generates a sudo-compatible 6-character sequence number with file locking.
-func getNextSeq(baseDir string, cfg *config.LocalStorageConfig) (string, error) {
+func getNextSeq(baseDir string, cfg *config.LocalStorageConfig) (_ string, retErr error) {
 	mutex := getMutexForDir(baseDir)
 	mutex.Lock()
 	defer mutex.Unlock()
@@ -1121,7 +1134,7 @@ func getNextSeq(baseDir string, cfg *config.LocalStorageConfig) (string, error) 
 	// LOCK_UN defer needed. (Pairing one with the file-Close defer would
 	// run LOCK_UN first under LIFO ordering, which is harmless today but a
 	// footgun if the close path is ever wrapped or replaced.)
-	defer f.Close()
+	defer func() { retErr = errors.Join(retErr, f.Close()) }()
 
 	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX); err != nil {
 		return "", fmt.Errorf("could not lock sequence file: %w", err)
@@ -1251,11 +1264,17 @@ func (s *Session) recordActivity(msg *pb.ClientMessage) {
 	s.lastActivity.Store(&now)
 }
 
-// HandleClientMessage processes a message from the client.
+// HandleClientMessage processes a message from the client. A reply that
+// acknowledges the message is returned only once everything belonging to it has
+// been stored. After the first storage failure every later message is refused.
 func (s *Session) HandleClientMessage(msg *pb.ClientMessage) (*pb.ServerMessage, error) {
 	s.recordActivity(msg)
 	s.fileMux.Lock()
 	defer s.fileMux.Unlock()
+
+	if s.failed != nil {
+		return nil, fmt.Errorf("%w: %w", errSessionFailed, s.failed)
+	}
 
 	open := protocol.IOSession
 	if !s.isInitialized {
@@ -1265,6 +1284,16 @@ func (s *Session) HandleClientMessage(msg *pb.ClientMessage) (*pb.ServerMessage,
 		return nil, err
 	}
 
+	reply, err := s.store(msg)
+	if err != nil {
+		s.failed = err
+		return nil, err
+	}
+	return reply, nil
+}
+
+// store records one validated message. The caller holds fileMux.
+func (s *Session) store(msg *pb.ClientMessage) (*pb.ServerMessage, error) {
 	if !s.isInitialized {
 		acceptMsg := msg.GetAcceptMsg()
 		if acceptMsg == nil {
@@ -1306,7 +1335,9 @@ func (s *Session) HandleClientMessage(msg *pb.ClientMessage) (*pb.ServerMessage,
 		// blocks until it receives a commit_point where committed==elapsed; without
 		// this the client stalls log_server_timeout (default 30s) and warns.
 		final := s.commitPointMsg()
-		s.finalize(event.ExitMsg)
+		if err := s.finalize(event.ExitMsg); err != nil {
+			return nil, err
+		}
 		return final, nil
 	default:
 		slog.Warn("Local storage session received unhandled message type", "type", fmt.Sprintf("%T", event))
@@ -1320,13 +1351,13 @@ func (s *Session) initialize(acceptMsg *pb.AcceptMessage) (retErr error) {
 	defer func() {
 		if retErr != nil {
 			for _, gzWriter := range s.gzipWriters {
-				_ = gzWriter.Close()
+				retErr = errors.Join(retErr, gzWriter.Close())
 			}
 			for _, f := range s.files {
-				f.Close()
+				retErr = errors.Join(retErr, f.Close())
 			}
 			if s.timingFile != nil {
-				s.timingFile.Close()
+				retErr = errors.Join(retErr, s.timingFile.Close())
 				s.timingFile = nil
 			}
 			s.files = make(map[string]*os.File)
@@ -1504,14 +1535,9 @@ func (s *Session) ensureStreamFile(streamName string) error {
 // sibling ".tmp" → fsync → rename. The rename is atomic on POSIX when source
 // and destination are on the same filesystem.
 //
-// timingFile doubles as the "session files are open" sentinel: it is non-nil
-// from the moment initialize opens it (and from construction for a restart)
-// until Close nils it, which is exactly the window in which s.root is usable.
+// It works until Close releases s.root, which outlives the session's other
+// files so that the exit can be recorded after they have closed cleanly.
 func (s *Session) updateLogJSON() (err error) {
-	if s.timingFile == nil {
-		return fmt.Errorf("session files are not open")
-	}
-
 	// Escaped here and not when stored: the log summary and the session path
 	// are built from the bytes as they were sent.
 	data, err := json.MarshalIndent(eventlog.EscapeInvalidUTF8Map(s.logMeta), "", "  ")
@@ -1527,17 +1553,15 @@ func (s *Session) updateLogJSON() (err error) {
 	}
 	defer func() {
 		if err != nil {
-			_ = s.root.Remove(fileLogJSONTmp) // best-effort cleanup on failure
+			err = errors.Join(err, removeTempfile(s.root))
 		}
 	}()
 
 	if _, err = f.Write(data); err != nil {
-		f.Close()
-		return fmt.Errorf("failed to write log.json tempfile: %w", err)
+		return errors.Join(fmt.Errorf("failed to write log.json tempfile: %w", err), f.Close())
 	}
 	if err = f.Sync(); err != nil {
-		f.Close()
-		return fmt.Errorf("failed to fsync log.json tempfile: %w", err)
+		return errors.Join(fmt.Errorf("failed to fsync log.json tempfile: %w", err), f.Close())
 	}
 	if err = f.Close(); err != nil {
 		return fmt.Errorf("failed to close log.json tempfile: %w", err)
@@ -1903,8 +1927,7 @@ func openForRestartAt(root *os.Root, name string, cfg *config.LocalStorageConfig
 	//
 	// Conformance: docs/logsrvd-reference/ IOLOG-045.
 	if _, err := f.Seek(off, io.SeekStart); err != nil {
-		f.Close()
-		return nil, fmt.Errorf("seek to resume offset %d: %w", off, err)
+		return nil, errors.Join(fmt.Errorf("seek to resume offset %d: %w", off, err), f.Close())
 	}
 	return f, nil
 }
@@ -1970,18 +1993,16 @@ func NewRestartSession(restartMsg *pb.RestartMessage, cfg *config.LocalStorageCo
 		if retErr == nil {
 			return
 		}
-		// The constructor failed and nothing was written through these
-		// handles; retErr is what the caller needs.
 		for _, f := range files {
-			_ = f.Close()
+			retErr = errors.Join(retErr, f.Close())
 		}
 		if timingFile != nil {
-			_ = timingFile.Close()
+			retErr = errors.Join(retErr, timingFile.Close())
 		}
 		if claim != nil {
-			_ = claim.release()
+			retErr = errors.Join(retErr, claim.release())
 		}
-		_ = root.Close()
+		retErr = errors.Join(retErr, root.Close())
 	}()
 
 	// Claimed before the session is examined, so that what is examined cannot
@@ -2147,9 +2168,28 @@ func resumeDuration(ts *pb.TimeSpec) (time.Duration, error) {
 	return time.Duration(sec)*time.Second + time.Duration(nsec)*time.Nanosecond, nil
 }
 
-// finalize cleans up and closes files, marking the log as complete.
-func (s *Session) finalize(exitMsg *pb.ExitMessage) {
+// finalize records the exit and marks the log as complete. It returns nil only
+// if the whole session is on disk; otherwise the caller must not acknowledge
+// the exit.
+//
+// The stream and timing files are closed first, because a deferred write can
+// fail as late as that. The exit is recorded in log.json only once they have all
+// closed cleanly, and timing is made read-only only once the exit is recorded,
+// so a session that failed stays visibly incomplete and can be restarted.
+func (s *Session) finalize(exitMsg *pb.ExitMessage) (retErr error) {
 	slog.Info("Finalizing local storage session", "log_id", s.logID, "exit_value", exitMsg.ExitValue)
+
+	// The claim and s.root are released only after the chmod that needs them.
+	// Neither carries session data, so a failure there is not one of storage.
+	defer func() {
+		if err := s.Close(); err != nil {
+			slog.Error("Failed to close session", "log_id", s.logID, "error", err)
+		}
+	}()
+
+	if err := s.closeFiles(); err != nil {
+		return err
+	}
 
 	// Update metadata with exit information
 	s.logMeta["exit_value"] = exitMsg.GetExitValue()
@@ -2172,84 +2212,77 @@ func (s *Session) finalize(exitMsg *pb.ExitMessage) {
 
 	// Update log.json with final exit information
 	if err := s.updateLogJSON(); err != nil {
-		slog.Error("Failed to update log.json with final exit information", "log_id", s.logID, "error", err)
-	} else {
-		slog.Debug("Updated log.json with final metadata", "log_id", s.logID)
+		return fmt.Errorf("failed to record the exit in log.json: %w", err)
 	}
 
 	// Mark the timing file read-only to indicate completion, per sudo spec.
-	//
-	// This must precede Close(), which releases the s.root the chmod resolves
-	// through. Ordering against the close is otherwise immaterial: the timing
-	// handle is already open (POSIX checks permissions at open time, not per
-	// write) and finalize issues no further writes. A restart arriving between
-	// the chmod and the close is correctly rejected as already completed.
 	slog.Debug("Setting timing file to read-only", "log_id", s.logID, "path", filepath.Join(s.sessionDir, fileTiming))
 	if err := s.root.Chmod(fileTiming, 0440); err != nil {
-		slog.Error("Failed to make timing file read-only", "log_id", s.logID, "error", err)
+		return fmt.Errorf("failed to make the timing file read-only: %w", err)
+	}
+	return nil
+}
+
+// closeFiles closes every file the session writes to and returns everything
+// that went wrong. Only the first call does anything.
+func (s *Session) closeFiles() error {
+	if s.filesClosed {
+		return nil
+	}
+	s.filesClosed = true
+
+	var errs []error
+	// First, close all gzip writers to ensure all data is flushed
+	for name, gzWriter := range s.gzipWriters {
+		slog.Debug("Closing gzip writer", "log_id", s.logID, "stream", name)
+		if err := gzWriter.Close(); err != nil {
+			errs = append(errs, fmt.Errorf("failed to close gzip writer for %s: %w", name, err))
+		}
 	}
 
-	// Close all file handles, then the session directory descriptor.
-	_ = s.Close()
+	// Then close the underlying file handles. log.json has no persistent
+	// fd — updateLogJSON writes it atomically by tempfile + rename.
+	for name, f := range s.files {
+		slog.Debug("Closing stream file", "log_id", s.logID, "stream", name)
+		if err := f.Close(); err != nil {
+			errs = append(errs, fmt.Errorf("failed to close stream file %s: %w", name, err))
+		}
+	}
+	if s.timingFile != nil {
+		slog.Debug("Closing timing file", "log_id", s.logID)
+		if err := s.timingFile.Close(); err != nil {
+			errs = append(errs, fmt.Errorf("failed to close timing file: %w", err))
+		}
+	}
+
+	if err := s.events.close(); err != nil {
+		errs = append(errs, fmt.Errorf("failed to close event sidecar: %w", err))
+	}
+
+	// Nil out to prevent use-after-close
+	s.files = nil
+	s.gzipWriters = nil
+	s.timingFile = nil
+	return errors.Join(errs...)
 }
 
 // Close closes all open file handles for the session.
 // Safe to call multiple times; only the first call performs cleanup.
 func (s *Session) Close() error {
-	var lastErr error
+	var closeErr error
 	s.closeOnce.Do(func() {
-		// First, close all gzip writers to ensure all data is flushed
-		for name, gzWriter := range s.gzipWriters {
-			slog.Debug("Closing gzip writer", "log_id", s.logID, "stream", name)
-			if err := gzWriter.Close(); err != nil {
-				slog.Error("Failed to close gzip writer", "log_id", s.logID, "stream", name, "error", err)
-				lastErr = err
-			}
-		}
-
-		// Then close the underlying file handles. log.json has no persistent
-		// fd — updateLogJSON writes it atomically by tempfile + rename.
-		for name, f := range s.files {
-			slog.Debug("Closing stream file", "log_id", s.logID, "stream", name)
-			if err := f.Close(); err != nil {
-				slog.Error("Failed to close stream file", "log_id", s.logID, "stream", name, "error", err)
-				lastErr = err
-			}
-		}
-		if s.timingFile != nil {
-			slog.Debug("Closing timing file", "log_id", s.logID)
-			if err := s.timingFile.Close(); err != nil {
-				slog.Error("Failed to close timing file", "log_id", s.logID, "error", err)
-				lastErr = err
-			}
-		}
-
-		if err := s.events.close(); err != nil {
-			slog.Error("Failed to close event sidecar", "log_id", s.logID, "error", err)
-			lastErr = err
-		}
-
-		// Nil out to prevent use-after-close
-		s.files = nil
-		s.gzipWriters = nil
-		s.timingFile = nil
+		filesErr := s.closeFiles()
 
 		// Only now that nothing can write through this session may another one
 		// claim the directory.
-		if err := s.claim.release(); err != nil {
-			slog.Error("Failed to release session directory", "log_id", s.logID, "error", err)
-			lastErr = err
-		}
+		releaseErr := s.claim.release()
 
 		// Release the session directory descriptor last — every file opened
 		// through it is closed by this point. The field is deliberately left
 		// non-nil: a stray call after Close then fails with os.ErrClosed
 		// instead of panicking on a nil dereference.
-		if err := s.root.Close(); err != nil {
-			slog.Error("Failed to close session directory handle", "log_id", s.logID, "error", err)
-			lastErr = err
-		}
+		closeErr = errors.Join(filesErr, releaseErr, s.root.Close())
 		slog.Info("Closed all log files for session", "log_id", s.logID)
 	})
-	return lastErr
+	return closeErr
 }

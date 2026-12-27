@@ -86,7 +86,10 @@ func TestEventSyncFailureFailsTheMessageAndLeavesNoRecord(t *testing.T) {
 					t.Fatalf("after the failed sync the sidecar holds %v, want only the first record", got)
 				}
 
-				send(t, s, alertClientMsg("stored after"))
+				// The session stops at its first failure; the sidecar itself has
+				// recovered.
+				assertSessionStopped(t, s)
+				appendAlert(t, events, "stored after")
 				got := readEvents(t, dir, "")
 				if len(got) != 2 || got[0]["reason"] != "stored before" || got[1]["reason"] != "stored after" {
 					t.Errorf("records = %v", got)
@@ -146,19 +149,22 @@ func TestEventIsRefusedUntilTheSessionDirectoryIsSynced(t *testing.T) {
 				return syncRootDir(root)
 			}
 
+			resp, err := s.HandleClientMessage(alertClientMsg("refused"))
+			if !errors.Is(err, syscall.EIO) || resp != nil {
+				t.Fatalf("got response %v, error %v; want no response and EIO", resp, err)
+			}
+			assertSessionStopped(t, s)
 			// The second attempt finds the file the first one created, which
-			// must not let it skip the sync.
-			for attempt := range 2 {
-				resp, err := s.HandleClientMessage(alertClientMsg("refused"))
-				if !errors.Is(err, syscall.EIO) || resp != nil {
-					t.Fatalf("attempt %d: got response %v, error %v; want no response and EIO", attempt, resp, err)
-				}
-				if size := statFile(t, dir, fileEvents).Size(); size != 0 {
-					t.Fatalf("attempt %d: a refused event left %d bytes", attempt, size)
-				}
+			// must not let the sidecar skip the sync.
+			err = events.append(eventAlert, map[string]any{"reason": "refused"})
+			if !errors.Is(err, syscall.EIO) {
+				t.Fatalf("second attempt: got %v, want EIO", err)
+			}
+			if size := statFile(t, dir, fileEvents).Size(); size != 0 {
+				t.Fatalf("a refused event left %d bytes", size)
 			}
 
-			send(t, s, alertClientMsg("stored"))
+			appendAlert(t, events, "stored")
 			if got := readEvents(t, dir, ""); len(got) != 1 || got[0]["reason"] != "stored" {
 				t.Errorf("records = %v", got)
 			}
