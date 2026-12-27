@@ -24,6 +24,7 @@ import (
 	"strconv"
 	"strings"
 	"sudosrv/internal/config"
+	"sudosrv/internal/eventlog"
 	"sudosrv/internal/protocol"
 	"sudosrv/internal/sessions"
 	pb "sudosrv/pkg/sudosrv_proto"
@@ -31,6 +32,7 @@ import (
 	"sync/atomic"
 	"syscall"
 	"time"
+	"unicode/utf8"
 	"uuid"
 
 	"google.golang.org/protobuf/proto"
@@ -181,27 +183,42 @@ func openSessionRoot(dir string) (*os.Root, error) {
 // while matching C sudo_logsrvd's strlcpy_no_slash() (lib/iolog/iolog_path.c),
 // which maps '/' to '_'. This both blocks traversal and produces the same
 // on-disk component a C server would (e.g. a submituser "a/b" -> "a_b").
+//
+// Every other byte is kept, valid UTF-8 or not, as C keeps it: a file name is
+// bytes, distinct values stay distinct, and sudoreplay lists and replays them.
+// NUL is the exception, since no file name can hold it. C's strings end there,
+// so it cannot arise; here it becomes '_' rather than refusing the session.
 func sanitizePathComponent(s string) string {
-	return strings.ReplaceAll(s, "/", "_")
+	return pathByteReplacer.Replace(s)
 }
+
+var pathByteReplacer = strings.NewReplacer("/", "_", "\x00", "_")
 
 // sanitizeLogSummaryField makes a client-supplied value safe for the plaintext
 // `log` summary file, whose first line is colon-delimited and whose records are
 // newline-delimited. Control characters (including CR/LF) are replaced with '?'
 // so a hostile client cannot split a record or forge additional ones, and ':'
 // is replaced with '_' in colon-delimited fields so field boundaries cannot be
-// shifted. log.json is unaffected — JSON encoding already escapes these.
+// shifted. A byte that is not part of valid UTF-8 is written in octal, #ooo, as
+// the event log writes it. log.json is unaffected by all of this: it is built
+// from the original value.
 func sanitizeLogSummaryField(s string, colonDelimited bool) string {
-	return strings.Map(func(r rune) rune {
+	var b strings.Builder
+	for i := 0; i < len(s); {
+		r, size := utf8.DecodeRuneInString(s[i:])
 		switch {
+		case r == utf8.RuneError && size == 1:
+			fmt.Fprintf(&b, "#%03o", s[i])
 		case colonDelimited && r == ':':
-			return '_'
+			b.WriteByte('_')
 		case r < 0x20 || r == 0x7f:
-			return '?'
+			b.WriteByte('?')
 		default:
-			return r
+			b.WriteString(s[i : i+size])
 		}
-	}, s)
+		i += size
+	}
+	return b.String()
 }
 
 // logSummaryCommand builds the third line of the plaintext `log` file: the
@@ -733,7 +750,9 @@ func (s *EventSession) finalize(exitMsg *pb.ExitMessage) {
 }
 
 func (s *EventSession) updateLogJSON() (err error) {
-	data, err := json.MarshalIndent(s.logMeta, "", "  ")
+	// Escaped here and not when stored: the log summary and the session path
+	// are built from the bytes as they were sent.
+	data, err := json.MarshalIndent(eventlog.EscapeInvalidUTF8Map(s.logMeta), "", "  ")
 	if err != nil {
 		return fmt.Errorf("failed to encode JSON for event log.json: %w", err)
 	}
@@ -1332,7 +1351,8 @@ func (s *Session) initialize(acceptMsg *pb.AcceptMessage) (retErr error) {
 			s.logMeta[key] = list
 		}
 		infoMap[key] = value
-		slog.Debug("Received InfoMessage", "key", key, "value", value)
+		slog.Debug("Received InfoMessage",
+			"key", eventlog.EscapeInvalidUTF8(key), "value", eventlog.EscapeInvalidUTF8(value))
 	}
 	slog.Debug("--- End AcceptMessage InfoMsgs ---")
 
@@ -1489,7 +1509,9 @@ func (s *Session) updateLogJSON() (err error) {
 		return fmt.Errorf("session files are not open")
 	}
 
-	data, err := json.MarshalIndent(s.logMeta, "", "  ")
+	// Escaped here and not when stored: the log summary and the session path
+	// are built from the bytes as they were sent.
+	data, err := json.MarshalIndent(eventlog.EscapeInvalidUTF8Map(s.logMeta), "", "  ")
 	if err != nil {
 		return fmt.Errorf("failed to encode JSON for log.json: %w", err)
 	}
@@ -1679,7 +1701,8 @@ func (s *Session) handleAlert(alertMsg *pb.AlertMessage) (*pb.ServerMessage, err
 	if err := s.events.append(eventAlert, alertRecord(alertMsg)); err != nil {
 		return nil, err
 	}
-	slog.Info("Recorded alert in session", "log_id", s.logID, "reason", alertMsg.GetReason())
+	slog.Info("Recorded alert in session", "log_id", s.logID,
+		"reason", eventlog.EscapeInvalidUTF8(alertMsg.GetReason()))
 	return nil, nil // No commit point for alerts
 }
 
@@ -1701,7 +1724,8 @@ func (s *Session) handleSubCommandReject(rejectMsg *pb.RejectMessage) (*pb.Serve
 	if err := s.events.append(eventSubCommandReject, subCommandRejectRecord(rejectMsg)); err != nil {
 		return nil, err
 	}
-	slog.Info("Recorded sub-command reject", "log_id", s.logID, "reason", rejectMsg.GetReason())
+	slog.Info("Recorded sub-command reject", "log_id", s.logID,
+		"reason", eventlog.EscapeInvalidUTF8(rejectMsg.GetReason()))
 	return nil, nil // No response for sub-command rejects
 }
 

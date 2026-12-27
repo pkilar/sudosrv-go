@@ -726,7 +726,7 @@
    "status": "INTENTIONAL",
    "severity": "low",
    "go_source": "internal/eventlog/eventlog.go (SudoLine, JSONLine)",
-   "notes": "log_format accepts sudo (the default, matching C's field order and octal control-character escaping, with COMMAND rendered as new_logline does: path, then argv[1:], quoted and blank-escaped) and json, which carries runargv, runenv and submitenv and, over syslog, is sent as one unsplit message like do_syslog_json. Deliberately different for json: this emits one compact object per line, where C's json is currently an alias for json_pretty and rewrites the entire file as a single object on every event. That shape cannot be tailed, appended to by two writers, or shipped line-by-line, which is what an event stream is for. C's json_compact and json_pretty spellings are not accepted."
+   "notes": "log_format accepts sudo (the default, matching C's field order and octal control-character escaping, with COMMAND rendered as new_logline does: path, then argv[1:], quoted and blank-escaped) and json, which carries runargv, runenv and submitenv and, over syslog, is sent as one unsplit message like do_syslog_json. Deliberately different for json: this emits one compact object per line, where C's json is currently an alias for json_pretty and rewrites the entire file as a single object on every event. That shape cannot be tailed, appended to by two writers, or shipped line-by-line, which is what an event stream is for. C's json_compact and json_pretty spellings are not accepted. A byte that is not part of valid UTF-8 is written in octal (#ooo) in sudo format, where C copies it raw, and as the text \\xHH in json format."
   },
   {
    "id": "CONF-060",
@@ -957,7 +957,7 @@
    "status": "DIVERGENT",
    "severity": "low",
    "go_source": "internal/storage/session.go:1293-1440",
-   "notes": "sudoreplay parses Go-written log.json. Go-only keys (server_log_id, submit_time) are unknown scalars it ignores. Alerts, sub-commands and restarts go to events.jsonl: arrays of objects stop it."
+   "notes": "sudoreplay parses Go-written log.json. Go-only keys (server_log_id, submit_time) are unknown scalars it ignores. Alerts, sub-commands and restarts go to events.jsonl: arrays of objects stop it. C writes a byte that is not valid UTF-8 into log.json raw (lib/util/json.c). Go writes it as the text \\xHH, because encoding/json would otherwise replace it with U+FFFD; the plain log file has it in octal. Path components keep the raw byte, as C does."
   },
   {
    "id": "IOLOG-024",

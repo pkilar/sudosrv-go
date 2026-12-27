@@ -430,6 +430,25 @@ Anything that read the `alerts`, `sub_commands` or `restarts` keys of
 releases keep those keys as they are, including after a restart, and
 `sudoreplay` still cannot read them.
 
+### Strings That Are Not UTF-8
+
+User names, commands, arguments, paths, environment entries and reasons are
+bytes, and need not be UTF-8. A byte that is not part of valid UTF-8 is never
+replaced or dropped:
+
+| Where | How the byte `0xff` appears |
+|---|---|
+| `log.json`, `events.jsonl`, the `json` event log, the management API | the four characters `\xff` (`"\\xff"` in the raw JSON) |
+| the `sudo` format event log, the plain-text `log` file | octal, `#377` |
+| `iolog_dir` / `iolog_file` path components | the byte itself, as `sudo_logsrvd` writes it |
+
+Valid text is stored unchanged, backslashes included, so in the JSON forms a
+client that sends the characters `\xff` cannot be told from one that sends the
+byte; the `I/O` streams and the relay journal always keep the bytes as sent.
+Should two field names differ only in this way, the second gets a `#2` suffix
+rather than overwriting the first. A NUL byte, which no file name can hold,
+becomes `_` in a path component, as `/` does.
+
 ### One Writer per Session, and Restarts
 
 A session directory has exactly one writer at a time. The server holds an

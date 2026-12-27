@@ -20,6 +20,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"time"
+	"unicode/utf8"
 )
 
 // EventType selects the syslog priority and appears in JSON output.
@@ -87,7 +88,9 @@ func shortTTY(tty string) string {
 
 // escapeControl renders control characters as C does, in octal #0nn form
 // (LBUF_ESC_CNTRL). Without this a command name containing a newline could
-// forge additional log lines, which is the whole reason C escapes here.
+// forge additional log lines, which is the whole reason C escapes here. A byte
+// that is not part of valid UTF-8 is written the same way, so that the record is
+// text and still says which byte it was.
 // EscapeControl is exported because logsh writes its own command-log records to
 // syslog and must escape them identically. Duplicating this would risk the two
 // drifting, and the consequence of getting it wrong is not cosmetic: an
@@ -97,12 +100,18 @@ func EscapeControl(s string) string { return escapeControl(s) }
 
 func escapeControl(s string) string {
 	var b strings.Builder
-	for _, r := range s {
-		if r < 0x20 || r == 0x7f {
+	for i := 0; i < len(s); {
+		r, size := utf8.DecodeRuneInString(s[i:])
+		switch {
+		case r == utf8.RuneError && size == 1:
+			// A byte that is not part of valid UTF-8, shown the same way.
+			fmt.Fprintf(&b, "#%03o", s[i])
+		case r < 0x20 || r == 0x7f:
 			fmt.Fprintf(&b, "#%03o", r)
-			continue
+		default:
+			b.WriteString(s[i : i+size])
 		}
-		b.WriteRune(r)
+		i += size
 	}
 	return b.String()
 }
@@ -240,7 +249,7 @@ func (e *Event) JSONLine() string {
 		}
 	}
 	// Only strings, string slices and integers, so marshalling cannot fail.
-	b, _ := json.Marshal(rec)
+	b, _ := json.Marshal(EscapeInvalidUTF8Map(rec))
 	return string(b)
 }
 

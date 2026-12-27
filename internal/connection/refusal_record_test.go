@@ -12,7 +12,6 @@ import (
 	"slices"
 	"strings"
 	"testing"
-	"unicode/utf8"
 
 	"sudosrv/internal/config"
 	"sudosrv/internal/eventlog"
@@ -311,7 +310,7 @@ func TestRefusalRecordCarriesTheArguments(t *testing.T) {
 	if len(got) != 1 {
 		t.Fatalf("event records = %v, want one", got)
 	}
-	want := []any{"sh", "-c", "rm -rf /var/log/audit/" + string(utf8.RuneError)}
+	want := []any{"sh", "-c", "rm -rf /var/log/audit/" + string([]byte{0x5c}) + "xff"}
 	if argv, _ := got[0]["runargv"].([]any); !slices.Equal(argv, want) {
 		t.Errorf("runargv = %q, want %q", got[0]["runargv"], want)
 	}
