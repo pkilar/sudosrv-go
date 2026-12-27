@@ -201,6 +201,28 @@ package lands, to catch a host whose config slipped through unconverted.
 
 ---
 
+## The configuration is read strictly
+
+A file logsh cannot account for in full is unusable, not partly applied:
+
+- an unknown key, at any level;
+- a second YAML document (a `---` with anything after it);
+- an empty file, or one holding only comments;
+- a `record_users` that is absent or empty-handed (`record_users:` with
+  nothing after it), or that has an empty entry.
+
+**Recording nobody has to be written as `record_users: []`.** Earlier releases
+read each of the files above without complaint and recorded nobody, which is
+also what a truncated or half-edited file looks like.
+
+An unusable configuration is treated like any other: the session is refused,
+with a syslog alert that says why, unless the break-glass marker is present.
+So check a host's file with the new binary's `logsh -validate` **before**
+upgrading it; a file an earlier release accepted can lock recorded and
+unrecorded accounts alike out of the new one.
+
+---
+
 ## Rollout
 
 The install script enforces the ordering. Use it rather than doing these by hand.

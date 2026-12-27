@@ -3,7 +3,10 @@
 package logshell
 
 import (
+	"bytes"
+	"errors"
 	"fmt"
+	"io"
 	"maps"
 	"os"
 	"path/filepath"
@@ -44,6 +47,8 @@ type Config struct {
 	// named here gets the real shell with no recording and no log entry, which
 	// is what makes it safe to install logsh as a system-wide shell before
 	// deciding who it applies to.
+	//
+	// A configuration file must set it: to record nobody, write an empty list.
 	RecordUsers []string `yaml:"record_users"`
 
 	// Stream toggles. The tty pair applies to interactive (PTY) sessions; the
@@ -211,7 +216,7 @@ func DefaultConfig() *Config {
 			"lksh":  "/bin/ksh",
 			"lfish": "/usr/bin/fish",
 		},
-		RecordUsers: nil, // empty: record nobody until an operator opts an account in
+		RecordUsers: nil, // a file must set it, if only to []: see checkRecordUsers
 		LogTTYIn:    false,
 		LogTTYOut:   true,
 		IologFlush:  true,
@@ -381,24 +386,19 @@ func addYAMLKeys(t reflect.Type, keys map[string]bool) {
 // silently as upstream_host did, which is why the check is not limited to
 // the map's keys.
 //
-// Deliberately scoped to the server: block: the rest of the document stays
-// as permissive to unknown keys as yaml.Unmarshal always was.
+// Scoped to the server: block, where keys were removed: the strict decode
+// refuses an unknown key anywhere, and this only adds what replaces one. It is
+// therefore asked only about a document that decode has already refused.
 func removedKeyError(data []byte) error {
 	var probe struct {
 		Server map[string]any `yaml:"server"`
 	}
-	// If this second decode of the same bytes fails, the real Unmarshal a
-	// few lines below (into cfg, which embeds ServerConfig) should already
-	// have failed and returned: decoding into a typed struct is at least as
-	// strict as decoding the same mapping into map[string]any, so a
-	// map[string]any decode failing here, after the typed decode already
-	// succeeded, would mean that assumption broke. Report it rather than
-	// assume it can't happen -- silently discarding an error this task's own
-	// probe hit is exactly the kind of silent pass-through this task exists
-	// to close.
-	if err := yaml.Unmarshal(data, &probe); err != nil {
-		return fmt.Errorf("parsing server: block: %w", err)
+	// A block that does not decode as a mapping has no keys to name, and the
+	// caller already holds the strict decode's error for it.
+	if yaml.Unmarshal(data, &probe) != nil {
+		return nil
 	}
+
 	recognized := recognizedServerKeys()
 	// Sorted so the same config reports the same keys in the same order every time.
 	keys := slices.Sorted(maps.Keys(probe.Server))
@@ -425,6 +425,64 @@ func removedKeyError(data []byte) error {
 		noun = "keys"
 	}
 	return fmt.Errorf("%d unusable %s under server:\n  %s", len(lines), noun, strings.Join(lines, "\n  "))
+}
+
+// parsePolicy decodes a configuration file over cfg, strictly.
+//
+// Anything this cannot account for is an error: an unknown key at any level, a
+// second document, a file with nothing in it. A lenient decode accepts each of
+// those and keeps the defaults, which record nobody.
+func parsePolicy(data []byte, cfg *Config) error {
+	documents := yaml.NewDecoder(bytes.NewReader(data))
+	var first, second yaml.Node
+	if err := documents.Decode(&first); errors.Is(err, io.EOF) {
+		return errEmptyConfig
+	} else if err != nil {
+		return err
+	}
+	if len(first.Content) == 0 || first.Content[0].ShortTag() == "!!null" {
+		return errEmptyConfig
+	}
+	switch err := documents.Decode(&second); {
+	case errors.Is(err, io.EOF):
+	case err != nil:
+		return err
+	default:
+		return fmt.Errorf("line %d: the file holds more than one YAML document; remove the \"---\" separator", second.Line)
+	}
+
+	strict := yaml.NewDecoder(bytes.NewReader(data))
+	strict.KnownFields(true)
+	if err := strict.Decode(cfg); err != nil {
+		return errors.Join(removedKeyError(data), err)
+	}
+	return checkRecordUsers(data)
+}
+
+var errEmptyConfig = errors.New("the file is empty or holds no settings")
+
+// checkRecordUsers refuses a file that records nobody without saying so. An
+// absent or null record_users looks the same as a truncated file, so recording
+// nobody has to be written as an empty list.
+func checkRecordUsers(data []byte) error {
+	// Pointers, because a decode into []string drops a null entry, which would
+	// turn an unfinished "- " into an empty list.
+	var probe struct {
+		RecordUsers []*string `yaml:"record_users"`
+	}
+	if err := yaml.Unmarshal(data, &probe); err != nil {
+		return err
+	}
+	if probe.RecordUsers == nil {
+		return errors.New("record_users is not set: list the accounts to record, " +
+			"or write \"record_users: []\" to record nobody on purpose")
+	}
+	for i, name := range probe.RecordUsers {
+		if name == nil || *name == "" {
+			return fmt.Errorf("record_users: entry %d is empty", i+1)
+		}
+	}
+	return nil
 }
 
 // LoadUnchecked parses and validates the CONTENT of a configuration file,
@@ -459,14 +517,8 @@ func LoadUnchecked(path string) (*Config, error) {
 	builtinShells := cfg.Shells
 	cfg.Shells = nil
 
-	if err := yaml.Unmarshal(data, cfg); err != nil {
+	if err := parsePolicy(data, cfg); err != nil {
 		return nil, fmt.Errorf("parse config %s: %w", path, err)
-	}
-	// Must run before Validate, and scoped to server: only (see removedKeyError):
-	// an old upstream_host/use_tls pair would otherwise leave LogServers at its
-	// loopback default, which Validate sees as a perfectly valid non-empty list.
-	if err := removedKeyError(data); err != nil {
-		return nil, fmt.Errorf("invalid config %s: %w", path, err)
 	}
 	if cfg.Shells == nil {
 		cfg.Shells = builtinShells

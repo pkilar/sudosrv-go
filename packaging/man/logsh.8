@@ -115,6 +115,13 @@ safe to install logsh fleet-wide before deciding whose sessions to record.
 Installing the package switches no account; see
 .I /usr/share/doc/logsh/logsh-deployment.md
 for the rollout and for the break-glass drill that must be rehearsed first.
+.PP
+The configuration file is read strictly. An unknown key, a second YAML
+document, an empty file, or a
+.I record_users
+that is absent or has no value makes it unusable, and sessions are then refused.
+To record nobody on purpose, write
+.BR "record_users: []" .
 .SH OPTIONS
 These are accepted only when the binary is invoked under its own name.
 .TP

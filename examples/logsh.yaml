@@ -10,6 +10,10 @@
 #
 # Validate before deploying:   logsh -validate -config /etc/logsh/logsh.yaml
 # Check the host can run it:   logsh -selftest -config /etc/logsh/logsh.yaml
+#
+# This file is read strictly. An unknown key at any level, a second YAML
+# document, or a file with nothing in it makes the configuration unusable, and
+# logsh then refuses sessions rather than guess what was meant.
 
 # Which invocation name stands for which real shell. logsh is a multi-call
 # binary: install /usr/sbin/lbash as a symlink to it and set that as an account's
@@ -29,6 +33,9 @@ shells:
 # An entry matches either the account name or its numeric uid. Use the uid form
 # for LDAP/SSSD accounts: logsh is a static binary, so os/user cannot consult NSS
 # and would never match such an account by name.
+#
+# The key is required. To record nobody on purpose, write `record_users: []`; a
+# key with nothing after it is refused.
 record_users:
   - root
 
