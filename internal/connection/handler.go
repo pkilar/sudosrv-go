@@ -22,6 +22,7 @@ import (
 	"sudosrv/internal/storage"
 	pb "sudosrv/pkg/sudosrv_proto"
 	"sync"
+	"syscall"
 	"time"
 
 	"uuid"
@@ -95,6 +96,13 @@ type logIDProvider interface {
 // and the handler must clean up.
 type doneNotifier interface {
 	IsDone() bool
+}
+
+// backgroundSession is a session with work of its own, which Wait waits for and
+// which stops when the handler's context is cancelled.
+type backgroundSession interface {
+	doneNotifier
+	Wait()
 }
 
 // Rate limiter parameters. A single client connection is allowed to sustain
@@ -251,9 +259,19 @@ func (h *Handler) Handle() {
 			if err := h.session.Close(); err != nil {
 				slog.Error("Failed to close session", "error", err, "remote_addr", h.conn.RemoteAddr())
 			}
+			// At shutdown the process exits once the handlers have returned, so
+			// stay until the session's background work has stopped too. At any
+			// other time it carries on without the connection.
+			if background, ok := h.session.(backgroundSession); ok && h.ctx.Err() != nil {
+				background.Wait()
+			}
 		}
 		if err := h.processor.Close(); err != nil {
-			slog.Error("Failed to close processor", "error", err, "remote_addr", h.conn.RemoteAddr())
+			level := slog.LevelError
+			if peerGone(err) {
+				level = slog.LevelDebug
+			}
+			slog.Log(context.Background(), level, "Failed to close processor", "error", err, "remote_addr", h.conn.RemoteAddr())
 		}
 		slog.Info("Connection closed", "remote_addr", h.conn.RemoteAddr(),
 			"active_connections", metrics.Global.GetActiveConnections(), "active_sessions", metrics.Global.GetActiveSessions())
@@ -266,6 +284,10 @@ func (h *Handler) Handle() {
 	// max_connections slots forever. C bounds the handshake with the same
 	// [server] timeout it uses for writes. Conformance: TLS-022, ARCH-032.
 	if err := h.handshakeTLS(); err != nil {
+		if h.ctx.Err() != nil && errors.Is(err, context.Canceled) {
+			slog.Debug("TLS handshake cut off by the shutdown", "remote_addr", h.conn.RemoteAddr())
+			return
+		}
 		slog.Warn("TLS handshake failed", "error", err, "remote_addr", h.conn.RemoteAddr())
 		metrics.Global.IncrementFailedConnections()
 		return
@@ -366,9 +388,6 @@ func (h *Handler) Handle() {
 
 		serverMsg, err := h.processMessage(clientMsg)
 		if err != nil {
-			metrics.Global.IncrementMessageErrors()
-			slog.Error("Error processing message", "error", err, "remote_addr", h.conn.RemoteAddr(),
-				"message_errors", metrics.Global.GetMessageErrors())
 			// Attempt to send a fatal error to the client. A state-machine
 			// violation carries C's own wire text so the peer is told what it
 			// did wrong instead of being blamed for a server fault; anything
@@ -383,8 +402,16 @@ func (h *Handler) Handle() {
 			}
 			// A failure caused by the shutdown itself says nothing against what
 			// was sent, and must not be taken for a refusal.
-			if h.ctx.Err() != nil && errText == "Internal Server Error" {
+			shuttingDown := h.ctx.Err() != nil && errText == "Internal Server Error"
+			if shuttingDown {
 				errText = logsrvclient.ShutdownReason
+			}
+			if shuttingDown && errors.Is(err, context.Canceled) {
+				slog.Info("Message abandoned by the shutdown", "error", err, "remote_addr", h.conn.RemoteAddr())
+			} else {
+				metrics.Global.IncrementMessageErrors()
+				slog.Error("Error processing message", "error", err, "remote_addr", h.conn.RemoteAddr(),
+					"message_errors", metrics.Global.GetMessageErrors())
 			}
 			errMsg := &pb.ServerMessage{Type: &pb.ServerMessage_Error{Error: errText}}
 			_ = h.writeServerMessage(errMsg)
@@ -395,6 +422,10 @@ func (h *Handler) Handle() {
 
 		if serverMsg != nil {
 			if err := h.writeServerMessage(serverMsg); err != nil {
+				if h.ctx.Err() != nil && errors.Is(err, os.ErrDeadlineExceeded) {
+					slog.Info("Client did not take the reply before the shutdown", "error", err, "remote_addr", h.conn.RemoteAddr())
+					return
+				}
 				slog.Error("Failed to write server message", "error", err, "remote_addr", h.conn.RemoteAddr())
 				return
 			}
@@ -476,7 +507,30 @@ func (h *Handler) writeServerMessage(msg *pb.ServerMessage) error {
 	// going, still has to be sent.
 	ctx, cancel := h.boundByServerTimeout(context.WithoutCancel(h.ctx))
 	defer cancel()
+	// The deadline set when the shutdown began may have run out while the
+	// message being answered was stored, so each later write gets its own.
+	if h.ctx.Err() != nil {
+		if err := h.conn.SetWriteDeadline(time.Now().Add(shutdownWriteTimeout)); err != nil {
+			slog.Debug("Failed to set the write deadline for shutdown", "error", err, "remote_addr", h.conn.RemoteAddr())
+		}
+	}
 	return h.processor.WriteServerMessageContext(ctx, msg)
+}
+
+// peerGone reports whether an error from closing a connection only says that
+// the peer had already abandoned it or stopped answering, or that it was closed
+// already, as a cancelled TLS handshake leaves it. None of those is a fault of
+// this server.
+func peerGone(err error) bool {
+	for _, target := range []error{
+		net.ErrClosed, io.ErrClosedPipe, os.ErrDeadlineExceeded,
+		syscall.EPIPE, syscall.ECONNRESET, syscall.ETIMEDOUT,
+	} {
+		if errors.Is(err, target) {
+			return true
+		}
+	}
+	return false
 }
 
 // handshakeTLS completes the TLS handshake under server_timeout, or returns nil

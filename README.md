@@ -454,6 +454,12 @@ connection. A relay built before this message existed takes it for a refusal and
 parks the journal as `*.log.rejected`, so upgrade relays no later than the
 servers they forward to.
 
+Before it exits, the server closes every session that is still open, so that a
+compressed recording is complete and a relay's journal is on disk, and a relay
+stops the deliveries of those sessions, which resume at the next start. A peer
+that has stopped reading is given one second to take the last message. What the
+shutdown itself cuts off, such as a TLS handshake, is not counted as a failure.
+
 A panic while a journal is being forwarded does not stop the server. It is
 logged at `ERROR` with its stack, that journal stays in the cache directory, and
 orphan recovery retries it at the next start.
