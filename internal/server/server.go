@@ -230,9 +230,27 @@ func (s *Server) closeListeners() {
 	s.listeners = s.listeners[:0]
 }
 
-// acceptLoop continuously accepts new connections on a listener.
+// Bounds of the pause between retries of a failing Accept.
+const (
+	minAcceptRetryDelay = 5 * time.Millisecond
+	maxAcceptRetryDelay = time.Second
+)
+
+// nextAcceptRetryDelay is the pause after another failed Accept, given the one
+// before it; zero means the previous Accept succeeded. The delays double up to
+// a cap, as in net/http.Server.Serve.
+func nextAcceptRetryDelay(previous time.Duration) time.Duration {
+	if previous == 0 {
+		return minAcceptRetryDelay
+	}
+	return min(2*previous, maxAcceptRetryDelay)
+}
+
+// acceptLoop accepts new connections on a listener until that listener is
+// closed or the server shuts down.
 // Launched via waitGroup.Go, which owns the Done call.
 func (s *Server) acceptLoop(listener net.Listener) {
+	var retryDelay time.Duration
 	for {
 		select {
 		case <-s.ctx.Done():
@@ -243,23 +261,28 @@ func (s *Server) acceptLoop(listener net.Listener) {
 
 		conn, err := listener.Accept()
 		if err != nil {
-			// Check if the error is due to the listener being closed.
+			if s.ctx.Err() != nil {
+				return // shutting down; the listener was closed under us
+			}
+			// A closed listener never accepts again. This is how the loop of a
+			// listener dropped by a reload ends; it is not a failed connection.
+			if errors.Is(err, net.ErrClosed) {
+				slog.Debug("Stopping accept loop of closed listener", "address", listener.Addr())
+				return
+			}
+			// Anything else, such as running out of file descriptors, may pass.
+			retryDelay = nextAcceptRetryDelay(retryDelay)
+			metrics.Global.IncrementFailedConnections()
+			slog.Error("Failed to accept connection", "error", err, "address", listener.Addr(),
+				"retry_in", retryDelay, "failed_connections", metrics.Global.GetFailedConnections())
 			select {
 			case <-s.ctx.Done():
-				return // Context cancelled, listener was closed
-			default:
-				metrics.Global.IncrementFailedConnections()
-				slog.Error("Failed to accept connection", "error", err, "failed_connections", metrics.Global.GetFailedConnections())
-				// Brief backoff to avoid tight error loop on transient failures.
-				// Honour ctx so shutdown is not held up for 100ms per accept loop.
-				select {
-				case <-s.ctx.Done():
-					return
-				case <-time.After(100 * time.Millisecond):
-				}
+				return
+			case <-time.After(retryDelay):
 			}
 			continue
 		}
+		retryDelay = 0
 
 		// Enforce the connection cap, if configured. We attempt a non-blocking
 		// acquire first so an oversubscribed server rejects the connection
