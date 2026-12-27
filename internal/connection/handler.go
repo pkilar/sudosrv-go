@@ -10,8 +10,6 @@ import (
 	"fmt"
 	"log/slog"
 	"net"
-	"os"
-	"path/filepath"
 	"sudosrv/internal/config"
 	"sudosrv/internal/eventlog"
 	"sudosrv/internal/metrics"
@@ -47,6 +45,9 @@ type Handler struct {
 	rateTokens     float64
 	rateLastRefill time.Time
 	rateLimitMutex sync.Mutex
+	// newRecordID names the directory of a record that belongs to no session.
+	// Replaced in tests to force collisions.
+	newRecordID func() uuid.UUID
 	// sessionFactories allows for injecting mock session creators during tests.
 	sessionFactories struct {
 		newLocalStorageSession func(sessionUUID uuid.UUID, acceptMsg *pb.AcceptMessage, cfg *config.LocalStorageConfig) (SessionHandler, error)
@@ -141,6 +142,7 @@ func NewHandlerWithContext(ctx context.Context, conn net.Conn, cfg *config.Confi
 		isTLS:          isTLS,
 		rateTokens:     rateBurst,
 		rateLastRefill: time.Now(),
+		newRecordID:    uuid.NewV4,
 	}
 
 	// Initialize factories to point to the real session creation functions.
@@ -313,6 +315,8 @@ func (h *Handler) Handle() {
 			errText := "Internal Server Error"
 			if _, ok := errors.AsType[*stateMachineViolation](err); ok {
 				errText = stateMachineErrorText
+			} else if errors.Is(err, errRejectNotStored) {
+				errText = errRejectNotStored.Error()
 			}
 			errMsg := &pb.ServerMessage{Type: &pb.ServerMessage_Error{Error: errText}}
 			_ = h.writeServerMessage(errMsg)
@@ -819,11 +823,8 @@ func (h *Handler) setOrUpdateInfoMessage(acceptMsg *pb.AcceptMessage, key, value
 // handleReject logs a rejected command event. In local mode, it persists a
 // log.json event record to disk. In relay mode, it only logs via slog.
 //
-// Errors during directory creation, JSON marshaling, or file writing are
-// logged and counted as message errors, but return (nil, nil) to avoid
-// tearing down the connection. Reject logging is best-effort — the client
-// has already been denied, so a server-side persistence failure should not
-// escalate into a protocol error.
+// A record that cannot be stored is an error: it is counted, the client is told
+// "error logging reject event" and the connection ends, as with sudo_logsrvd.
 func (h *Handler) handleReject(rejectMsg *pb.RejectMessage) (*pb.ServerMessage, error) {
 	// Emitted before the mode check: a refused command is an audit event in
 	// every mode, and only local mode writes the metadata-only log.json below.
@@ -831,20 +832,6 @@ func (h *Handler) handleReject(rejectMsg *pb.RejectMessage) (*pb.ServerMessage, 
 
 	if h.config.Server.Mode != "local" {
 		slog.Info("Reject event in non-local mode, logging only", "reason", rejectMsg.GetReason())
-		return nil, nil
-	}
-
-	// A reject record uses the same UUID hierarchy a session would, so the two
-	// land side by side. It deliberately does NOT go through
-	// storage.buildSessionPath: an iolog_dir template can reference %{command}
-	// and %{runuser}, and a rejected command has no run identity to expand them
-	// from. Sharing the layout while not sharing the templating is the point.
-	rejectUUID := uuid.NewV4()
-	rejectDir := storage.UUIDHierarchyPath(h.config.LocalStorage.LogDirectory, rejectUUID)
-
-	if err := os.MkdirAll(rejectDir, os.FileMode(h.config.LocalStorage.EffectiveDirMode())); err != nil {
-		slog.Error("Failed to create reject event directory", "error", err, "path", rejectDir)
-		metrics.Global.IncrementMessageErrors()
 		return nil, nil
 	}
 
@@ -869,16 +856,15 @@ func (h *Handler) handleReject(rejectMsg *pb.RejectMessage) (*pb.ServerMessage, 
 
 	data, err := json.MarshalIndent(eventRecord, "", "  ")
 	if err != nil {
-		slog.Error("Failed to marshal reject event", "error", err)
-		metrics.Global.IncrementMessageErrors()
-		return nil, nil
+		return nil, fmt.Errorf("%w: %w", errRejectNotStored, err)
 	}
-
-	logJSONPath := filepath.Join(rejectDir, "log.json")
-	if err := os.WriteFile(logJSONPath, data, os.FileMode(h.config.LocalStorage.EffectiveFileMode())); err != nil {
-		slog.Error("Failed to write reject event log", "error", err, "path", logJSONPath)
-		metrics.Global.IncrementMessageErrors()
-		return nil, nil
+	// A reject record shares the UUID hierarchy with sessions but deliberately
+	// not storage's iolog_dir templating: a template can reference %{command}
+	// and %{runuser}, and a rejected command has no run identity to expand them
+	// from.
+	logJSONPath, err := storeRejectRecord(&h.config.LocalStorage, data, h.newRecordID)
+	if err != nil {
+		return nil, fmt.Errorf("%w: %w", errRejectNotStored, err)
 	}
 
 	slog.Info("Wrote reject event log", "path", logJSONPath, "reason", rejectMsg.GetReason())

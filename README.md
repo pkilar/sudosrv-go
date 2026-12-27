@@ -81,6 +81,10 @@ A panic while serving a client drops only that connection; the server keeps runn
 with its stack and the peer address, and counted as `connection_panics` in the periodic "Server metrics"
 line. Any non-zero count is a bug worth reporting.
 
+In local mode each rejected command is stored as a `log.json` in a new directory of its own under
+`log_directory`, synced to disk. If that fails, the client is sent `error logging reject event`, the connection is
+closed and `message_errors` is incremented.
+
 ## Configuration
 
 Example `config.yaml`:
