@@ -759,8 +759,10 @@ func (c *Config) Warnings() []string {
 	}
 	if c.CommandLog.Enabled {
 		w = append(w, "command_log is enabled: it traces execve with ptrace, so strace and gdb "+
-			"WILL NOT WORK inside a recorded session, and every exec costs a stop. It is also "+
-			"blocked outright where kernel.yama.ptrace_scope is 2 or 3.")
+			"WILL NOT WORK inside a recorded session, every exec costs a stop, and shell loops "+
+			"get slower for users other than root. It is also blocked outright where "+
+			"kernel.yama.ptrace_scope is 2 or 3. It is best-effort: use auditd execve rules "+
+			"where the record must not be evadable.")
 	}
 	if !c.VerifyEnabled() {
 		w = append(w, "server.verify is false: session transcripts will be sent to any peer "+

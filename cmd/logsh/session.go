@@ -137,9 +137,9 @@ func runSession(s session) int {
 		return fallback()
 	}
 
-	// The command log is independent of session recording in every direction:
-	// its own toggle, local syslog rather than the log server, and it runs
-	// whether the session is recorded, journalled, or not recorded at all.
+	// The command log has its own toggle and goes to local syslog rather than
+	// the log server. It is opened only from here on: a session that is not to
+	// be recorded, or that falls back to running unrecorded, has none.
 	cmdLog, cmdLogErr := logshell.OpenCommandLog(s.Config)
 	if cmdLogErr != nil {
 		if s.Config.CommandLog.Required {

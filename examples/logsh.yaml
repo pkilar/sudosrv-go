@@ -197,21 +197,30 @@ nested_sessions: record
 
 # Command log: one syslog record per command executed in the session.
 #
-# INDEPENDENT of session recording in every direction — its own toggle, it goes
-# to LOCAL syslog rather than the log server, and it works whether the session
-# is recorded, journalled, or not recorded at all. The transcript shows what a
-# session looked like; this shows what it ran, and this is the one a SIEM can
-# grep. Every record carries SESSION=<uuid>, and the same uuid is attached to the
+# Its own toggle, and it goes to LOCAL syslog rather than the log server. It
+# runs for recorded and metadata-only sessions of the accounts in record_users;
+# NOT for other accounts, skipped nested sessions, or sessions running
+# unrecorded (fail-open, break-glass). The transcript shows what a session
+# looked like; this shows what it ran, and this is the one a SIEM can grep. Every record carries SESSION=<uuid>, and the same uuid is attached to the
 # recorded session as `logsh_session` in log.json, so the two join on it.
 #
 # Records look like:
 #   SESSION=<uuid> ; USER=root ; UID=0 ; TTY=pts/3 ; PID=4711 ; CMD=/usr/bin/vi /etc/passwd
 #
-# READ THIS BEFORE ENABLING. It is implemented with ptrace on the session's whole
-# process tree, which buys a property no shell hook can offer — it catches
-# commands run from scripts, from subshells and from inside editors, and cannot
-# be switched off from within the session — at three real costs:
+# READ THIS BEFORE ENABLING. It is BEST-EFFORT: the session user can get commands
+# past it (an untraced clone, a background job that outlives the shell, what a
+# setuid program such as sudo runs, killing logsh). Where that matters, use
+# kernel audit (auditd execve rules), which a session cannot switch off. See
+# the deployment guide for the list.
 #
+# It is implemented with ptrace on the session's process tree, which catches
+# commands run from scripts, from subshells and from inside editors, at these
+# costs:
+#
+#   * sudo, su and other setuid programs are released from the tracer as they
+#     start, so that they keep working. What they run is not logged.
+#   * For users other than root, shells are stopped at every system call to do
+#     that: shell loops that read line by line get much slower.
 #   * strace and gdb DO NOT WORK inside a recorded session. A process can have
 #     only one tracer. For an admin shell that is a genuine loss.
 #   * Every exec stops the process briefly. Unmeasurable interactively;

@@ -11,6 +11,7 @@ import (
 	"strings"
 	"sudosrv/internal/eventlog"
 	"sync"
+	"unicode/utf8"
 
 	"uuid"
 )
@@ -18,11 +19,12 @@ import (
 // The command log: one syslog record per command executed in the session,
 // carrying a session UUID so the records can be pieced back together.
 //
-// It is deliberately INDEPENDENT of session recording. It has its own toggle, it
-// writes to LOCAL syslog rather than to the log server, and it works whether the
-// session is being recorded, journalled, or not recorded at all. The two answer
-// different questions: the transcript shows what a session looked like, this
-// shows what it ran, and the second is the one a SIEM can grep.
+// It has its own toggle and writes to LOCAL syslog rather than to the log
+// server. It runs for the recorded and metadata-only sessions of accounts in
+// record_users, not for sessions that are skipped or run unrecorded. The two
+// answer different questions: the transcript shows what a session looked like,
+// this shows what it ran, and the second is the one a SIEM can grep. It is
+// best-effort (see exectrace.go): kernel audit is the control.
 //
 // The UUID is minted here rather than taken from the server's log id. The log id
 // does not exist until the server acknowledges an accept -- which never happens
@@ -72,8 +74,9 @@ type CommandLogConfig struct {
 	SyslogPriority string `yaml:"syslog_priority"`
 
 	// MaxLen bounds one record. Over-long records are truncated with a visible
-	// marker rather than split: a command line is a single fact, and half of one
-	// arriving as a separate syslog record reads like a different command.
+	// marker, keeping their beginning and end, rather than split: a command line
+	// is a single fact, and half of one arriving as a separate syslog record
+	// reads like a different command.
 	MaxLen int `yaml:"max_len"`
 
 	// Required refuses the session when tracing cannot be started, the same way
@@ -182,7 +185,32 @@ func field(b *strings.Builder, key, val string) {
 	}
 	b.WriteString(key)
 	b.WriteString("=")
-	b.WriteString(eventlog.EscapeControl(val))
+	b.WriteString(escapeValue(val))
+}
+
+// separatorEscaper keeps a value inside its field: fields are divided by " ; ",
+// and "#" introduces an escape, so both are written the way control characters
+// are.
+var separatorEscaper = strings.NewReplacer("#", "#043", ";", "#073")
+
+// escapeValue writes val so that it can neither end its field, nor start a new
+// line, nor drive a terminal: "#ooo" for "#", ";", control characters and bytes
+// that are not UTF-8.
+func escapeValue(val string) string {
+	val = eventlog.EscapeControl(separatorEscaper.Replace(val))
+	var b strings.Builder
+	for _, r := range val {
+		// The C1 controls and the Unicode line separators, which EscapeControl
+		// leaves alone, byte by byte.
+		if (r >= 0x80 && r <= 0x9f) || r == 0x2028 || r == 0x2029 {
+			for _, c := range []byte(string(r)) {
+				fmt.Fprintf(&b, "#%03o", c)
+			}
+			continue
+		}
+		b.WriteRune(r)
+	}
+	return b.String()
 }
 
 // shortTTY trims the /dev/ prefix the way sudo's logs do.
@@ -201,6 +229,12 @@ func (c *CommandLog) Exec(e ExecEvent) {
 	// multi-call name -- which is precisely the case worth being able to see.
 	if e.Exe != "" && (len(e.Argv) == 0 || e.Exe != e.Argv[0]) {
 		field(&b, "EXE", e.Exe)
+	}
+	if e.Unfollowed != "" {
+		field(&b, "FOLLOW", "no, "+e.Unfollowed+": run without the tracer, what it does is not logged")
+	}
+	if e.Unprivileged != "" {
+		field(&b, "PRIVILEGE", "lost, "+e.Unprivileged+" program: executed while traced")
 	}
 	field(&b, "CMD", strings.Join(e.Argv, " "))
 	c.write(b.String())
@@ -258,11 +292,23 @@ func (c *CommandLog) head() string {
 func (c *CommandLog) write(line string) {
 	if len(line) > c.maxLen {
 		// Say so in the record. A silently clipped audit line is one somebody
-		// will later read as the whole command.
-		marker := fmt.Sprintf("...[truncated, %d bytes]", len(line))
-		line = cutText(line, max(c.maxLen-len(marker), 0)) + marker
+		// will later read as the whole command. Both ends are kept: what a long
+		// command does last is often what matters.
+		marker := fmt.Sprintf("...[truncated, %d bytes]...", len(line))
+		room := max(c.maxLen-len(marker), 0)
+		line = cutText(line, room-room/2) + marker + textTail(line, room/2)
 	}
 	c.out(line)
+}
+
+// textTail returns the longest suffix of s that is at most n bytes and does not
+// start inside a UTF-8 character. n must not exceed len(s).
+func textTail(s string, n int) string {
+	start := len(s) - n
+	for i := 0; i < utf8.UTFMax-1 && start < len(s) && !utf8.RuneStart(s[start]); i++ {
+		start++
+	}
+	return s[start:]
 }
 
 // Close releases the syslog connection.

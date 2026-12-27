@@ -113,9 +113,10 @@ values need not be UTF-8, and logsh sends them as they are, as sudo does; bytes
 that are not UTF-8 never stop a session being recorded. Two values are
 shortened when long, and both are cut between characters rather than inside
 one: `logsh_ssh_command` is kept to 960 bytes and then ends in `...`, and a
-command log record is kept to `command_log.max_len` bytes and then ends in
-`...[truncated, N bytes]`, where `N` is its full length. The command log shows
-a byte that is not UTF-8 as an octal escape such as `#377`.
+command log record is kept to `command_log.max_len` bytes by cutting out its
+middle: its beginning and end are kept around `...[truncated, N bytes]...`,
+where `N` is its full length. The command log shows `#`, `;`, control characters
+and bytes that are not UTF-8 as octal escapes: `#043`, `#073`, `#012`, `#377`.
 
 `TZ` is passed through verbatim when the session has it set, including the empty
 value POSIX defines as UTC. When it is unset the value is *derived* — the
@@ -397,9 +398,17 @@ not believed.
 
 ## Command log (optional, off by default)
 
-One syslog record per command executed in the session, independent of session
-recording — separate toggle, local syslog rather than the log server, and it runs
-whether the session is recorded, journalled, or not recorded at all.
+One syslog record per command executed in the session: a separate toggle, written
+to local syslog rather than to the log server.
+
+**It is a best-effort convenience, not a control.** A session can get commands
+past it. The control a session cannot switch off is kernel audit: add `execve`
+rules to `auditd` for the accounts that matter, for example
+
+```
+-a always,exit -F arch=b64 -S execve,execveat -F auid>=1000 -F auid!=unset -k logsh-exec
+-a always,exit -F arch=b64 -S execve,execveat -F auid=0 -k logsh-exec-root
+```
 
 ```
 SESSION=<uuid> ; USER=root ; UID=0 ; TTY=pts/3 ; PID=4711 ; CMD=/usr/bin/vi /etc/passwd
@@ -409,16 +418,58 @@ Every record carries `SESSION=<uuid>`, and the same uuid is attached to the
 recorded session as `logsh_session` in its `log.json`, so a command record and
 the transcript it came from join on one field.
 
-It is implemented with **ptrace** over the session's whole process tree. That
-buys what no shell hook can — commands run from scripts, from subshells and from
-inside editors are all caught, and it cannot be switched off from within the
-session — at three costs you must accept deliberately:
+It runs for the sessions of accounts in `record_users` that are recorded or
+logged as metadata only. It does **not** run for an account that is not listed,
+for a session skipped by `nested_sessions: skip`, or for one that runs
+unrecorded because recording was unavailable (`fail_closed: false`, the
+break-glass marker, or a configuration that cannot be loaded).
+
+Known ways a command runs without a record:
+
+- a program started with `clone(CLONE_UNTRACED)` is never traced;
+- a job left in the background when the session's shell exits is released, and
+  what it runs afterwards is not logged;
+- anything run by a setuid, setgid or file-capability program (see below);
+- a path swapped from a setuid program to another one in the instant between
+  the tracer letting go and the kernel opening it: that program runs untraced,
+  under a record naming the setuid one;
+- a shell that survives a failed `exec` of a setuid program (bash with
+  `shopt -s execfail`) is no longer traced; the record of the attempt is
+  the last one;
+- a scheduler or service manager asked to run something (`systemd-run`, `at`,
+  `cron`, a `tmux` server started elsewhere) runs it outside the session;
+- killing `logsh`, which the session user is allowed to do, ends the tracing.
+
+**`sudo`, `su` and other setuid programs.** The kernel withholds their privilege
+from a traced process, so the tracer lets go just before one is executed. The
+record says so, and nothing the program or its children do is logged here:
+
+```
+SESSION=<uuid> ; USER=alice ; UID=1000 ; PID=4712 ; EXE=/usr/bin/sudo ; FOLLOW=no, setuid program: run without the tracer, what it does is not logged ; CMD=sudo -i
+```
+
+If it replaces the session's shell itself (`exec sudo -i`, or
+`ssh host sudo cmd`), the command log of that session ends with that record.
+Log what `sudo` runs with `sudo`'s own logging. To do this the tracer stops
+shells, and every new process until it executes something, at each system call.
+One case is not caught: a program other than a shell or a wrapper such as
+`env`, `nohup` or `timeout` that replaces itself with a setuid program. That
+one runs **without** its privilege, and the record carries `PRIVILEGE=lost`.
+Root's sessions need none of this: privilege is not withheld from them.
+
+It is implemented with **ptrace** over the session's process tree. That catches
+what no shell hook can — commands run from scripts, from subshells and from
+inside editors — at these costs:
 
 - **`strace` and `gdb` do not work inside a recorded session.** A process can
   have only one tracer. For an admin shell this is a real loss, and it is the
   most common reason to leave the command log off.
 - **Every exec stops the process briefly.** Invisible interactively; measurable
   in a build spawning 100k processes.
+- **For users other than root, shells are slower.** Starting processes costs
+  about half as much again, and a shell loop that makes a system call per step
+  (`while read line` from a pipe) can be many times slower. Other programs run
+  at full speed.
 - **`kernel.yama.ptrace_scope` of 2 or 3 blocks it entirely.** logsh runs
   unprivileged and cannot work around it. It warns to syslog, emits a `note`
   record in the command stream, and carries on with session recording intact —
