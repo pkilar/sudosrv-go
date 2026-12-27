@@ -330,6 +330,12 @@ func (h *Handler) Handle() {
 				slog.Error("Failed to write server message", "error", err, "remote_addr", h.conn.RemoteAddr())
 				return
 			}
+			// An error reply ends the exchange, as in C, which closes the
+			// connection once the error is written (logsrvd/logsrvd.c,
+			// server_msg_cb). Nothing sent after a refusal may be processed.
+			if _, refused := serverMsg.Type.(*pb.ServerMessage_Error); refused {
+				return
+			}
 		}
 
 		// The ExitMessage ends the session; stop reading, exactly as C does by
@@ -987,6 +993,18 @@ func validateEvlogInfo(msgType string, infoMsgs []*pb.InfoMessage) error {
 }
 
 // handleAccept sets up a session for an accepted command.
+// refuseUnauditable is the answer to a command that require_upstream forbids.
+// Handle closes the connection after sending it, and the refused session's
+// identity is dropped so that nothing can be logged against it.
+func (h *Handler) refuseUnauditable() *pb.ServerMessage {
+	slog.Warn("Refusing command: no auditable path to the upstream log server",
+		"remote_addr", h.conn.RemoteAddr())
+	h.logID, h.acceptInfo = "", nil
+	return &pb.ServerMessage{Type: &pb.ServerMessage_Error{
+		Error: "unable to reach upstream log server; command refused (require_upstream is set)",
+	}}
+}
+
 func (h *Handler) handleAccept(acceptMsg *pb.AcceptMessage) (*pb.ServerMessage, error) {
 	// Apply the three-tier runcwd fallback logic before processing
 	h.applyRuncwdFallback(acceptMsg)
@@ -1012,7 +1030,9 @@ func (h *Handler) handleAccept(acceptMsg *pb.AcceptMessage) (*pb.ServerMessage, 
 
 	if !acceptMsg.ExpectIobufs {
 		resp, evErr := h.handleEventOnlyAccept(sessionUUID, acceptMsg)
-		if evErr == nil {
+		// An error reply is a refusal: the command will not run, so it must
+		// not be logged as accepted.
+		if evErr == nil && resp.GetError() == "" {
 			h.emitEvent(eventlog.Accept, infoMap, "")
 		}
 		return resp, evErr
@@ -1041,11 +1061,7 @@ func (h *Handler) handleAccept(acceptMsg *pb.AcceptMessage) (*pb.ServerMessage, 
 			// instead of collapsing it into "Internal Server Error". sudo relays
 			// this text to the user. Conformance: RELAY-010.
 			if errors.Is(err, relay.ErrUpstreamUnreachable) {
-				slog.Warn("Refusing command: no auditable path to the upstream log server",
-					"remote_addr", h.conn.RemoteAddr())
-				return &pb.ServerMessage{Type: &pb.ServerMessage_Error{
-					Error: "unable to reach upstream log server; command refused (require_upstream is set)",
-				}}, nil
+				return h.refuseUnauditable(), nil
 			}
 			return nil, fmt.Errorf("failed to create relay session: %w", err)
 		}
@@ -1096,11 +1112,7 @@ func (h *Handler) handleEventOnlyAccept(sessionUUID uuid.UUID, acceptMsg *pb.Acc
 			// client why it is being denied rather than reporting a server
 			// fault. Conformance: RELAY-010.
 			if errors.Is(err, relay.ErrUpstreamUnreachable) {
-				slog.Warn("Refusing command: no auditable path to the upstream log server",
-					"remote_addr", h.conn.RemoteAddr())
-				return &pb.ServerMessage{Type: &pb.ServerMessage_Error{
-					Error: "unable to reach upstream log server; command refused (require_upstream is set)",
-				}}, nil
+				return h.refuseUnauditable(), nil
 			}
 			return nil, fmt.Errorf("failed to create relay event-only session: %w", err)
 		}

@@ -293,7 +293,8 @@ using sudo — but it does mean a privileged command can run before any log serv
 has seen it, which is fail-open with respect to auditing. This is the default.
 
 `require_upstream: true` inverts that. The upstream must be reachable when the
-session is accepted, or the command is refused and the user is told why. Use it
+session is accepted, or the command is refused, the user is told why and the
+connection is closed; no accept is written to the event log for it. Use it
 where policy requires an auditable path to exist before privileged execution, and
 accept the consequence: while the upstream is down, sudo is down.
 

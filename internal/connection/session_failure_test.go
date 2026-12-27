@@ -242,8 +242,8 @@ func TestFailedSessionCreationEndsOnlyThatConnection(t *testing.T) {
 }
 
 // TestRequireUpstreamRefusalLeavesNoSession covers the refusal that answers
-// with an ErrorMessage but leaves the connection open: whatever the client does
-// next must find no session.
+// with an ErrorMessage and closes: whatever the client does next must reach
+// neither a session nor the handler.
 func TestRequireUpstreamRefusalLeavesNoSession(t *testing.T) {
 	ioBuffer := &pb.ClientMessage{Type: &pb.ClientMessage_TtyoutBuf{TtyoutBuf: &pb.IoBuffer{
 		Delay: &pb.TimeSpec{}, Data: []byte("x"),
@@ -273,22 +273,11 @@ func TestRequireUpstreamRefusalLeavesNoSession(t *testing.T) {
 				if got := lh.reply(t).GetError(); !strings.Contains(got, "require_upstream") {
 					t.Fatalf("error reply = %q, want the require_upstream refusal", got)
 				}
-				switch followUp.name {
-				case "I/O buffer":
-					lh.send(t, followUp.msg)
-					if got := lh.reply(t).GetError(); got != stateMachineErrorText {
-						t.Errorf("reply to a buffer after a refusal = %q, want %q", got, stateMachineErrorText)
+				lh.expectClosed(t)
+				if followUp.msg != nil {
+					if err := lh.client.WriteClientMessage(followUp.msg); !errors.Is(err, io.ErrClosedPipe) {
+						t.Errorf("writing after the refusal: err = %v, want %v", err, io.ErrClosedPipe)
 					}
-				case "second accept":
-					lh.send(t, followUp.msg)
-					if got := lh.reply(t).GetError(); !strings.Contains(got, "require_upstream") {
-						t.Errorf("reply to a second accept = %q, want another refusal", got)
-					}
-				case "exit":
-					lh.send(t, followUp.msg)
-				}
-				if err := lh.conn.Close(); err != nil {
-					t.Fatalf("Close: %v", err)
 				}
 				lh.expectReturned(t)
 
