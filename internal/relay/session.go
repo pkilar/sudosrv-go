@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"log/slog"
 	"math/rand/v2"
 	"os"
@@ -127,6 +128,9 @@ type Session struct {
 	journal   *journal
 	closed    bool // Close was called
 	completed bool // the ExitMessage is in the journal
+	// claim is the ownership of the journal, held until nothing in this session
+	// will touch the file again.
+	claim *journalClaim
 	// writeDone is closed, through endWrite, once no more messages will be
 	// appended because the session completed or was closed.
 	writeDone       chan struct{}
@@ -207,13 +211,14 @@ func NewSession(ctx context.Context, sessionUUID uuid.UUID, acceptMsg *pb.Accept
 
 	// The AcceptMessage opens the journal, before the session is admitted: a
 	// journal that cannot take it refuses the command.
-	j, err := openJournal(cacheFileName, os.O_APPEND|os.O_CREATE|os.O_WRONLY)
+	claim, err := claimJournal(cacheFileName, os.O_CREATE)
 	if err != nil {
 		return nil, err
 	}
-	if err := j.append(&pb.ClientMessage{Type: &pb.ClientMessage_AcceptMsg{AcceptMsg: acceptMsg}}); err != nil {
-		j.discard()
-		return nil, fmt.Errorf("could not journal accept message: %w", err)
+	j, err := startJournal(cacheFileName, acceptMsg)
+	if err != nil {
+		claim.release()
+		return nil, err
 	}
 
 	ctx, cancel := context.WithCancel(ctx)
@@ -221,6 +226,7 @@ func NewSession(ctx context.Context, sessionUUID uuid.UUID, acceptMsg *pb.Accept
 		logID:         logID,
 		config:        cfg,
 		journal:       j,
+		claim:         claim,
 		writeDone:     make(chan struct{}),
 		cacheFileName: cacheFileName,
 		ctx:           ctx,
@@ -260,11 +266,16 @@ func NewSession(ctx context.Context, sessionUUID uuid.UUID, acceptMsg *pb.Accept
 // (Accept + original I/O + resumed I/O + Exit). The RestartMessage itself is
 // consumed here and not cached/forwarded.
 //
-// resume_point is advisory here: any I/O cached past it (cached but not yet
+// The restart is refused while anything owns the journal (the original session,
+// a flush, orphan recovery, or another daemon), when there is no journal (it was
+// delivered or parked, or the log_id is unknown; one is never created), when the
+// journal already holds the ExitMessage, and when resume_point is malformed or
+// beyond the elapsed time the journal holds.
+//
+// resume_point is otherwise advisory: any I/O cached past it (cached but not yet
 // flushed, then re-sent by the client) is appended, so the overlap region can
 // be duplicated — the same narrow window that exists whenever a client resends
-// already-stored I/O. If the cache file is gone (already flushed upstream, or
-// an unknown log_id) the session cannot be resumed and an error is returned.
+// already-stored I/O.
 func NewRestartSession(ctx context.Context, restartMsg *pb.RestartMessage, cfg *config.RelayConfig, onDone func()) (*Session, error) {
 	decoded, err := base64.StdEncoding.DecodeString(restartMsg.GetLogId())
 	if err != nil || len(decoded) < 16 {
@@ -273,17 +284,28 @@ func NewRestartSession(ctx context.Context, restartMsg *pb.RestartMessage, cfg *
 	var sessionUUID uuid.UUID
 	copy(sessionUUID[:], decoded[:16])
 
+	resumePoint := restartMsg.GetResumePoint()
+	if err := checkResumePoint(resumePoint); err != nil {
+		return nil, fmt.Errorf("relay restart: %w", err)
+	}
+
 	cacheFileName := filepath.Join(cfg.RelayCacheDirectory, fmt.Sprintf("%s.log", sessionUUID.String()))
-	if info, statErr := os.Stat(cacheFileName); statErr != nil {
-		return nil, fmt.Errorf("relay restart: no cached session for log_id %s (cannot resume): %w", restartMsg.GetLogId(), statErr)
-	} else if info.IsDir() {
-		return nil, fmt.Errorf("relay restart: cache path %s is a directory", cacheFileName)
+	claim, err := claimJournal(cacheFileName, 0)
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil, fmt.Errorf("relay restart: no cached session for log_id %s (cannot resume): %w", restartMsg.GetLogId(), err)
+	}
+	if err != nil {
+		return nil, fmt.Errorf("relay restart: %w", err)
 	}
 
 	// The journal already opens with the original AcceptMessage, so the resumed
 	// I/O is appended to it and the upstream receives one continuous session.
-	j, err := openJournal(cacheFileName, os.O_APPEND|os.O_CREATE|os.O_WRONLY)
+	var j *journal
+	if err = checkResumable(claim.file, resumePoint); err == nil {
+		j, err = openJournal(cacheFileName, os.O_APPEND|os.O_WRONLY)
+	}
 	if err != nil {
+		claim.release()
 		return nil, fmt.Errorf("relay restart: %w", err)
 	}
 
@@ -292,6 +314,7 @@ func NewRestartSession(ctx context.Context, restartMsg *pb.RestartMessage, cfg *
 		logID:         restartMsg.GetLogId(),
 		config:        cfg,
 		journal:       j,
+		claim:         claim,
 		writeDone:     make(chan struct{}),
 		cacheFileName: cacheFileName,
 		ctx:           ctx,
@@ -304,9 +327,7 @@ func NewRestartSession(ctx context.Context, restartMsg *pb.RestartMessage, cfg *
 	s.initialAcceptSeen.Store(true)
 	// Restore the single elapsed clock from resume_point so the synthesized
 	// commit points continue from where the interrupted session left off.
-	if rp := restartMsg.GetResumePoint(); rp != nil {
-		s.cumulativeDelay = durationFromTimeSpec(rp)
-	}
+	s.cumulativeDelay = durationFromTimeSpec(resumePoint)
 	s.phase.Store(&phaseWriting)
 
 	s.wg.Go(s.run)
@@ -321,6 +342,7 @@ func (s *Session) run() {
 	// Done is owned by the wg.Go that launched this goroutine.
 	defer s.cancel()
 	defer func() {
+		s.claim.release()
 		// Set done=true before firing onDone so any caller that observes
 		// IsDone() returning true after we have called onDone can rely on
 		// onDone having already run (i.e. its Deregister either happened or
@@ -656,6 +678,12 @@ func (s *Session) Close() error {
 		s.closed = true
 	}
 	err := s.journal.close()
+	// An incomplete journal is finished with as far as this session goes, so it
+	// can be restarted as soon as Close returns. A complete one stays owned
+	// until the runner has flushed it.
+	if !s.completed {
+		s.claim.release()
+	}
 	s.endWrite()
 	if err != nil {
 		return fmt.Errorf("close relay session %s: %w", s.logID, err)
@@ -715,8 +743,12 @@ func ScanOrphans(cfg *config.RelayConfig) ([]string, error) {
 	}
 	for _, f := range flushingFiles {
 		restored := f[:len(f)-len(FlushingSuffix)]
-		if err := os.Rename(f, restored); err != nil {
-			if os.IsNotExist(err) {
+		if err := restoreFlushing(f, restored); err != nil {
+			if errors.Is(err, errJournalInUse) {
+				slog.Info("Leaving mid-flush cache file to its owner", "path", f)
+				continue
+			}
+			if errors.Is(err, fs.ErrNotExist) {
 				// Another concurrent recovery (HA failover, parallel orphan
 				// scan) already claimed this file. Benign.
 				slog.Debug("Mid-flush cache file already claimed by another worker", "path", f)
@@ -734,6 +766,17 @@ func ScanOrphans(cfg *config.RelayConfig) ([]string, error) {
 		return nil, fmt.Errorf("failed to scan relay cache directory: %w", err)
 	}
 	return files, nil
+}
+
+// restoreFlushing renames an abandoned mid-flush journal back to its *.log name,
+// unless it has an owner.
+func restoreFlushing(flushing, restored string) error {
+	claim, err := claimJournal(flushing, 0)
+	if err != nil {
+		return err
+	}
+	defer claim.release()
+	return os.Rename(flushing, restored)
 }
 
 // RecoverOrphans scans and then flushes in one step. Callers that must not race
@@ -807,8 +850,24 @@ func FlushOrphans(ctx context.Context, cfg *config.RelayConfig, files []string) 
 func FlushOrphanedFile(ctx context.Context, filePath string, cfg *config.RelayConfig) error {
 	slog.Info("Found orphaned relay file, attempting to flush", "path", filePath)
 
-	// Rename file to prevent another process from picking it up. A missing
-	// file means a sibling worker already claimed it — benign skip.
+	// A journal with a live owner is not orphaned: a session restarted it, or
+	// another worker or daemon is flushing it. A missing file means a sibling
+	// already delivered it. Both are benign skips.
+	claim, err := claimJournal(filePath, 0)
+	switch {
+	case errors.Is(err, errJournalInUse):
+		slog.Info("Skipping relay journal that has a live owner", "path", filePath)
+		return nil
+	case errors.Is(err, fs.ErrNotExist):
+		slog.Debug("Orphan file already claimed by another worker", "path", filePath)
+		return nil
+	case err != nil:
+		slog.Error("Could not claim orphaned file for flushing", "path", filePath, "error", err)
+		return fmt.Errorf("could not claim orphaned file %s: %w", filePath, err)
+	}
+	defer claim.release()
+
+	// The .flushing name tells the next scan that a flush was interrupted.
 	flushingFileName := filePath + FlushingSuffix
 	if err := os.Rename(filePath, flushingFileName); err != nil {
 		if os.IsNotExist(err) {

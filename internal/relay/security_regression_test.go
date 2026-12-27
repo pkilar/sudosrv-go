@@ -73,10 +73,9 @@ func newRestartLayout(t *testing.T) restartLayout {
 	if err := os.Mkdir(l.cacheDir, 0o700); err != nil {
 		t.Fatalf("mkdir: %v", err)
 	}
-	for _, path := range []string{l.journal, l.decoy} {
-		if err := os.WriteFile(path, []byte("original"), 0o600); err != nil {
-			t.Fatalf("write %s: %v", path, err)
-		}
+	writeJournal(t, l.journal, ioAccept(), secTtyout("original"))
+	if err := os.WriteFile(l.decoy, []byte("original"), 0o600); err != nil {
+		t.Fatalf("write %s: %v", l.decoy, err)
 	}
 	return l
 }
@@ -84,7 +83,7 @@ func newRestartLayout(t *testing.T) restartLayout {
 func restartMessage(logID []byte) *pb.RestartMessage {
 	return &pb.RestartMessage{
 		LogId:       base64.StdEncoding.EncodeToString(logID),
-		ResumePoint: &pb.TimeSpec{TvSec: 1},
+		ResumePoint: &pb.TimeSpec{}, // the start of the session
 	}
 }
 
@@ -140,10 +139,7 @@ func TestRestartRefusesBadOrUnknownLogID(t *testing.T) {
 	// length check would resume it rather than fail for lack of a file.
 	padded := l.id
 	padded[15] = 0
-	paddedJournal := filepath.Join(l.cacheDir, padded.String()+".log")
-	if err := os.WriteFile(paddedJournal, []byte("original"), 0o600); err != nil {
-		t.Fatalf("write: %v", err)
-	}
+	writeJournal(t, filepath.Join(l.cacheDir, padded.String()+".log"), ioAccept())
 	unknown := uuid.MustParse("00000000-0000-4000-8000-000000000001")
 	valid := restartMessage(l.id[:]).LogId
 
@@ -159,7 +155,7 @@ func TestRestartRefusesBadOrUnknownLogID(t *testing.T) {
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			s, err := NewRestartSession(t.Context(), &pb.RestartMessage{LogId: tc.logID}, noFlushConfig(l.cacheDir), nil)
+			s, err := NewRestartSession(t.Context(), &pb.RestartMessage{LogId: tc.logID, ResumePoint: &pb.TimeSpec{}}, noFlushConfig(l.cacheDir), nil)
 			if err == nil {
 				finish(t, s)
 				t.Fatalf("restart accepted log_id %q", tc.logID)

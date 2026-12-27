@@ -129,6 +129,23 @@ func (j *journal) close() error {
 	return err
 }
 
+// startJournal opens a new session's journal and writes its AcceptMessage.
+func startJournal(path string, acceptMsg *pb.AcceptMessage) (*journal, error) {
+	j, err := openJournal(path, os.O_APPEND|os.O_WRONLY)
+	if err != nil {
+		return nil, err
+	}
+	// A second AcceptMessage in another session's journal would corrupt it.
+	if j.size != 0 {
+		return nil, errors.Join(fmt.Errorf("relay journal %s already holds a session", path), j.close())
+	}
+	if err := j.append(&pb.ClientMessage{Type: &pb.ClientMessage_AcceptMsg{AcceptMsg: acceptMsg}}); err != nil {
+		j.discard()
+		return nil, fmt.Errorf("could not journal accept message: %w", err)
+	}
+	return j, nil
+}
+
 // discard closes a journal whose session was never admitted, removing the file
 // if it holds no record at all.
 func (j *journal) discard() {
