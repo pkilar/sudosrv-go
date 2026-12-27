@@ -46,14 +46,21 @@ type Event struct {
 	RunUser    string
 	RunGroup   string
 	Command    string
-	TSID       string // the server's log ID for the session, C's iolog_file
-	Reason     string // reject/alert text
-	ExitValue  string
-	Signal     string
+	// RunArgv is the command's argument vector, argv[0] included. Nil means
+	// the client sent none.
+	RunArgv []string
+	// RunEnv and SubmitEnv appear in JSON output only, as in C. An empty,
+	// non-nil list is written as such; nil is omitted.
+	RunEnv    []string
+	SubmitEnv []string
+	TSID      string // the server's log ID for the session, C's iolog_file
+	Reason    string // reject/alert text
+	ExitValue string
+	Signal    string
 }
 
-// FromInfoMap builds an Event from an AcceptMessage's info_msgs, which arrive
-// as the flat key/value map the protocol layer produces.
+// FromInfoMap builds an Event from the string-valued entries of a message's
+// info_msgs. The caller sets the list-valued fields.
 func FromInfoMap(t EventType, info map[string]string) *Event {
 	return &Event{
 		Type:       t,
@@ -97,6 +104,41 @@ func escapeControl(s string) string {
 	return b.String()
 }
 
+// quoteEscaper is C's LBUF_ESC_QUOTE.
+var quoteEscaper = strings.NewReplacer(`\`, `\\`, `'`, `\'`)
+
+// escapeBlank is escapeControl plus C's LBUF_ESC_BLANK: a tab is already a
+// control character, which leaves the space.
+func escapeBlank(s string) string {
+	return strings.ReplaceAll(escapeControl(s), " ", "#040")
+}
+
+// commandField renders the COMMAND value as new_logline does: the command path
+// followed by argv[1:]. argv[0] is the invoked name, which the path stands for.
+// Spaces in the path and in unquoted arguments are escaped, and an argument
+// containing a space is single-quoted with its own quotes escaped, so the
+// word boundaries survive and no argument can pass for another field.
+func (e *Event) commandField() string {
+	if e.Command == "" {
+		return ""
+	}
+	if e.RunArgv == nil {
+		return escapeControl(e.Command)
+	}
+	var b strings.Builder
+	b.WriteString(escapeBlank(e.Command))
+	for i := 1; i < len(e.RunArgv); i++ {
+		arg := escapeControl(quoteEscaper.Replace(e.RunArgv[i]))
+		b.WriteByte(' ')
+		if strings.Contains(arg, " ") {
+			b.WriteString("'" + arg + "'")
+		} else {
+			b.WriteString(arg)
+		}
+	}
+	return b.String()
+}
+
 // SudoLine renders the event in sudo's traditional format: the semicolon-
 // separated KEY=value sequence built by new_logline (lib/eventlog/eventlog.c).
 // The submituser prefix is NOT included -- both sinks add it themselves, which
@@ -123,7 +165,11 @@ func (e *Event) SudoLine() string {
 		add("EXIT", e.ExitValue)
 	}
 	add("SIGNAL", e.Signal)
-	add("COMMAND", e.Command)
+	// Last, and escaped by its own rules: whatever an argument contains stays
+	// to the right of COMMAND=.
+	if command := e.commandField(); command != "" {
+		parts = append(parts, "COMMAND="+command)
+	}
 	return strings.Join(parts, " ; ")
 }
 
@@ -159,7 +205,16 @@ func (e *Event) JSONLine() string {
 			rec[k] = v
 		}
 	}
-	// Only map[string]any of strings, so marshalling cannot fail.
+	for k, v := range map[string][]string{
+		"runargv":   e.RunArgv,
+		"runenv":    e.RunEnv,
+		"submitenv": e.SubmitEnv,
+	} {
+		if v != nil {
+			rec[k] = v
+		}
+	}
+	// Only strings and string slices, so marshalling cannot fail.
 	b, _ := json.Marshal(rec)
 	return string(b)
 }
@@ -216,7 +271,9 @@ func (l *Logger) Log(e *Event) {
 	// Escaping before the sink also makes splitSyslogLine budget against the
 	// ESCAPED length, which is what C does (its maxlen subtracts
 	// strlen(submituser) after escaping).
-	active.sink.write(pri, escapeControl(e.SubmitUser), line, e.Time)
+	// Only a sudo-format line may be broken up: the pieces of a JSON object
+	// are not JSON, and C sends it in one message (do_syslog_json).
+	active.sink.write(pri, escapeControl(e.SubmitUser), line, e.Time, active.format != FormatJSON)
 }
 
 // Close releases the current sink. Safe to call when none is installed.

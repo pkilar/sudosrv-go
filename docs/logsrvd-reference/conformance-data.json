@@ -726,7 +726,7 @@
    "status": "INTENTIONAL",
    "severity": "low",
    "go_source": "internal/eventlog/eventlog.go (SudoLine, JSONLine)",
-   "notes": "log_format accepts sudo (the default, matching C's field order and octal control-character escaping) and json. Deliberately different for json: this emits one compact object per line, where C's json is currently an alias for json_pretty and rewrites the entire file as a single object on every event. That shape cannot be tailed, appended to by two writers, or shipped line-by-line, which is what an event stream is for. C's json_compact and json_pretty spellings are not accepted."
+   "notes": "log_format accepts sudo (the default, matching C's field order and octal control-character escaping, with COMMAND rendered as new_logline does: path, then argv[1:], quoted and blank-escaped) and json, which carries runargv, runenv and submitenv and, over syslog, is sent as one unsplit message like do_syslog_json. Deliberately different for json: this emits one compact object per line, where C's json is currently an alias for json_pretty and rewrites the entire file as a single object on every event. That shape cannot be tailed, appended to by two writers, or shipped line-by-line, which is what an event stream is for. C's json_compact and json_pretty spellings are not accepted."
   },
   {
    "id": "CONF-060",
@@ -740,7 +740,7 @@
    "status": "MATCH",
    "severity": "none",
    "go_source": "internal/eventlog/sink.go (splitSyslogLine); internal/config/config.go (SyslogConfig.MaxLen)",
-   "notes": ""
+   "notes": "Messages after a record's first carry C's \"(command continued)\" marker."
   },
   {
    "id": "CONF-062",

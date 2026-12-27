@@ -9,8 +9,10 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
+	"unicode/utf8"
 
 	"sudosrv/internal/config"
 	"sudosrv/internal/eventlog"
@@ -282,6 +284,36 @@ func TestRefusedCommandCannotForgeRecords(t *testing.T) {
 
 			assertRefusalRecorded(t, events(), msg)
 		})
+	}
+}
+
+// TestRefusalRecordCarriesTheArguments pins that the alert of a refused
+// command says what it was run with, and keeps what is not UTF-8 visible.
+func TestRefusalRecordCarriesTheArguments(t *testing.T) {
+	records := eventRecordsToFile(t)
+	lh := startHandler(t, relayConfig(t.TempDir(), true), nil)
+
+	msg := acceptFrom("alice", false)
+	accept := msg.GetAcceptMsg()
+	accept.InfoMsgs = append(accept.InfoMsgs, &pb.InfoMessage{
+		Key: "runargv",
+		Value: &pb.InfoMessage_Strlistval{Strlistval: &pb.InfoMessage_StringList{
+			Strings: []string{"sh", "-c", "rm -rf /var/log/audit/" + string([]byte{0xff})},
+		}},
+	})
+	lh.send(t, msg)
+	if lh.reply(t).GetError() == "" {
+		t.Fatal("no error reply")
+	}
+	lh.expectReturned(t)
+
+	got := records()
+	if len(got) != 1 {
+		t.Fatalf("event records = %v, want one", got)
+	}
+	want := []any{"sh", "-c", "rm -rf /var/log/audit/" + string(utf8.RuneError)}
+	if argv, _ := got[0]["runargv"].([]any); !slices.Equal(argv, want) {
+		t.Errorf("runargv = %q, want %q", got[0]["runargv"], want)
 	}
 }
 

@@ -34,11 +34,11 @@ type Handler struct {
 	logID     string
 	sessionID string // registry key; matches sessionUUID.String() for new sessions
 	session   SessionHandler
-	// acceptInfo is the accepted command's info_msgs, kept so the ExitMessage --
+	// acceptInfo is what the accepted command's info_msgs said, kept so the ExitMessage --
 	// which carries only a run time and an exit value -- can be logged against
 	// the command it belongs to. Written once at accept, read on exit, both from
 	// this connection's single goroutine.
-	acceptInfo map[string]string
+	acceptInfo *eventInfo
 	registry   *sessions.Registry // optional; nil when the management API is disabled
 	startedAt  time.Time          // server-side connection start time
 	isTLS      bool
@@ -590,8 +590,7 @@ func (h *Handler) dispatchMessage(clientMsg *pb.ClientMessage) (*pb.ServerMessag
 		for _, info := range event.AlertMsg.GetInfoMsgs() {
 			slog.Info("Alert info", "key", info.GetKey(), "value", info.GetStrval())
 		}
-		h.emitEvent(eventlog.Alert, infoStrings(protocol.InfoMsgsToMap(event.AlertMsg.GetInfoMsgs())),
-			event.AlertMsg.GetReason())
+		h.emitEvent(eventlog.Alert, newEventInfo(event.AlertMsg.GetInfoMsgs()), event.AlertMsg.GetReason())
 		h.finished = true
 		return nil, nil // No response needed for alerts
 
@@ -622,26 +621,13 @@ func (h *Handler) dispatchMessage(clientMsg *pb.ClientMessage) (*pb.ServerMessag
 	}
 }
 
-// infoStrings narrows an info_msgs map to its string-valued entries. The
-// protocol carries ints and string lists too, but every field the event log
-// names (submituser, command, ttyname, ...) is a plain string.
-func infoStrings(info map[string]any) map[string]string {
-	out := make(map[string]string, len(info))
-	for k, v := range info {
-		if sv, ok := v.(string); ok {
-			out[k] = sv
-		}
-	}
-	return out
-}
-
 // emitEvent writes one record to the process-wide event log. It is a no-op when
 // no sink is configured, so call sites need no guard.
 //
 // This is sudo's EVENT log -- the audit line naming who ran what -- and not the
 // daemon's operational slog output. Conformance: docs/logsrvd-reference/ CONF-058.
-func (h *Handler) emitEvent(t eventlog.EventType, info map[string]string, reason string) {
-	e := eventlog.FromInfoMap(t, info)
+func (h *Handler) emitEvent(t eventlog.EventType, info *eventInfo, reason string) {
+	e := info.event(t)
 	e.Reason = reason
 	e.TSID = h.logID
 	eventlog.Global.Log(e)
@@ -654,7 +640,7 @@ func (h *Handler) emitExitEvent(exitMsg *pb.ExitMessage) {
 	if h.acceptInfo == nil {
 		return
 	}
-	e := eventlog.FromInfoMap(eventlog.Exit, h.acceptInfo)
+	e := h.acceptInfo.event(eventlog.Exit)
 	e.TSID = h.logID
 	e.ExitValue = fmt.Sprintf("%d", exitMsg.GetExitValue())
 	e.Signal = exitMsg.GetSignal()
@@ -890,7 +876,7 @@ func (h *Handler) setOrUpdateInfoMessage(acceptMsg *pb.AcceptMessage, key, value
 func (h *Handler) handleReject(rejectMsg *pb.RejectMessage) (*pb.ServerMessage, error) {
 	// Emitted before the mode check: a refused command is an audit event in
 	// every mode, and only local mode writes the metadata-only log.json below.
-	h.emitEvent(eventlog.Reject, infoStrings(protocol.InfoMsgsToMap(rejectMsg.GetInfoMsgs())), rejectMsg.GetReason())
+	h.emitEvent(eventlog.Reject, newEventInfo(rejectMsg.GetInfoMsgs()), rejectMsg.GetReason())
 
 	if h.config.Server.Mode != "local" {
 		slog.Info("Reject event in non-local mode, logging only", "reason", rejectMsg.GetReason())
@@ -1064,14 +1050,9 @@ func (h *Handler) handleAccept(acceptMsg *pb.AcceptMessage) (*pb.ServerMessage, 
 	h.applyRuncwdFallback(acceptMsg)
 
 	// Validate required fields, matching C sudo_logsrvd behavior.
-	infoMap := make(map[string]string)
-	for _, info := range acceptMsg.InfoMsgs {
-		if strval := info.GetStrval(); strval != "" {
-			infoMap[info.GetKey()] = strval
-		}
-	}
+	info := newEventInfo(acceptMsg.InfoMsgs)
 	for _, field := range []string{"submituser", "submithost", "runuser", "command"} {
-		if infoMap[field] == "" {
+		if info.strings[field] == "" {
 			return nil, fmt.Errorf("AcceptMessage missing required field: %s", field)
 		}
 	}
@@ -1080,7 +1061,7 @@ func (h *Handler) handleAccept(acceptMsg *pb.AcceptMessage) (*pb.ServerMessage, 
 	h.logID = sessionUUID.String() // Store UUID string for logging
 	// Retained so the ExitMessage, which carries no identifying fields of its
 	// own, can be logged against the command it belongs to.
-	h.acceptInfo = infoMap
+	h.acceptInfo = info
 
 	if !acceptMsg.ExpectIobufs {
 		resp, evErr := h.handleEventOnlyAccept(sessionUUID, acceptMsg)
@@ -1090,7 +1071,7 @@ func (h *Handler) handleAccept(acceptMsg *pb.AcceptMessage) (*pb.ServerMessage, 
 		// without waiting for an answer and by default ignores log errors
 		// (def_ignore_logfile_errors).
 		if evErr == nil && resp.GetError() == "" {
-			h.emitEvent(eventlog.Accept, infoMap, "")
+			h.emitEvent(eventlog.Accept, info, "")
 		}
 		return resp, evErr
 	}
@@ -1143,7 +1124,7 @@ func (h *Handler) handleAccept(acceptMsg *pb.AcceptMessage) (*pb.ServerMessage, 
 	// to be stored. The event is emitted after the session exists so that TSID
 	// carries its log ID, which ties an audit line to its transcript.
 	if err == nil && resp.GetError() == "" {
-		h.emitEvent(eventlog.Accept, infoMap, "")
+		h.emitEvent(eventlog.Accept, info, "")
 	}
 	return resp, err
 }

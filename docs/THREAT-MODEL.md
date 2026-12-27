@@ -228,7 +228,7 @@ later change in this series closes the rest, or the row says what remains.
 
 | ID | STRIDE | Threat | Actor | Sev | Status | Where |
 |---|---|---|---|---|---|---|
-| EVT-1 | R | The event carries only the command path: every argument is dropped (C appends `runargv[1..]`) | none | **High** | Open · PoC | `internal/eventlog/eventlog.go:55-68, 126`; `handler.go:996-1001` |
+| EVT-1 | R | The event carries only the command path: every argument is dropped (C appends `runargv[1..]`) | none | **High** | Fixed | `internal/eventlog/eventlog.go:55-68, 126`; `handler.go:996-1001` |
 | EVT-2 | R | Shutdown closes the event log before connections drain; events in that window are dropped without error | A8 | Medium | Open · PoC | `server.go:354-365` |
 | EVT-3 | R | Reconfiguring the sink (every SIGHUP, including logrotate's) races writers and drops events | A7, A8 | Medium | Open · PoC (stress) | `internal/eventlog/configure.go:167-177` |
 | EVT-4 | T | Split syslog records carry no "(command continued)" marker: a user-chosen cwd of about 950 bytes produces a second message that reads as a separate audit record; the cut also splits UTF-8 sequences | A3 | Medium | Open · PoC | `internal/eventlog/sink.go:162-183` |

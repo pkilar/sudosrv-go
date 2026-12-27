@@ -119,6 +119,11 @@ local_storage:
 
 # sudo's event log: one audit line per command. Defaults to syslog/authpriv,
 # as sudo_logsrvd does. Set log_type: "none" to turn it off.
+# Lines carry the command with its arguments. The json format also carries the
+# run and submit environments, which may hold secrets: restrict who reads it.
+# Over syslog, long sudo-format lines are split and each further message is
+# marked "(command continued)"; a json record is sent as one message, so raise
+# your syslog daemon's maximum message size to keep large ones whole.
 #eventlog:
 #  log_type: "syslog"            # none | syslog | logfile
 #  log_format: "sudo"            # sudo | json
