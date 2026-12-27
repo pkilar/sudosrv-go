@@ -166,6 +166,13 @@ Break-glass marker. While this root-owned file exists, sessions proceed
 unrecorded with a critical-priority syslog alert and a banner on the terminal.
 Ignored, and alerted about, if it is not root-owned or is writable by anyone
 else.
+It also works when the configuration cannot be loaded. Then this path is used
+whatever
+.I break_glass_marker
+says, the directory must likewise be writable by root alone, only the built-in
+shell names resolve, and no
+.I force_command
+route applies. Without the marker such sessions are refused.
 .SH NOTES
 A session with no terminal, such as
 .B "ssh host bash"

@@ -532,7 +532,9 @@ Two paths, both to be drilled before any widening:
 - **Recording is broken, host reachable.** The root-owned marker file
   `/etc/logsh/bypass`. While it exists, sessions proceed unrecorded with a loud
   banner on the terminal and a `crit` syslog entry. It is honoured only if root
-  owns it and nobody else can write it.
+  owns it and nobody else can write it. It also works when `logsh.yaml` cannot
+  be loaded; then no route applies, and `/etc/logsh` must be writable by root
+  alone. See [the deployment guide](logsh-deployment.md#the-configuration-is-read-strictly).
 - **Host unreachable.** A second uid-0 account with a distinct username, so
   `Match User root` does not apply to it, key-only, gated to a bastion, alerting
   on every authentication.

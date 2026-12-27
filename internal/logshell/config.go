@@ -130,6 +130,10 @@ type Config struct {
 	// than here.
 	BreakGlassMarker string `yaml:"break_glass_marker"`
 
+	// fallback marks the settings used when no file could be loaded. See
+	// FallbackConfig.
+	fallback bool
+
 	// StripCertRealms lists the Kerberos realms to remove from a certificate
 	// key ID before it is recorded as submituser, e.g. CORP.EXAMPLE.COM turning
 	// jsmith@CORP.EXAMPLE.COM into jsmith. Matching is case-insensitive, and a

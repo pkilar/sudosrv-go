@@ -215,8 +215,24 @@ A file logsh cannot account for in full is unusable, not partly applied:
 read each of the files above without complaint and recorded nobody, which is
 also what a truncated or half-edited file looks like.
 
-An unusable configuration is treated like any other: the session is refused,
-with a syslog alert that says why, unless the break-glass marker is present.
+An unusable configuration (these, a syntax error, unsafe ownership, a missing
+file) is a recording failure that fails closed, whatever the file says about
+`fail_closed`. The session is refused, with a syslog alert that says why,
+unless the break-glass marker is in place, and then it runs unrecorded with the
+banner and a `crit` alert. Nothing is read from the file in that state:
+
+- the marker is **`/etc/logsh/bypass`**, even if `break_glass_marker` names
+  another path;
+- `/etc/logsh` itself must be root-owned and not group- or world-writable, or
+  the marker is ignored: whoever can write the directory could rename the
+  configuration to `bypass`;
+- only the built-in shell names (`lsh`, `lbash`, `lzsh`, `lksh`, `lfish`) can
+  be resolved, to their usual paths. An account whose shell is a name only your
+  `shells` map knows stays locked out;
+- `force_command` is not applied: a forced-command session runs the account's
+  own shell, so a transfer that depends on a route may fail;
+- certificate expiry is still enforced.
+
 So check a host's file with the new binary's `logsh -validate` **before**
 upgrading it; a file an earlier release accepted can lock recorded and
 unrecorded accounts alike out of the new one.
@@ -269,6 +285,10 @@ Log in fresh. You must get a shell, a loud banner on the terminal, and a
 `crit`-priority syslog entry. Then remove the marker and confirm recording
 resumes. The marker is honoured only if root owns it and nobody else can write
 it — otherwise any user could switch off their own recording.
+
+Drill it a second time with a deliberately broken `logsh.yaml` (on the canary,
+with a root session held open). Without the marker the login must be refused
+with a message naming the marker; with it you must get in.
 
 **Path 2 — second uid-0 account.** Covers "the box is not reachable and you
 cannot create the marker."

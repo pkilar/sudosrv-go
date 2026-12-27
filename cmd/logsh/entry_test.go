@@ -226,7 +226,7 @@ func TestForcedCommandRoutesHelperProcess(t *testing.T) {
 	}
 	// Only returns on failure; on success runForceCommand's own passthrough has
 	// already replaced this process and nothing below runs.
-	os.Exit(runForceCommand(cfg))
+	os.Exit(runForceCommand(cfg, ""))
 }
 
 // forgedAuthFile writes an auth-info file holding a self-signed certificate.

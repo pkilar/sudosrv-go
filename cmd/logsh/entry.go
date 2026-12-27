@@ -3,6 +3,7 @@
 package main
 
 import (
+	"fmt"
 	"log/syslog"
 	"os"
 	"path/filepath"
@@ -81,10 +82,11 @@ func policyInfoFromEnv() logshell.SessionInfo {
 // the client a session that nothing recorded.
 //
 // cfg is a parameter rather than a path this function loads itself: acquiring
-// it -- via logshell.Load, which enforces logshell.RequiredOwnerUID -- is main's
-// job, before runForceCommand is ever called. This function TRUSTS cfg without
-// re-checking ownership, because main is the only production caller and main
-// obtained cfg through that gate. A test may hand it a config built with
+// it -- via logshell.Load, which enforces logshell.RequiredOwnerUID -- is run's
+// job, before runForceCommand is ever called, and unusable says why cfg is the
+// fallback when that failed. This function TRUSTS cfg without re-checking
+// ownership, because run is the only production caller and obtained cfg through
+// that gate. A test may hand it a config built with
 // logshell.LoadUnchecked instead, which validates content but skips the gate --
 // deliberately, since exercising routing here is not exercising the
 // authentication path's file-selection decision, and an unprivileged test
@@ -94,7 +96,7 @@ func policyInfoFromEnv() logshell.SessionInfo {
 // an environment the client influences, at the start of a root session, and the
 // file main loads decides both which binary gets exec'd and whether the session
 // is recorded at all.
-func runForceCommand(cfg *logshell.Config) int {
+func runForceCommand(cfg *logshell.Config, unusable string) int {
 	// Read the credential before anything else: sshd removes the file at session
 	// end, and every later moment is another chance for it to be gone.
 	info := sessionInfoFromEnv()
@@ -113,6 +115,9 @@ func runForceCommand(cfg *logshell.Config) int {
 			// to, so neither fail-open nor break-glass can rescue this. sshd
 			// would equally have failed to exec this entry. Same treatment
 			// runShell gives an unresolvable shell.
+			if unusable != "" {
+				return refuse(cfg, nil, fmt.Sprintf("%s; cannot resolve a shell: %v", unusable, shellErr))
+			}
 			logshell.Alertf(syslog.LOG_ERR, "cannot resolve a shell: %v", shellErr)
 			return exitConfig
 		}
@@ -122,8 +127,9 @@ func runForceCommand(cfg *logshell.Config) int {
 	tgt := targetFromRoute(target)
 
 	return runSession(session{
-		Config: cfg,
-		Target: tgt,
+		Config:   cfg,
+		Unusable: unusable,
+		Target:   tgt,
 		// The route's argv, expressed as an Invocation so the recorders build
 		// argv[0] the one way ChildArgv0 knows.
 		Invocation: logshell.Invocation{

@@ -254,6 +254,9 @@ fail_closed: true
 # shell, key-only, gated to a bastion, alerting on every use -- that lives in
 # sshd_config, not here. Both must be drilled before rollout; untested
 # break-glass is not break-glass.
+#
+# If this file cannot be loaded, the setting below cannot be either: the marker
+# is then /etc/logsh/bypass, so think before moving it.
 break_glass_marker: /etc/logsh/bypass
 
 # Kerberos realms to strip from a certificate key ID before it is recorded as
