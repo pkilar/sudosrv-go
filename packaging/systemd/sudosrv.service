@@ -9,6 +9,25 @@
 #
 # ExecReload uses /bin/kill, which is not in every base image -- each format
 # declares the package that provides it (procps / util-linux / procps-ng).
+#
+# PRIVILEGED PORTS. The default ports (30343 and 30344) need no capability, so
+# the service gets none. To listen on a port below 1024, add it back in a
+# drop-in (systemctl edit sudosrv.service):
+#
+#   [Service]
+#   CapabilityBoundingSet=CAP_NET_BIND_SERVICE
+#   AmbientCapabilities=CAP_NET_BIND_SERVICE
+#
+# WRITABLE PATHS. ProtectSystem=strict leaves only the two directories in
+# ReadWritePaths writable. A log_directory, iolog_dir, relay_cache_directory or
+# event logfile configured anywhere else needs its own drop-in line:
+#
+#   [Service]
+#   ReadWritePaths=/srv/sudo-logs
+#
+# ZONED ADDRESSES. A link-local address with a zone (fe80::1%eth0) is resolved
+# over netlink, which RestrictAddressFamilies below does not allow. To use one,
+# add "RestrictAddressFamilies=AF_NETLINK" in a drop-in; it extends the list.
 [Unit]
 Description=sudo I/O Log Server
 Documentation=man:sudosrv(8)
@@ -26,14 +45,43 @@ RestartSec=5s
 TimeoutStartSec=30s
 TimeoutStopSec=30s
 
-# Security settings
+# Privileges: none. See PRIVILEGED PORTS above.
 NoNewPrivileges=yes
+CapabilityBoundingSet=
+
+# Nothing this service creates is accessible to "other". Group bits pass
+# through, so that a group-readable iolog_mode (e.g. 0640) keeps working: the
+# daemon creates session files with the configured mode and the umask applies to
+# it.
+UMask=0027
+
+# Filesystem and devices
 PrivateTmp=yes
+PrivateDevices=yes
 ProtectSystem=strict
 ProtectHome=yes
 ReadWritePaths=/var/log/sudosrv /var/spool/sudosrv-cache
-CapabilityBoundingSet=CAP_NET_BIND_SERVICE
-AmbientCapabilities=CAP_NET_BIND_SERVICE
+
+# Kernel and host
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+
+# Process. AF_UNIX is needed for syslog (/dev/log). A blocked system call fails
+# with EPERM rather than killing the daemon and its open sessions.
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallFilter=~@privileged @resources
+SystemCallErrorNumber=EPERM
 
 # Resource limits
 LimitNOFILE=65536

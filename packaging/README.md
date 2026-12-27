@@ -84,6 +84,26 @@ joins the default sequence at compat 14, and its input file must exist before
 `dpkg-buildpackage` starts, since `dh` decides which commands to skip before
 `debian/rules` ever runs.
 
+## The service sandbox
+
+`systemd/sudosrv.service` runs the daemon with no capabilities, a read-only file
+system apart from `/var/log/sudosrv` and `/var/spool/sudosrv-cache`, only IPv4,
+IPv6 and UNIX sockets, and a system call filter. Settings that need more go in a
+drop-in (`systemctl edit sudosrv.service`), never in the shipped unit:
+
+| Configuration | Drop-in lines under `[Service]` |
+|---|---|
+| Listen on a port below 1024 | `CapabilityBoundingSet=CAP_NET_BIND_SERVICE` and `AmbientCapabilities=CAP_NET_BIND_SERVICE` |
+| Write logs, the relay cache or the event logfile elsewhere | `ReadWritePaths=/that/directory` |
+| A zoned link-local address (`fe80::1%eth0`) | `RestrictAddressFamilies=AF_NETLINK` |
+
+Upgrading from a unit that granted `CAP_NET_BIND_SERVICE`: a configuration that
+listens below 1024 fails to bind until the first drop-in above is added. The
+default ports are unaffected.
+
+The unit sets `UMask=0027`: nothing the daemon creates is open to "other", and a
+group-readable `iolog_mode` such as `0640` still takes effect.
+
 ## Verification
 
 Recipes that parse prove nothing. The standard is that a package manager has
