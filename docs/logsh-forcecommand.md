@@ -385,6 +385,9 @@ and signals are preserved. What does differ, and is worth knowing:
 - **Read-ahead.** Input is read before the program asks for it. In a loop such as
   `while read h; do su - user -c ...; done < hosts`, redirect the command's
   stdin from `/dev/null`.
+- **A reader that goes away.** The program gets a broken pipe, as it would
+  without logsh. If it carries on regardless for 5 seconds the session is hung
+  up (see the deployment guide).
 - **Background processes.** The session lasts until everything holding its output
   has closed it, as it does for an `ssh` client. Input is no longer forwarded
   once the command itself has exited.

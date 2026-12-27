@@ -495,6 +495,8 @@ type Recorder struct {
 	elapsed time.Duration
 
 	logID string
+	// info describes the session, for the alerts raised against it.
+	info []*pb.InfoMessage
 }
 
 // StartRecorder opens a sink for the session and delivers its AcceptMessage.
@@ -522,7 +524,24 @@ func StartRecorder(ctx context.Context, cfg *Config, meta SessionMeta) (*Recorde
 		return nil, err
 	}
 
-	return &Recorder{sink: sink, cfg: cfg, start: now, last: now, logID: logID}, nil
+	return &Recorder{sink: sink, cfg: cfg, start: now, last: now, logID: logID,
+		info: accept.GetAcceptMsg().GetInfoMsgs()}, nil
+}
+
+// Alert records that something happened to the session itself, as opposed to
+// something it did. Like every event, it is dropped once the exit is recorded.
+func (r *Recorder) Alert(reason string) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.sent {
+		return nil
+	}
+	// An alert has no delay: it takes no part in the elapsed clock.
+	return r.sink.Send(&pb.ClientMessage{Type: &pb.ClientMessage_AlertMsg{AlertMsg: &pb.AlertMessage{
+		AlertTime: timeSpec(time.Now()),
+		Reason:    reason,
+		InfoMsgs:  r.info,
+	}}})
 }
 
 // LogID is the server-assigned identifier for this session.

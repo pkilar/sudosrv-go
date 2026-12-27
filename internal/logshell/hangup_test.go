@@ -243,6 +243,7 @@ func (s *hangupSession) wantExit(code int) {
 
 type journalled struct {
 	output string
+	alerts []string
 	exit   *pb.ExitMessage
 }
 
@@ -278,6 +279,16 @@ func readSpool(t *testing.T, dir string) journalled {
 		}
 		output.Write(msg.GetTtyoutBuf().GetData())
 		output.Write(msg.GetStdoutBuf().GetData())
+		output.Write(msg.GetStderrBuf().GetData())
+		if alert := msg.GetAlertMsg(); alert != nil {
+			if j.exit != nil {
+				t.Error("alert recorded after the exit")
+			}
+			if alert.GetAlertTime() == nil || len(alert.GetInfoMsgs()) == 0 {
+				t.Errorf("alert %q lacks its time or the session it belongs to", alert.GetReason())
+			}
+			j.alerts = append(j.alerts, alert.GetReason())
+		}
 		if exit := msg.GetExitMsg(); exit != nil {
 			j.exit = exit
 		}
@@ -528,7 +539,12 @@ wait; sleep 60`
 			}
 			s.signal(syscall.SIGTERM)
 			s.wantExit(128 + int(syscall.SIGTERM))
-			wantRecorded(t, readSpool(t, s.journal).output, "line-0-")
+			j := readSpool(t, s.journal)
+			wantRecorded(t, j.output, "line-0-")
+			// Giving up on the user is not a failure of their output.
+			if len(j.alerts) != 0 {
+				t.Errorf("alerts = %q, want none", j.alerts)
+			}
 		})
 	}
 }

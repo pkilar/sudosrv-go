@@ -306,7 +306,7 @@ func runRecorded(ctx context.Context, spec RunSpec, tio TerminalIO, metadataNest
 	defer finished()
 
 	relayInput(stoppableReader{src: input, stop: stopR}, pty.Master, rec)
-	relayOutput(pty.Master, tio.Out, rec)
+	relayOutput(pty.Master, tio.Out, rec, func(err error) { outputLost(hung, rec, "terminal output", err) })
 	// The transcript has ended, whether or not the shell has.
 	beacon.close()
 
@@ -463,27 +463,28 @@ func relayInput(from io.Reader, to io.Writer, rec *Recorder) {
 // session termination: it returns when the master reports EOF or EIO, which is
 // what the kernel gives once the shell has exited and released the slave.
 //
-// A terminal that can no longer be written to -- it hung up, or the session was
-// hung up and gave up on it -- ends the writing, not the reading: what the
-// shell still produces belongs in the record.
+// Each chunk is recorded FIRST, then written to the user: a write can block for
+// ever or fail, and what the shell produced must be in the record either way.
+// The recorder only queues (see bufferedSink), so this costs no round trip.
 //
-// The user's terminal is written FIRST, then the recorder. That ordering is
-// chosen for interactivity -- the recorder currently writes to the network
-// synchronously, so recording first would put a round trip between the shell
-// producing a character and the user seeing it. M3 moves the recorder behind a
-// buffered writer, after which the ordering stops mattering.
-func relayOutput(from *os.File, to io.Writer, rec *Recorder) {
+// A terminal that can no longer be written to ends the writing, not the
+// reading: what the shell still produces belongs in the record. lost, when not
+// nil, is told about a failure that was not logsh's own doing.
+func relayOutput(from *os.File, to io.Writer, rec *Recorder, lost func(error)) {
 	buf := make([]byte, relayBufSize)
 	for {
 		n, err := from.Read(buf)
 		if n > 0 {
+			if rec != nil {
+				_ = rec.TTYOut(buf[:n])
+			}
 			if to != nil {
 				if _, werr := to.Write(buf[:n]); werr != nil {
 					to = nil
+					if lost != nil && !gaveUp(werr) {
+						lost(werr)
+					}
 				}
-			}
-			if rec != nil {
-				_ = rec.TTYOut(buf[:n])
 			}
 		}
 		if err != nil {

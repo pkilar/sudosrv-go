@@ -257,7 +257,7 @@ func TestWiringStreamsDoesNotConsumeInput(t *testing.T) {
 		closeAll(wired.child)
 		closeAll(wired.drains)
 		var err error
-		wired, err = spec.wireStreams(exec.Command("/bin/true"), &Recorder{}, spec.capturedStreams())
+		wired, err = spec.wireStreams(exec.Command("/bin/true"), &Recorder{}, spec.capturedStreams(), nil)
 		if err != nil {
 			t.Fatal(err)
 		}

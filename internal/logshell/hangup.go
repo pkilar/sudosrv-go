@@ -43,7 +43,14 @@ type hangup struct {
 	began   chan struct{} // closed once sig is set
 	quit    chan struct{}
 	sig     syscall.Signal
+	start   sync.Once
 	wg      sync.WaitGroup
+
+	// closed is closed once a consumer of the output has gone, after lingering
+	// says what to do if the session outlives it.
+	closed    chan struct{}
+	lingering func()
+	closeOnce sync.Once
 }
 
 // watchHangup starts holding the hangup signals. close releases them.
@@ -52,19 +59,37 @@ func watchHangup() *hangup {
 		signals: make(chan os.Signal, 1),
 		began:   make(chan struct{}),
 		quit:    make(chan struct{}),
+		closed:  make(chan struct{}),
 	}
 	signal.Notify(h.signals, interruptibleSignals...)
 	h.wg.Go(func() {
 		select {
 		case s := <-h.signals:
 			if sig, ok := s.(syscall.Signal); ok {
-				h.sig = sig
-				close(h.began)
+				h.begin(sig)
 			}
 		case <-h.quit:
 		}
 	})
 	return h
+}
+
+// begin starts the hangup, as if sig had arrived. Only the first call counts.
+func (h *hangup) begin(sig syscall.Signal) {
+	h.start.Do(func() {
+		h.sig = sig
+		close(h.began)
+	})
+}
+
+// outputClosed notes that a consumer of the session's output has stopped
+// reading. A command normally dies of that; lingering is called, under
+// supervise, if the session is still there when its grace is up.
+func (h *hangup) outputClosed(lingering func()) {
+	h.closeOnce.Do(func() {
+		h.lingering = lingering
+		close(h.closed)
+	})
 }
 
 func (h *hangup) close() {
@@ -110,10 +135,19 @@ func (h *hangup) supervise(steps hangupSteps) (finished func()) {
 	done := make(chan struct{})
 	var wg sync.WaitGroup
 	wg.Go(func() {
-		select {
-		case <-h.began:
-		case <-done:
-			return
+		closed := h.closed
+		var lingered <-chan time.Time
+		for waiting := true; waiting; {
+			select {
+			case <-h.began:
+				waiting = false
+			case <-done:
+				return
+			case <-closed:
+				closed, lingered = nil, time.After(hangupGrace)
+			case <-lingered:
+				h.lingering()
+			}
 		}
 		expiryAuditf(syslog.LOG_NOTICE, "session_hangup signal=%s: ending the recorded session", signalName(h.sig))
 		steps.deliver(h.sig)

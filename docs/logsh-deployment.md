@@ -417,6 +417,21 @@ while logsh is still connecting to the log server starts no shell. Each hangup i
 noted in syslog as `session_hangup`, and each forced kill as
 `session_hangup_killed`.
 
+#### When the user's output fails
+
+Output is recorded before it is written to the user, and a write that fails does
+not stop the recording. It does end the session: logsh hangs it up as above,
+records an alert saying which stream failed, notes `session_output_lost` in
+syslog and exits 129. A shell nobody can see is not left running.
+
+One case is left to the command first. In a session without a terminal, a
+consumer that stops reading (`ssh host yes | head -1`) gives the command a
+broken pipe, as it would without logsh, after what it had already written is
+recorded. Only if it is still running 5 seconds later is the session hung up.
+
+Closing standard output (`>&-`) is not a failure: the Go runtime puts
+`/dev/null` in its place, and the record is complete.
+
 `SIGKILL` and `SIGSTOP` cannot be handled. The recorded user owns the recorder
 process and can send either; the journal is then left as `*.journal`.
 

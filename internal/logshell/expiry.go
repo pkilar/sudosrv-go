@@ -424,7 +424,7 @@ func RunUnrecorded(spec RunSpec) (Outcome, error) {
 		stopWinch := watchWindowSize(spec.Std.In, inner, nil)
 		defer stopWinch()
 		relayInput(input, inner.Master, nil)
-		relayOutput(inner.Master, output, nil)
+		relayOutput(inner.Master, output, nil, nil)
 	} else {
 		stopSignals := forwardSignals(running)
 		defer stopSignals()

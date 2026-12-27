@@ -231,7 +231,7 @@ func runPassthrough(ctx context.Context, spec RunSpec, nesting Nesting, capture 
 		cmd = exec.Command(spec.ShellPath) // #nosec G204 -- see .golangci.yml; allowlisted by ResolveShell
 		cmd.Args = argv
 		cmd.Env = spec.childEnv(WithSessionEnv(PrepareEnv(os.Environ(), spec.EnvShell), spec.CmdLog.SessionID()))
-		pipes, wireErr = spec.wireStreams(cmd, rec, capture)
+		pipes, wireErr = spec.wireStreams(cmd, rec, capture, hung)
 		beacon.cover(pipes.input, pipes.output)
 		return cmd
 	}
@@ -315,7 +315,7 @@ type streamPipes struct {
 
 // wireStreams connects the child's three streams, teeing the ones being
 // recorded. Nothing is copied until the caller runs the returned copiers.
-func (spec RunSpec) wireStreams(cmd *exec.Cmd, rec *Recorder, capture streamCapture) (streamPipes, error) {
+func (spec RunSpec) wireStreams(cmd *exec.Cmd, rec *Recorder, capture streamCapture, hung *hangup) (streamPipes, error) {
 	var pipes streamPipes
 
 	// Pass-through is the default and the fast path: handing os/exec the real
@@ -343,7 +343,9 @@ func (spec RunSpec) wireStreams(cmd *exec.Cmd, rec *Recorder, capture streamCapt
 		input := stoppableReader{src: spec.Std.In, stop: stopR}
 		pipes.copiers = append(pipes.copiers, func() {
 			defer func() { _ = pw.Close() }()
-			copyRecording(pw, input, func(b []byte) { _ = rec.Stream("stdin", b) })
+			// A write fails when the command closes its input, which is its
+			// right; nothing more can reach it.
+			_ = copyRecording(pw, input, func(b []byte) { _ = rec.Stream("stdin", b) })
 		})
 	}
 	if capture.stdout {
@@ -361,7 +363,7 @@ func (spec RunSpec) wireStreams(cmd *exec.Cmd, rec *Recorder, capture streamCapt
 		}
 		pipes.copiers = append(pipes.copiers, func() {
 			defer func() { _ = pr.Close() }()
-			copyRecording(output, pr, func(b []byte) { _ = rec.Stream("stdout", b) })
+			relayStream(output, pr, hung, rec, "stdout")
 		})
 	}
 	if capture.stderr {
@@ -379,7 +381,7 @@ func (spec RunSpec) wireStreams(cmd *exec.Cmd, rec *Recorder, capture streamCapt
 		}
 		pipes.copiers = append(pipes.copiers, func() {
 			defer func() { _ = pr.Close() }()
-			copyRecording(output, pr, func(b []byte) { _ = rec.Stream("stderr", b) })
+			relayStream(output, pr, hung, rec, "stderr")
 		})
 	}
 	return pipes, nil
@@ -396,18 +398,21 @@ func closeAll(fs []*os.File) {
 // Recording comes first. The write can fail after delivering part of the chunk
 // -- the reader went away, or the session ended and interrupted it -- and what
 // was delivered must not be missing from the record.
-func copyRecording(dst io.Writer, src io.Reader, record func([]byte)) {
+//
+// It returns the error of a failed write, and nil when src ended or could not
+// be read.
+func copyRecording(dst io.Writer, src io.Reader, record func([]byte)) error {
 	buf := make([]byte, relayBufSize)
 	for {
 		n, err := src.Read(buf)
 		if n > 0 {
 			record(buf[:n])
 			if _, werr := dst.Write(buf[:n]); werr != nil {
-				return
+				return werr
 			}
 		}
 		if err != nil {
-			return
+			return nil
 		}
 	}
 }
@@ -436,7 +441,8 @@ func StartEventRecorder(ctx context.Context, cfg *Config, meta SessionMeta, expe
 		_ = sink.Close()
 		return nil, err
 	}
-	return &Recorder{sink: sink, cfg: cfg, start: now, last: now, logID: logID}, nil
+	return &Recorder{sink: sink, cfg: cfg, start: now, last: now, logID: logID,
+		info: accept.GetAcceptMsg().GetInfoMsgs()}, nil
 }
 
 // Stream records a buffer on one of the non-tty streams.
