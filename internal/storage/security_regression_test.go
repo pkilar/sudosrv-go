@@ -612,6 +612,10 @@ func TestSequenceAllocationWaitsForFileLock(t *testing.T) {
 		t.Fatalf("allocated while another holder had the seq lock (err=%v)", err)
 	case <-time.After(100 * time.Millisecond):
 	}
+	// The holder writes its number before it lets go, as an allocator does.
+	if _, err := f.WriteString("000007\n"); err != nil {
+		t.Fatal(err)
+	}
 	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_UN); err != nil {
 		t.Fatal(err)
 	}
@@ -633,7 +637,7 @@ func TestSequenceExhaustionFailsInsteadOfWrapping(t *testing.T) {
 		name, content, wantErr string
 	}{
 		{"last value used", "ZZZZZZ\n", "sequence space exhausted"},
-		{"beyond six digits", "1000000\n", "sequence space exhausted"},
+		{"beyond six digits", "1000000\n", "unrecognized sequence file content"},
 		{"unreadable content", "??\n", "unrecognized sequence file content"},
 	}
 	for _, tc := range tests {

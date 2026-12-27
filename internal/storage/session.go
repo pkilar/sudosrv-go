@@ -821,6 +821,11 @@ const mkdtempSuffixLen = 6
 // TMP_MAX loop inside libc's mkdtemp().
 const mkdtempAttempts = 64
 
+// isMkdtempPath reports whether createSessionDir replaces the end of path.
+func isMkdtempPath(path string) bool {
+	return strings.HasSuffix(filepath.Base(path), strings.Repeat("X", mkdtempSuffixLen))
+}
+
 // createSessionDir creates the session directory and returns the path actually
 // created, which is not necessarily the path passed in.
 //
@@ -842,7 +847,7 @@ const mkdtempAttempts = 64
 // "run-XXXXXXXX" keeps "run-XX" literally and randomizes the last six.
 func createSessionDir(path string, perm os.FileMode) (string, error) {
 	base := filepath.Base(path)
-	if !strings.HasSuffix(base, strings.Repeat("X", mkdtempSuffixLen)) {
+	if !isMkdtempPath(path) {
 		if err := os.MkdirAll(path, perm); err != nil {
 			return "", err
 		}
@@ -908,21 +913,44 @@ func usesUUIDHierarchy(cfg *config.LocalStorageConfig) bool {
 // makeSessionDir creates the directory of a NEW session and returns the path
 // that was actually created, which is what log_id must name.
 //
-// The two layouts differ deliberately. A templated path may name a directory
-// that already exists, and is then re-used as C does (IOLOG-049). A UUID-layout
-// leaf is this server's own name for exactly one session, so finding it already
-// there means two sessions are about to share it, and the new one is refused.
+// A UUID-layout leaf, and the leaf of a template that asks for a directory per
+// session (config.UniqueSessionDirs), is created exclusively: finding it there
+// means another session has it. A UUID is then refused; a template takes its
+// next %{seq} or a new %{rand}. Any other templated path may name a directory
+// that already exists, and is re-used as C does (IOLOG-049).
 func makeSessionDir(sessionUUID uuid.UUID, cfg *config.LocalStorageConfig, acceptMsg *pb.AcceptMessage) (string, error) {
-	path, err := buildSessionPath(sessionUUID, cfg, acceptMsg)
-	if err != nil {
-		return "", fmt.Errorf("failed to build session path: %w", err)
-	}
 	perm := os.FileMode(cfg.EffectiveDirMode())
-	if usesUUIDHierarchy(cfg) {
-		return createUUIDSessionDir(path, perm)
+	for range newSessionDirAttempts {
+		path, err := buildSessionPath(sessionUUID, cfg, acceptMsg)
+		if err != nil {
+			return "", fmt.Errorf("failed to build session path: %w", err)
+		}
+		switch {
+		case usesUUIDHierarchy(cfg):
+			return createUUIDSessionDir(path, perm)
+		case !cfg.UniqueSessionDirs() || isMkdtempPath(path):
+			return createSessionDir(path, perm)
+		}
+		if err := os.MkdirAll(filepath.Dir(path), perm); err != nil {
+			return "", err
+		}
+		err = os.Mkdir(path, perm)
+		if err == nil {
+			return path, nil
+		}
+		if !errors.Is(err, fs.ErrExist) {
+			return "", err
+		}
+		slog.Warn("Session directory is taken, drawing another", "path", eventlog.EscapeInvalidUTF8(path))
 	}
-	return createSessionDir(path, perm)
+	return "", fmt.Errorf("no unused session directory after %d attempts; check the seq file in %s",
+		newSessionDirAttempts, cfg.LogDirectory)
 }
+
+// newSessionDirAttempts bounds the search for an unused templated directory.
+// Each attempt at a %{seq} template advances the counter, so a counter that has
+// fallen behind the sessions on disk catches up over a few refused sessions.
+const newSessionDirAttempts = 1000
 
 // createUUIDSessionDir exclusively creates the leaf of the UUID layout.
 //
@@ -985,9 +1013,14 @@ func buildSessionPath(sessionUUID uuid.UUID, cfg *config.LocalStorageConfig, acc
 	}
 
 	// Get values for dynamic escapes
-	seq, err := getNextSeq(cfg.LogDirectory, cfg)
-	if err != nil {
-		return "", err
+	// A number is drawn only for a template that names one, so that a damaged
+	// seq file stops no other.
+	var seq string
+	if config.UsesIologEscape(cfg.IologDir, "seq") || config.UsesIologEscape(cfg.IologFile, "seq") {
+		var err error
+		if seq, err = getNextSeq(cfg.LogDirectory, cfg); err != nil {
+			return "", err
+		}
 	}
 	randStr, err := randomAlphanumericString(6)
 	if err != nil {
@@ -1134,7 +1167,7 @@ func getNextSeq(baseDir string, cfg *config.LocalStorageConfig) (_ string, retEr
 		return "", fmt.Errorf("could not create base directory %s: %w", baseDir, err)
 	}
 
-	f, err := os.OpenFile(seqFile, os.O_RDWR|os.O_CREATE, os.FileMode(cfg.EffectiveFileMode()))
+	f, created, err := openSeqFile(seqFile, os.FileMode(cfg.EffectiveFileMode()))
 	if err != nil {
 		return "", fmt.Errorf("could not open sequence file %s: %w", seqFile, err)
 	}
@@ -1143,24 +1176,41 @@ func getNextSeq(baseDir string, cfg *config.LocalStorageConfig) (_ string, retEr
 	// run LOCK_UN first under LIFO ordering, which is harmless today but a
 	// footgun if the close path is ever wrapped or replaced.)
 	defer func() { retErr = errors.Join(retErr, f.Close()) }()
+	// A file this call created and could not fill must not stay behind: empty,
+	// it would stop every numbered session to come. Registered after the Close
+	// so that it runs first, with the lock still held.
+	unfilled := created
+	defer func() {
+		if retErr != nil && unfilled {
+			retErr = errors.Join(retErr, os.Remove(seqFile))
+		}
+	}()
 
 	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX); err != nil {
 		return "", fmt.Errorf("could not lock sequence file: %w", err)
 	}
 
-	// Get file info to check size
-	stat, err := f.Stat()
+	info, err := f.Stat()
 	if err != nil {
 		return "", fmt.Errorf("could not stat sequence file: %w", err)
 	}
+	if !info.Mode().IsRegular() {
+		return "", fmt.Errorf("sequence file %s is not a regular file", seqFile)
+	}
+	// One byte more than the format allows, to tell a longer file.
+	content, err := io.ReadAll(io.LimitReader(f, seqFileLen+1))
+	if err != nil {
+		return "", fmt.Errorf("could not read sequence file: %w", err)
+	}
+
+	// Only the file this call created may be empty. An existing empty one has
+	// lost its counter.
+	// Another process may have locked and filled it first.
+	unfilled = unfilled && len(content) == 0
 
 	var currentSeq uint32
-	if size := stat.Size(); size > 0 {
-		raw := make([]byte, size)
-		if _, err := f.ReadAt(raw, 0); err != nil && err != io.EOF {
-			return "", fmt.Errorf("could not read sequence file: %w", err)
-		}
-		currentSeq, err = parseSeqFile(raw)
+	if len(content) > 0 || !created {
+		currentSeq, err = parseSeqFile(content)
 		if err != nil {
 			return "", fmt.Errorf("could not parse sequence file %s: %w", seqFile, err)
 		}
@@ -1212,22 +1262,50 @@ func getNextSeq(baseDir string, cfg *config.LocalStorageConfig) (_ string, retEr
 	return fmt.Sprintf("%c%c/%c%c/%c%c", raw[0], raw[1], raw[2], raw[3], raw[4], raw[5]), nil
 }
 
-// parseSeqFile decodes the on-disk sequence counter. The canonical format
-// (matching C sudo's iolog_nextid) is ASCII base36 text, optionally followed by
-// a newline/NUL. Older Go servers wrote a 4-byte big-endian uint32, so we fall
-// back to that when the bytes are not valid base36 text — this migrates the
-// counter in place on the next write instead of resetting it (a reset could
-// collide new sessions with existing on-disk session directories).
+// openSeqFile opens the sequence file for update, creating it if there is none,
+// and reports whether it did. A symlink in its place is refused, as C's
+// O_NOFOLLOW does (lib/iolog/iolog_nextid.c).
+func openSeqFile(path string, perm os.FileMode) (*os.File, bool, error) {
+	// O_NONBLOCK so that a FIFO in its place cannot block the open.
+	const flags = os.O_RDWR | syscall.O_NOFOLLOW | syscall.O_NONBLOCK
+	f, err := os.OpenFile(path, flags|os.O_CREATE|os.O_EXCL, perm)
+	if err == nil {
+		return f, true, nil
+	}
+	if !errors.Is(err, fs.ErrExist) {
+		return nil, false, err
+	}
+	f, err = os.OpenFile(path, flags, 0)
+	return f, false, err
+}
+
+// seqFileLen is the length of the sequence file C writes: six base36 digits and
+// a newline.
+const seqFileLen = 7
+
+// parseSeqFile decodes the on-disk sequence counter: six base36 digits, as C's
+// iolog_nextid writes them, with the newline it also accepts the absence of.
+// Older releases of this server wrote a 4-byte big-endian number instead, which
+// for any counter they reached starts with a zero byte; it is migrated by the
+// next write.
+//
+// Anything else is an error. C starts again from zero there, and so would give
+// new sessions the directories of old ones.
 func parseSeqFile(raw []byte) (uint32, error) {
-	if s := strings.Trim(string(raw), "\x00\n\r \t"); s != "" {
-		if v, err := strconv.ParseUint(s, 36, 32); err == nil {
+	if len(raw) == 4 && raw[0] == 0 {
+		// Never zero: those releases wrote a number only after counting it.
+		if v := binary.BigEndian.Uint32(raw); v != 0 {
+			return v, nil
+		}
+	}
+	digits := strings.TrimSuffix(string(raw), "\n")
+	if len(digits) == seqFileLen-1 {
+		if v, err := strconv.ParseUint(digits, 36, 32); err == nil {
 			return uint32(v), nil
 		}
 	}
-	if len(raw) >= 4 {
-		return binary.BigEndian.Uint32(raw[:4]), nil
-	}
-	return 0, fmt.Errorf("unrecognized sequence file content (%d bytes)", len(raw))
+	return 0, fmt.Errorf("unrecognized sequence file content (%d bytes read), want six base36 digits; "+
+		"write the last number used, or remove the file to count from the start", len(raw))
 }
 
 // formatSeqFile renders the sequence counter in C sudo's on-disk format: six

@@ -866,7 +866,7 @@
    "status": "PARTIAL",
    "severity": "low",
    "go_source": "internal/storage/session.go:753-874",
-   "notes": "Downgraded: C's OWN default iolog_dir is _PATH_SUDO_IO_LOGDIR with no escapes (logsrvd_conf.c:1696), so at C's default the seq file sits in exactly the place Go puts it - the divergence onl…"
+   "notes": "Downgraded: C's OWN default iolog_dir is _PATH_SUDO_IO_LOGDIR with no escapes (logsrvd_conf.c:1696), so at C's default the seq file sits in exactly the place Go puts it - the divergence onl… An empty (not newly created), short, overlong or otherwise malformed seq file is an error here and stops %{seq} sessions; C counts from zero again."
   },
   {
    "id": "IOLOG-011",
@@ -884,10 +884,10 @@
   },
   {
    "id": "IOLOG-013",
-   "status": "DIVERGENT",
+   "status": "INTENTIONAL",
    "severity": "informational",
    "go_source": "internal/storage/session.go:624",
-   "notes": "Downgraded to informational: the shipped default iolog_file is '%{seq}' (config.go:170), so the normal path uses the value it allocates. For a %{seq}-free template the only artifact is a 's…"
+   "notes": "A number is drawn only for a template that holds %{seq}. Unlike C, a session whose numbered directory already exists draws the next number instead of sharing it."
   },
   {
    "id": "IOLOG-014",
@@ -1136,10 +1136,10 @@
   },
   {
    "id": "IOLOG-049",
-   "status": "MATCH",
-   "severity": "none",
+   "status": "INTENTIONAL",
+   "severity": "low",
    "go_source": "internal/storage/session.go",
-   "notes": ""
+   "notes": "As C for a template with nothing unique. With %{seq}, %{rand} or an XXXXXX suffix the session's directory is created exclusively, and an existing one is skipped rather than truncated into."
   },
   {
    "id": "IOLOG-050",

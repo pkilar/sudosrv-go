@@ -548,6 +548,21 @@ For `iolog_dir` and `iolog_file`:
 | Time | `%{year}`, `%{month}`, `%{day}`, `%{hour}`, `%{minute}`, `%{second}`, `%{epoch}` |
 | Generated | `%{seq}`, `%{rand}`, `%{LIVEDIR}`, `%%` |
 
+### Numbered and Random Session Directories
+
+A template with `%{seq}`, `%{rand}` or a trailing `XXXXXX` gives every session
+a new directory. If the directory it names already exists, the server takes the
+next number (or a new random value) instead of writing into it, and logs a
+warning. After 1000 taken directories the session is refused; the counter keeps
+its place, so later sessions carry on from there.
+
+The counter is the file `seq` in `log_directory`: six base-36 digits and a
+newline, as `sudo_logsrvd` writes it. A file that holds anything else, an empty
+one included, is not read as zero: sessions that need a number are refused until
+you write the last number used into it, or remove it to count from the start.
+The 4-byte binary file of early releases is converted. The server does not
+follow a symlink named `seq`.
+
 ### Default Session Layout
 
 When `iolog_dir` or `iolog_file` is unset, each session is stored in

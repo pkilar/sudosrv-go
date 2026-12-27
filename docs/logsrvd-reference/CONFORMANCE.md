@@ -11,17 +11,17 @@
 | [Daemon Architecture & Connection Lifecycle](01-architecture.md) | 45 | 14 | 2 | 16 | 5 | 6 | 2 |
 | [Wire Protocol & Message State Machine](02-protocol.md) | 54 | 27 | 1 | 17 | 6 | 1 | 2 |
 | [Configuration Surface & Defaults](03-configuration.md) | 69 | 16 | 17 | 10 | 8 | 13 | 5 |
-| [Local I/O Log Storage Format](04-local-storage.md) | 51 | 25 | 3 | 12 | 9 | 2 | 0 |
+| [Local I/O Log Storage Format](04-local-storage.md) | 51 | 24 | 5 | 12 | 8 | 2 | 0 |
 | [Relay Mode & Store-and-Forward](05-relay.md) | 54 | 25 | 9 | 8 | 6 | 1 | 5 |
 | [TLS, Authentication & Security Posture](06-tls-and-security.md) | 41 | 12 | 2 | 15 | 3 | 8 | 1 |
 | [Producer-Side Recording & Timing](07-producer.md) | 8 | 7 | 0 | 0 | 1 | 0 | 0 |
-| **Total** | **322** | **126** | **34** | **78** | **38** | **31** | **15** |
+| **Total** | **322** | **125** | **36** | **78** | **37** | **31** | **15** |
 
-Severity of the 181 requirements that are not `MATCH`/`NA`:
+Severity of the 182 requirements that are not `MATCH`/`NA`:
 
 | breaking | high | medium | low | informational |
 |--:|--:|--:|--:|--:|
-| 0 | 0 | 0 | 144 | 37 |
+| 0 | 0 | 0 | 145 | 37 |
 
 ## Priority findings
 
@@ -238,7 +238,7 @@ Spec: [`04-local-storage.md`](04-local-storage.md)
 | `IOLOG-010` | The `seq` file is a 7-byte, zero-padded, uppercase base-36… | PARTIAL | low | `internal/storage/session.go:753-874` | Downgraded: C's OWN default iolog_dir is _PATH_SUDO_IO_LOGDIR with no escapes (logsrvd_conf.c:1696), so at C's default the seq file sits in exactly the place Go puts it - the divergence onl… |
 | `IOLOG-011` | The `seq` file is serialised with a blocking POSIX record l… | DIVERGENT | low | `internal/storage/session.go:776` | A concurrently running sudo_logsrvd or sudoers plugin on the same iolog_dir is not excluded, so both can read the same counter value. Requires the same mixed-implementation shared tree as I… |
 | `IOLOG-012` | `%{seq}` expands to a three-level `XX/XX/XX` hierarchy | MATCH | none | `internal/storage/session.go:833-841` | — |
-| `IOLOG-013` | A sequence number is allocated at most once per session, la… | DIVERGENT | informational | `internal/storage/session.go:624` | Downgraded to informational: the shipped default iolog_file is '%{seq}' (config.go:170), so the normal path uses the value it allocates. For a %{seq}-free template the only artifact is a 's… |
+| `IOLOG-013` | A sequence number is allocated at most once per session, la… | INTENTIONAL | informational | `internal/storage/session.go:624` | A number is drawn only for a template that holds %{seq}. Unlike C, a session whose numbered directory already exists draws the next number instead of sharing it. |
 | `IOLOG-014` | Directory creation: parents plus final component, with owne… | PARTIAL | low | `internal/storage/session.go:354,414,762` | On a C-to-Go migration onto an existing tree, directories keep whatever mode/owner they had. If those are tighter than the daemon needs, later opens fail with EACCES where C would have sile… |
 | `IOLOG-015` | File and directory modes are derived from `iolog_mode` | DIVERGENT | low | `internal/config/config.go:108-109,168-174,228-245,355-370` | Default transcripts are group-readable (0640/0750) where C ships 0600/0700. Practically narrow because both run as root:root, so the delta is 'members of group root can read' - but it is a… |
 | `IOLOG-016` | Every created file and directory is chowned to `iolog_user`… | ABSENT | low | `internal/storage/session.go:1035,1052,1059,1090,766` | none in the default configuration - a root daemon produces root-owned files either way. This is correctly scored as a missing option (a deployment that wants the tree owned by a non-daemon… |
@@ -274,7 +274,7 @@ Spec: [`04-local-storage.md`](04-local-storage.md)
 | `IOLOG-046` | Compressed logs are resumed by rewriting prefixes through a… | INTENTIONAL | low | `internal/storage/session.go:1569-1572` | A sendlog- or relay-originated RestartMessage against a compressed tree gets 'Internal Server Error' and a dropped connection. Unreachable from the production client. |
 | `IOLOG-047` | Restart does not rewrite `log`/`log.json`, but does finaliz… | MATCH | none | `internal/storage/session.go:2067` | — |
 | `IOLOG-048` | An aborted session leaves its files in place, writable and… | MATCH | none | `internal/storage/session.go:1720-1765; internal/connection/…` | — |
-| `IOLOG-049` | Re-used session directories are truncated per-file, not cle… | MATCH | none | `internal/storage/session.go` | — |
+| `IOLOG-049` | Re-used session directories are truncated per-file, not cle… | INTENTIONAL | low | `internal/storage/session.go` | As C for a template with nothing unique. With %{seq}, %{rand} or an XXXXXX suffix the session's directory is created exclusively, and an existing one is skipped rather than truncated into. |
 | `IOLOG-050` | Sub-commands in a session reuse the parent's `iolog_path` a… | PARTIAL | low | `internal/storage/session.go:1317-1362` | The essential property holds - no second session directory, parent's log_id reused, nothing on disk relocated. An auditor must subtract timestamps by hand to place the sub-command in the re… |
 | `IOLOG-051` | Required AcceptMessage info keys, and the defaults applied… | MATCH | none | `internal/connection/handler.go:713-728; internal/storage/se…` | — |
 
