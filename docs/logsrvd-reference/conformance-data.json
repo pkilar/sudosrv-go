@@ -1808,10 +1808,10 @@
   },
   {
    "id": "RELAY-040",
-   "status": "MATCH",
-   "severity": "none",
-   "go_source": "internal/relay/session.go:256-373,281-289",
-   "notes": ""
+   "status": "INTENTIONAL",
+   "severity": "informational",
+   "go_source": "internal/relay/pool.go (maxDeliveries); internal/relay/session.go (run)",
+   "notes": "A finished session is relayed at once, and several concurrently, while fewer than eight deliveries are under way; beyond that its journal waits its turn. C starts a connection for every one. The bound keeps an outage or a backlog from opening a goroutine and a connection per session (TestOutageHoldsNoMoreThanThePoolOfGoroutines)."
   },
   {
    "id": "RELAY-041",
@@ -1831,22 +1831,22 @@
    "id": "RELAY-043",
    "status": "DIVERGENT",
    "severity": "low",
-   "go_source": "internal/relay/session.go:319-372",
-   "notes": "Failures C strands until the next daemon start are retried here, which is more delivery — but see RELAY-044: those in-process retries carry no backoff, so 'strictly better' is only true for…"
+   "go_source": "internal/relay/pool.go (try); internal/relay/delivery.go (attempt)",
+   "notes": "Failures C strands until the next daemon start are retried here, for journals found by startup recovery as well as new ones, each after the backoff of RELAY-044, which is more delivery."
   },
   {
    "id": "RELAY-044",
    "status": "MATCH",
    "severity": "none",
-   "go_source": "internal/relay/session.go run",
+   "go_source": "internal/relay/pool.go (try); internal/relay/delivery.go (backoff)",
    "notes": ""
   },
   {
    "id": "RELAY-045",
    "status": "DIVERGENT",
    "severity": "low",
-   "go_source": "internal/relay/session.go:724-780,256-373",
-   "notes": "Higher upstream concurrency after an outage than C would produce, capped at 5 for the recovery path; C's stall-until-some-other-event failure mode is absent."
+   "go_source": "internal/relay/pool.go (maxDeliveries)",
+   "notes": "Higher upstream concurrency after an outage than C would produce, capped at eight across completed sessions, abandoned ones and startup recovery; C's stall-until-some-other-event failure mode is absent."
   },
   {
    "id": "RELAY-046",
@@ -1873,7 +1873,7 @@
    "id": "RELAY-049",
    "status": "INTENTIONAL",
    "severity": "informational",
-   "go_source": "internal/relay/session.go (ErrUpstreamRejected, deadLetter, FlushOrphanedFile)",
+   "go_source": "internal/relay/session.go (ErrUpstreamRejected, deadLetter); internal/relay/delivery.go (deliver, attemptRecovered)",
    "notes": "This requirement documents a C behavior rather than a contract: a journal the upstream answers with an error stays in outgoing/ and is retried on every subsequent start, forever, with no poison-message or dead-letter handling. Deliberately NOT reproduced. An error or abort ServerMessage is a definitive refusal -- the upstream parsed the session and said no -- and is distinguished from a failure to be reached: the journal is renamed to *.rejected, which matches neither orphan-recovery glob, and the retry loop ends. That includes a refusal of an event-only session, read while waiting for the upstream to close. Transient failures still retry forever, which is the store-and-forward behavior operators expect. The one error that is not a refusal is 'server shutting down', which this project's server sends to an unfinished exchange at shutdown (C sends nothing); the journal is kept and retried. Guarded by TestRejectedOrphanIsParkedNotRetried and TestRefusedEventOnlyJournalIsParkedAsRejected."
   },
   {

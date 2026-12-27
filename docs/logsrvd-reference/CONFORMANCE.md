@@ -12,16 +12,16 @@
 | [Wire Protocol & Message State Machine](02-protocol.md) | 54 | 27 | 1 | 17 | 6 | 1 | 2 |
 | [Configuration Surface & Defaults](03-configuration.md) | 69 | 16 | 17 | 10 | 8 | 13 | 5 |
 | [Local I/O Log Storage Format](04-local-storage.md) | 51 | 24 | 5 | 12 | 8 | 2 | 0 |
-| [Relay Mode & Store-and-Forward](05-relay.md) | 54 | 25 | 9 | 8 | 6 | 1 | 5 |
+| [Relay Mode & Store-and-Forward](05-relay.md) | 54 | 24 | 10 | 8 | 6 | 1 | 5 |
 | [TLS, Authentication & Security Posture](06-tls-and-security.md) | 41 | 12 | 2 | 15 | 3 | 8 | 1 |
 | [Producer-Side Recording & Timing](07-producer.md) | 8 | 7 | 0 | 0 | 1 | 0 | 0 |
-| **Total** | **322** | **125** | **36** | **78** | **37** | **31** | **15** |
+| **Total** | **322** | **124** | **37** | **78** | **37** | **31** | **15** |
 
-Severity of the 182 requirements that are not `MATCH`/`NA`:
+Severity of the 183 requirements that are not `MATCH`/`NA`:
 
 | breaking | high | medium | low | informational |
 |--:|--:|--:|--:|--:|
-| 0 | 0 | 0 | 145 | 37 |
+| 0 | 0 | 0 | 145 | 38 |
 
 ## Priority findings
 
@@ -323,16 +323,16 @@ Spec: [`05-relay.md`](05-relay.md)
 | `RELAY-037` | Journal seek must land exactly on the resume point | INTENTIONAL | low | `internal/relay/restart.go:16-92; internal/relay/session.go:…` | Refuses a resume_point that is missing, malformed or past the elapsed time held, and an owned, missing, complete or unparseable journal. One inside the journal need not be a record boundary… |
 | `RELAY-038` | After a restart, journal writes overwrite from the seek pos… | INTENTIONAL | low | `internal/relay/session.go:283-345; internal/relay/restart.g…` | C's garbage-trailing-record wart cannot occur: a torn last record, or a tail of zero bytes (which would read as empty records), is truncated away before anything is appended. An empty or un… |
 | `RELAY-039` | `ExitMessage` finalizes the journal and moves it to `outgoi… | DIVERGENT | low | `internal/relay/session.go:411-430,256-373` | Operator-visible layout, plus a narrow race in which a restart against an already-exited, mid-flush session appends to an inode that retireCacheFile then removes, losing the appended record… |
-| `RELAY-040` | A finished `store_first` session relays immediately, not vi… | MATCH | none | `internal/relay/session.go:256-373,281-289` | — |
+| `RELAY-040` | A finished `store_first` session relays immediately, not vi… | INTENTIONAL | informational | `internal/relay/pool.go (maxDeliveries); internal/relay/sess…` | A finished session is relayed at once, and several concurrently, while fewer than eight deliveries are under way; beyond that its journal waits its turn. C starts a connection for every one… |
 | `RELAY-041` | Journal replay reads the journal as if it were a client soc… | PARTIAL | low | `internal/relay/session.go:901-956,1094-1120` | A cache file poisoned with an out-of-state record (see RELAY-030) is forwarded to the upstream and rejected there rather than being caught locally, converting a local parse failure into a p… |
 | `RELAY-042` | A successful replay unlinks the journal and pumps the queue | INTENTIONAL | low | `internal/relay/session.go (flushFile retirement switch, dea…` | A journal is removed only after it parsed to its end and the upstream's final commit_point arrived (I/O), or the upstream took the whole of it and closed without an error (event-only, which… |
-| `RELAY-043` | Journals are re-queued only from the `CONNECTING` state | DIVERGENT | low | `internal/relay/session.go:319-372` | Failures C strands until the next daemon start are retried here, which is more delivery — but see RELAY-044: those in-process retries carry no backoff, so 'strictly better' is only true for… |
-| `RELAY-044` | Retry uses a fixed interval, with no backoff, jitter or att… | MATCH | none | `internal/relay/session.go run` | — |
-| `RELAY-045` | The outgoing queue drains one journal at a time | DIVERGENT | low | `internal/relay/session.go:724-780,256-373` | Higher upstream concurrency after an outage than C would produce, capped at 5 for the recovery path; C's stall-until-some-other-event failure mode is absent. |
+| `RELAY-043` | Journals are re-queued only from the `CONNECTING` state | DIVERGENT | low | `internal/relay/pool.go (try); internal/relay/delivery.go (a…` | Failures C strands until the next daemon start are retried here, for journals found by startup recovery as well as new ones, each after the backoff of RELAY-044, which is more delivery. |
+| `RELAY-044` | Retry uses a fixed interval, with no backoff, jitter or att… | MATCH | none | `internal/relay/pool.go (try); internal/relay/delivery.go (b…` | — |
+| `RELAY-045` | The outgoing queue drains one journal at a time | DIVERGENT | low | `internal/relay/pool.go (maxDeliveries)` | Higher upstream concurrency after an outage than C would produce, capped at eight across completed sessions, abandoned ones and startup recovery; C's stall-until-some-other-event failure mo… |
 | `RELAY-046` | The queue is skipped entirely when no relay host is configu… | MATCH | none | `internal/server/server.go:136-143,174-182; internal/config/…` | — |
 | `RELAY-047` | Startup recovery scans only `outgoing/`, only UUID-named en… | DIVERGENT | low | `internal/relay/session.go:646-709; internal/server/server.g…` | A stray foo.log would be attempted and fail at parse. The substantive difference favours Go: sessions still open when the daemon died are recovered and their cached prefix delivered, wherea… |
 | `RELAY-048` | Startup fails if the outgoing directory cannot be opened | MATCH | none | `internal/relay/session.go:649-671; internal/server/server.g…` | — |
-| `RELAY-049` | An upstream that permanently rejects a journal causes indef… | INTENTIONAL | informational | `internal/relay/session.go (ErrUpstreamRejected, deadLetter,…` | This requirement documents a C behavior rather than a contract: a journal the upstream answers with an error stays in outgoing/ and is retried on every subsequent start, forever, with no po… |
+| `RELAY-049` | An upstream that permanently rejects a journal causes indef… | INTENTIONAL | informational | `internal/relay/session.go (ErrUpstreamRejected, deadLetter)…` | This requirement documents a C behavior rather than a contract: a journal the upstream answers with an error stays in outgoing/ and is retried on every subsequent start, forever, with no po… |
 | `RELAY-050` | Reject-only and alert-only sessions are lost in `store_firs… | INTENTIONAL | informational | `internal/connection/handler.go (forwardRecord), internal/re…` | C's store_first relay journals a reject or pre-session alert and never delivers it. This relay syncs the journal and forwards the record, retiring and parking it like an event-only session.… |
 | `RELAY-051` | Shutdown does not drain relay connections | MATCH | none | `internal/server/server.go:278-340; internal/relay/session.g…` | — |
 | `RELAY-052` | `SIGHUP` does not disturb in-flight relay connections | MATCH | none | `internal/server/server.go:342-384,386-400; internal/connect…` | — |

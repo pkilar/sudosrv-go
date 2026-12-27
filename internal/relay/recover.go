@@ -4,7 +4,6 @@ package relay
 
 import (
 	"context"
-	"fmt"
 	"log/slog"
 	"runtime/debug"
 	"sudosrv/internal/config"
@@ -52,18 +51,6 @@ func (s *Session) abandon() {
 	if err := s.journal.close(); err != nil {
 		slog.Error("Failed to seal relay journal", "log_id", s.logID, "error", err)
 	}
-}
-
-// flushOrphan runs one recovery flush, turning a panic into its error so that
-// the worker carries on with the remaining journals.
-func flushOrphan(ctx context.Context, filePath string, cfg *config.RelayConfig) (err error) {
-	defer func() {
-		if r := recover(); r != nil {
-			reportPanic(r, "orphan flush", "path", filePath)
-			err = fmt.Errorf("panic while flushing orphaned file %s: %v", filePath, r)
-		}
-	}()
-	return FlushOrphanedFile(ctx, filePath, cfg)
 }
 
 // flushAndClose replays one journal over proc and closes proc, also when the

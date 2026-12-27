@@ -388,11 +388,22 @@ The journal is what the server's acknowledgements rest on:
   use up file descriptors; it locks the journal again for each delivery attempt
   and gives up if another process has meanwhile moved or removed it.
 
+Journals are delivered at most eight at a time, so an outage, or the backlog
+that follows it, does not open a connection per session. A finished session
+queues its journal, which is sent at once while fewer than eight deliveries are
+under way. One that fails is queued again after an exponential backoff with
+jitter, from about a second up to `max_reconnect_interval`, for as long as
+`reconnect_attempts` allows. An upstream that is slow to answer therefore delays
+the journals behind it; `journals_waiting` shows how many there are. Orphan
+recovery at startup uses the same queue, so a journal that cannot be delivered
+then is tried again while the daemon runs. A shutdown leaves what is queued in
+the cache directory for the next start.
+
 A `RestartMessage` resumes a session from its journal, and is refused when the
 journal
 
 - still has an owner: the old connection, which the server keeps until it
-  notices it is gone, a flush in progress, or another daemon;
+  notices it is gone, a delivery queued or under way, or another daemon;
 - does not exist (it was delivered or parked, or the `log_id` is unknown);
 - has had a failed write or fsync;
 - is event-only, so there was never I/O to resume;
