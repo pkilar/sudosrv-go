@@ -3,11 +3,13 @@
 package relay
 
 import (
+	"bytes"
 	"errors"
 	"os"
 	"sudosrv/internal/protocol"
 	pb "sudosrv/pkg/sudosrv_proto"
 	"testing"
+	"time"
 )
 
 // rejectingUpstream answers the Accept with a log_id so the replay runs to
@@ -93,11 +95,22 @@ func TestRejectedOrphanIsParkedNotRetried(t *testing.T) {
 func TestIOSessionWithoutExitIsParkedNotRemoved(t *testing.T) {
 	// No ExitMessage in the journal at all.
 	path := writeCacheFile(t, ioAccept())
+	original, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("read journal: %v", err)
+	}
+	// Counts the ExitMessages the upstream received, reported when it hangs up.
+	exits := make(chan int, 1)
 	addr := startAckServer(t, func(proc protocol.Processor) {
+		sawExits := 0
 		for {
 			msg, err := proc.ReadClientMessage()
 			if err != nil {
+				exits <- sawExits
 				return
+			}
+			if msg.GetExitMsg() != nil {
+				sawExits++
 			}
 			if msg.GetAcceptMsg() != nil {
 				_ = proc.WriteServerMessage(&pb.ServerMessage{
@@ -119,8 +132,17 @@ func TestIOSessionWithoutExitIsParkedNotRemoved(t *testing.T) {
 	if err != nil {
 		t.Fatalf("expected the unacknowledgeable journal to be parked at %s: %v", parked, err)
 	}
-	if len(data) == 0 {
-		t.Errorf("parked journal at %s is empty; the session bytes must survive", parked)
+	if !bytes.Equal(data, original) {
+		t.Errorf("parked journal at %s is %d bytes, want the original %d", parked, len(data), len(original))
+	}
+	// The upstream must see the session as cut off, not as completed.
+	select {
+	case n := <-exits:
+		if n != 0 {
+			t.Errorf("upstream was sent %d ExitMessages for a session that never exited", n)
+		}
+	case <-time.After(5 * time.Second):
+		t.Error("upstream connection was never closed")
 	}
 }
 

@@ -96,13 +96,20 @@ func TestLoadShellsMapReplacesBuiltins(t *testing.T) {
 }
 
 func TestLoadRejectsGroupWritableConfig(t *testing.T) {
-	path := writeConfig(t, "record_users: [root]\n")
-	if err := os.Chmod(path, 0664); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := load(path, selfUID(t)); err == nil {
-		t.Error("a group-writable config was accepted; anyone in that group could choose " +
-			"which binary a login shell execs")
+	for _, mode := range []os.FileMode{0o664, 0o646} {
+		path := writeConfig(t, "record_users: [root]\n")
+		if _, err := load(path, selfUID(t)); err != nil {
+			t.Fatalf("load before chmod: %v", err)
+		}
+		if err := os.Chmod(path, mode); err != nil {
+			t.Fatal(err)
+		}
+		// The message must blame the file, not the directory or the contents.
+		_, err := load(path, selfUID(t))
+		if err == nil || !strings.Contains(err.Error(), "config file "+path+" is writable by group or other") {
+			t.Errorf("mode %04o: load = %v, want the config file refused as writable; anyone "+
+				"with that bit could choose which binary a login shell execs", mode, err)
+		}
 	}
 }
 
@@ -110,15 +117,22 @@ func TestLoadRejectsGroupWritableConfig(t *testing.T) {
 // alone would miss: a root-owned 0644 config inside a world-writable directory
 // can be swapped wholesale with rename(2), never touching the original inode.
 func TestLoadRejectsWritableConfigDirectory(t *testing.T) {
-	path := writeConfig(t, "record_users: [root]\n")
-	if err := os.Chmod(filepath.Dir(path), 0777); err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = os.Chmod(filepath.Dir(path), 0700) })
+	for _, mode := range []os.FileMode{0o775, 0o757, 0o777} {
+		path := writeConfig(t, "record_users: [root]\n")
+		dir := filepath.Dir(path)
+		if _, err := load(path, selfUID(t)); err != nil {
+			t.Fatalf("load before chmod: %v", err)
+		}
+		if err := os.Chmod(dir, mode); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.Chmod(dir, 0700) })
 
-	if _, err := load(path, selfUID(t)); err == nil {
-		t.Error("a config in a world-writable directory was accepted; it could be replaced " +
-			"by rename without ever being written to")
+		_, err := load(path, selfUID(t))
+		if err == nil || !strings.Contains(err.Error(), "config directory "+dir+" is writable by group or other") {
+			t.Errorf("mode %04o: load = %v, want the directory refused as writable; the config "+
+				"could be replaced by rename without ever being written to", mode, err)
+		}
 	}
 }
 

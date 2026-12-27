@@ -2,7 +2,11 @@
 // Filename: internal/storage/filter_test.go
 package storage
 
-import "testing"
+import (
+	"errors"
+	"regexp/syntax"
+	"testing"
+)
 
 // TestPasswordFilter_DetectsPrompts covers the baseline patterns: ASCII,
 // non-ASCII (German), and the standard sudo prompt shape.
@@ -212,7 +216,8 @@ func TestEmptyPatternListKeepsDefaults(t *testing.T) {
 // filter with fewer patterns than the operator asked for.
 func TestBadConfiguredPatternErrors(t *testing.T) {
 	t.Parallel()
-	if _, err := NewPasswordFilterWithPatterns([]string{`[unterminated`}); err == nil {
-		t.Fatal("NewPasswordFilterWithPatterns() accepted an uncompilable pattern")
+	_, err := NewPasswordFilterWithPatterns([]string{`[unterminated`})
+	if _, ok := errors.AsType[*syntax.Error](err); !ok {
+		t.Fatalf("NewPasswordFilterWithPatterns() error = %v, want one wrapping *syntax.Error", err)
 	}
 }

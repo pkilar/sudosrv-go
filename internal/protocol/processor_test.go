@@ -6,9 +6,13 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"net"
+	"runtime"
+	"strings"
 	"sudosrv/pkg/sudosrv_proto"
+	"sync"
 	"testing"
 	"time"
 )
@@ -93,12 +97,17 @@ func TestProcessor(t *testing.T) {
 	t.Run("ReadErrorOnMessageTooLarge", func(t *testing.T) {
 		// Provide a length prefix that exceeds the maxMessageSize
 		// Length: 2MB + 1 byte
-		network := bytes.NewBuffer([]byte{0x00, 0x20, 0x00, 0x01})
-		proc := NewProcessor(network, io.Discard)
+		src := &headerOnlyReader{header: []byte{0x00, 0x20, 0x00, 0x01}}
+		proc := NewProcessor(src, io.Discard)
 
+		// A truncated stream errors too, so the error must be the limit's own
+		// and nothing past the header may be asked for.
 		_, err := proc.ReadClientMessage()
-		if err == nil {
-			t.Fatal("ReadClientMessage() should have failed on a message larger than the limit, but it did not")
+		if err == nil || !strings.Contains(err.Error(), "exceeds limit of 2097152") {
+			t.Fatalf("ReadClientMessage() error = %v, want the size limit refusal", err)
+		}
+		if src.payloadReads != 0 {
+			t.Errorf("payload was read %d times for an oversize frame", src.payloadReads)
 		}
 	})
 
@@ -148,33 +157,75 @@ func TestProcessor(t *testing.T) {
 		}
 	})
 
+	// Pins serialised writes: each frame reaches the connection whole even when
+	// the writer accepts only a few bytes at a time. Without the lock, frames
+	// from different goroutines splice together and the stream is corrupt.
 	t.Run("ConcurrentWrites", func(t *testing.T) {
-		var network bytes.Buffer
-		var dummyReader bytes.Buffer
-		proc := NewProcessor(&dummyReader, &network)
-
-		// Test concurrent writes to ensure mutex works
-		done := make(chan bool, 2)
-
-		writeMessage := func() {
-			clientMsg := &sudosrv_proto.ClientMessage{
-				Type: &sudosrv_proto.ClientMessage_HelloMsg{
-					HelloMsg: &sudosrv_proto.ClientHello{ClientId: "test"},
+		writers := map[string]struct {
+			write func(Processor, string) error
+			read  func(Processor) (string, error)
+		}{
+			"client": {
+				write: func(p Processor, id string) error {
+					return p.WriteClientMessage(&sudosrv_proto.ClientMessage{Type: &sudosrv_proto.ClientMessage_HelloMsg{
+						HelloMsg: &sudosrv_proto.ClientHello{ClientId: id},
+					}})
 				},
-			}
-			err := proc.WriteClientMessage(clientMsg)
-			if err != nil {
-				t.Errorf("WriteClientMessage() failed: %v", err)
-			}
-			done <- true
+				read: func(p Processor) (string, error) {
+					msg, err := p.ReadClientMessage()
+					return msg.GetHelloMsg().GetClientId(), err
+				},
+			},
+			"server": {
+				write: func(p Processor, id string) error {
+					return p.WriteServerMessage(&sudosrv_proto.ServerMessage{Type: &sudosrv_proto.ServerMessage_LogId{LogId: id}})
+				},
+				read: func(p Processor) (string, error) {
+					msg, err := p.ReadServerMessage()
+					return msg.GetLogId(), err
+				},
+			},
 		}
+		for name, tc := range writers {
+			t.Run(name, func(t *testing.T) {
+				const goroutines, perGoroutine = 8, 25
+				network := &trickleWriter{}
+				proc := NewProcessor(strings.NewReader(""), network)
 
-		go writeMessage()
-		go writeMessage()
+				want := make(map[string]bool)
+				start := make(chan struct{})
+				var wg sync.WaitGroup
+				for g := range goroutines {
+					ids := make([]string, perGoroutine)
+					for i := range ids {
+						ids[i] = fmt.Sprintf("writer-%d-message-%d", g, i)
+						want[ids[i]] = true
+					}
+					wg.Go(func() {
+						<-start
+						for _, id := range ids {
+							if err := tc.write(proc, id); err != nil {
+								t.Errorf("write: %v", err)
+							}
+						}
+					})
+				}
+				close(start)
+				wg.Wait()
 
-		// Wait for both writes to complete
-		<-done
-		<-done
+				reader := NewProcessor(&network.buf, io.Discard)
+				for range goroutines * perGoroutine {
+					id, err := tc.read(reader)
+					if err != nil {
+						t.Fatalf("stream corrupted, frames interleaved: %v", err)
+					}
+					if !want[id] {
+						t.Fatalf("unexpected or repeated frame %q", id)
+					}
+					delete(want, id)
+				}
+			})
+		}
 	})
 
 	t.Run("InvalidProtobufData", func(t *testing.T) {
@@ -233,6 +284,38 @@ type mockCloser struct {
 func (m *mockCloser) Close() error {
 	m.closed = true
 	return nil
+}
+
+// headerOnlyReader serves a length prefix and then records any attempt to read
+// the payload behind it.
+type headerOnlyReader struct {
+	header       []byte
+	payloadReads int
+}
+
+func (r *headerOnlyReader) Read(p []byte) (int, error) {
+	if len(r.header) == 0 {
+		r.payloadReads++
+		return 0, errors.New("payload read")
+	}
+	n := copy(p, r.header)
+	r.header = r.header[n:]
+	return n, nil
+}
+
+// trickleWriter accepts a few bytes per call and yields, giving other writers
+// every chance to interleave. Its own lock covers single calls only.
+type trickleWriter struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (w *trickleWriter) Write(p []byte) (int, error) {
+	w.mu.Lock()
+	n, err := w.buf.Write(p[:min(3, len(p))])
+	w.mu.Unlock()
+	runtime.Gosched()
+	return n, err
 }
 
 // Failing writer for testing error conditions

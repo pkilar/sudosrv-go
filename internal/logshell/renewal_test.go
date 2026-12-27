@@ -231,7 +231,18 @@ func TestRenewalSignedVariants(t *testing.T) {
 	_ = original.SignCert(rand.Reader, ca)
 	challenge := []byte("challenge")
 	proof, _ := key.Sign(rand.Reader, challenge)
-	for _, name := range []string{"ca", "key", "id", "principal", "critical", "flag", "infinite", "future", "unchanged", "signature"} {
+	// Each variant must be refused by the check it is about, not by a later one.
+	const identity = "changes session identity or restrictions"
+	refusals := map[string]string{
+		"ca": identity, "key": identity, "id": identity, "principal": identity, "critical": identity,
+		// Both still satisfy CertChecker for the original principal, so only the
+		// identity comparison stands between them and acceptance.
+		"principal added": identity, "principals cleared": identity,
+		"flag": "lacks renewal policy", "infinite": "lacks renewal policy",
+		"future": "verify renewed certificate", "unchanged": "must have a later finite expiry",
+		"earlier": "must have a later finite expiry", "signature": "verify renewal possession proof",
+	}
+	for name, refusal := range refusals {
 		t.Run(name, func(t *testing.T) {
 			next := *original
 			next.Extensions = map[string]string{PermitSessionRenewalExtension: "", TerminateOnCertExpiryExtension: ""}
@@ -250,6 +261,12 @@ func TestRenewalSignedVariants(t *testing.T) {
 				next.KeyId = "another"
 			case "principal":
 				next.ValidPrincipals = []string{"other"}
+			case "principal added":
+				next.ValidPrincipals = []string{"root", "admin"}
+			case "principals cleared":
+				next.ValidPrincipals = nil
+			case "earlier":
+				next.ValidBefore = original.ValidBefore - 1
 			case "critical":
 				next.CriticalOptions["source-address"] = "0.0.0.0/0"
 			case "flag":
@@ -266,8 +283,8 @@ func TestRenewalSignedVariants(t *testing.T) {
 			if name == "signature" {
 				response.Signature = &ssh.Signature{Format: proof.Format, Blob: []byte("forged")}
 			}
-			if _, err := verifyRenewal(original, response, challenge, time.Unix(int64(original.ValidBefore), 0)); err == nil {
-				t.Fatal("invalid renewal accepted")
+			if _, err := verifyRenewal(original, response, challenge, time.Unix(int64(original.ValidBefore), 0)); err == nil || !strings.Contains(err.Error(), refusal) {
+				t.Fatalf("verifyRenewal = %v, want a refusal containing %q", err, refusal)
 			}
 		})
 	}

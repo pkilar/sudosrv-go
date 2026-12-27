@@ -5,6 +5,7 @@ package connection
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net"
 	"os"
 	"path/filepath"
@@ -1218,10 +1219,10 @@ func TestWaitForRateToken(t *testing.T) {
 	h.rateTokens = 0
 	h.rateLastRefill = time.Now().Add(time.Hour)
 	h.rateLimitMutex.Unlock()
-	ctx, cancel := context.WithCancel(context.Background())
+	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
-	if err := h.waitForRateToken(ctx); err == nil {
-		t.Error("expected cancellation error while rate-limited, got nil")
+	if err := h.waitForRateToken(ctx); !errors.Is(err, context.Canceled) {
+		t.Errorf("error = %v while rate-limited and cancelled, want context.Canceled", err)
 	}
 }
 
@@ -1271,8 +1272,13 @@ func TestNoMessagesAcceptedAfterExit(t *testing.T) {
 	h := NewHandler(serverConn, cfg)
 	// A mock session keeps this focused on the handler's state machine rather
 	// than on local-storage path expansion.
+	afterExit := make(chan *pb.ClientMessage, 1)
 	h.sessionFactories.newLocalStorageSession = func(id uuid.UUID, _ *pb.AcceptMessage, _ *config.LocalStorageConfig) (SessionHandler, error) {
 		return &mockSessionHandler{t: t, HandleClientFn: func(m *pb.ClientMessage) (*pb.ServerMessage, error) {
+			if m.GetTtyoutBuf() != nil {
+				afterExit <- m
+				return nil, nil
+			}
 			if m.GetExitMsg() != nil {
 				return &pb.ServerMessage{Type: &pb.ServerMessage_CommitPoint{CommitPoint: &pb.TimeSpec{TvSec: 1}}}, nil
 			}
@@ -1317,12 +1323,27 @@ func TestNoMessagesAcceptedAfterExit(t *testing.T) {
 		t.Fatalf("read final commit point: %v", err)
 	}
 
+	// Offer the server one more record. The write is expected to fail because the
+	// connection is closed; the deadline covers a server that neither reads nor
+	// closes. Setting it fails only if the pipe is already closed.
+	_ = clientConn.SetWriteDeadline(time.Now().Add(5 * time.Second))
+	writeErr := write(&pb.ClientMessage{Type: &pb.ClientMessage_TtyoutBuf{TtyoutBuf: &pb.IoBuffer{
+		Delay: &pb.TimeSpec{TvSec: 1},
+		Data:  []byte("after exit"),
+	}}})
+
 	// The server must be finished with this connection now.
 	select {
 	case <-done:
 	case <-time.After(5 * time.Second):
 		t.Fatal("handler kept reading after the ExitMessage; post-Exit records would " +
 			"be appended to an already-terminated session")
+	}
+	if writeErr == nil {
+		t.Error("the server accepted a message after the ExitMessage")
+	}
+	if len(afterExit) != 0 {
+		t.Fatal("a post-Exit IoBuffer reached the session store")
 	}
 }
 
@@ -1702,8 +1723,10 @@ func TestOutOfOrderMessageIsFatal(t *testing.T) {
 		if err != nil {
 			t.Fatalf("read error reply: %v", err)
 		}
-		if resp.GetError() == "" {
-			t.Fatalf("out-of-order message was not refused, got %T (%v)", resp.Type, resp)
+		// The exact wire text, so that a different failure further down cannot
+		// stand in for the state guard.
+		if got := resp.GetError(); got != "state machine error" {
+			t.Fatalf("out-of-order message was not refused as such, got %T %q", resp.Type, got)
 		}
 		select {
 		case <-done:
