@@ -15,10 +15,12 @@
 package eventlog
 
 import (
+	"cmp"
 	"encoding/json"
 	"fmt"
+	"log/slog"
 	"strings"
-	"sync/atomic"
+	"sync"
 	"time"
 	"unicode/utf8"
 )
@@ -257,7 +259,23 @@ func (e *Event) JSONLine() string {
 // is what log_type: none selects and also the state before Configure runs, so
 // no call site has to nil-check.
 type Logger struct {
-	sink atomic.Pointer[activeSink]
+	// mu orders Log against reconfiguration. Log holds it shared while it
+	// writes; Commit and Close hold it exclusively to replace active, which they
+	// get to do only once every write in flight has returned. The sink taken out
+	// can therefore be closed without losing an event.
+	mu     sync.RWMutex
+	active *activeSink
+
+	writeTimeout time.Duration // zero means sinkWriteTimeout
+}
+
+// replace installs next and returns what it replaces, which no Log is using by
+// the time it is returned.
+func (l *Logger) replace(next *activeSink) (previous *activeSink) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	previous, l.active = l.active, next
+	return previous
 }
 
 // activeSink pairs the destination with the settings that shape what reaches it.
@@ -272,21 +290,33 @@ type activeSink struct {
 // Configure installs a sink; until it does, Log discards.
 var Global = &Logger{}
 
-// Log emits one event. It never blocks on a slow sink for long and never
-// returns an error: an audit stream that fails must not take down the session
-// it is describing, which is also C's posture (a failed event log write warns
-// and the command still runs).
+// Log emits one event. It waits on a destination that has stopped taking data
+// for sinkWriteTimeout at most, and never returns an error: an audit stream that
+// fails must not take down the session it is describing, which is also C's
+// posture (a failed event log write warns and the command still runs).
 func (l *Logger) Log(e *Event) {
-	active := l.sink.Load()
+	if err := l.write(e); err != nil {
+		slog.Warn("Event log: an event was not written as intended",
+			"error", err, "event", e.Type, "submituser", e.SubmitUser, "tsid", e.TSID)
+	}
+}
+
+// write hands e to the installed sink, holding off reconfiguration until the
+// sink is done with it.
+func (l *Logger) write(e *Event) error {
+	l.mu.RLock()
+	defer l.mu.RUnlock()
+
+	active := l.active
 	if active == nil || active.sink == nil {
-		return
+		return nil
 	}
 	if e.Type == Exit && !active.logExit {
-		return
+		return nil
 	}
 	pri, ok := active.priority[e.Type]
 	if !ok || pri < 0 {
-		return
+		return nil
 	}
 	if e.Time.IsZero() {
 		e.Time = time.Now()
@@ -307,12 +337,18 @@ func (l *Logger) Log(e *Event) {
 	// strlen(submituser) after escaping).
 	// Only a sudo-format line may be broken up: the pieces of a JSON object
 	// are not JSON, and C sends it in one message (do_syslog_json).
-	active.sink.write(pri, escapeControl(e.SubmitUser), line, e.Time, active.format != FormatJSON)
+	// The deadline is counted from here, with the lock held: a reconfiguration
+	// now waiting for this write waits no longer than the timeout, and an event
+	// that waited for a reconfiguration still has all of it for the new sink.
+	timeout := cmp.Or(l.writeTimeout, sinkWriteTimeout)
+	return active.sink.write(pri, escapeControl(e.SubmitUser), line, e.Time,
+		active.format != FormatJSON, time.Now().Add(timeout))
 }
 
-// Close releases the current sink. Safe to call when none is installed.
+// Close releases the current sink, after the writes in flight have returned.
+// Safe to call when none is installed.
 func (l *Logger) Close() error {
-	active := l.sink.Swap(nil)
+	active := l.replace(nil)
 	if active == nil || active.sink == nil {
 		return nil
 	}

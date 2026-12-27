@@ -3,9 +3,10 @@
 package eventlog
 
 import (
+	"errors"
 	"fmt"
-	"log/slog"
 	"log/syslog"
+	"net"
 	"os"
 	"strings"
 	"sync"
@@ -15,10 +16,20 @@ import (
 
 // sink is a destination for formatted event lines. breakable says whether a
 // destination with a length limit may split the line.
+//
+// write waits on its destination no longer than until deadline, because a
+// reconfiguration waits for the writes in flight. It returns whatever did not go
+// as intended instead of logging it, so that nothing is logged while the lock a
+// reconfiguration needs is held.
 type sink interface {
-	write(priority int, submitUser, line string, when time.Time, breakable bool)
+	write(priority int, submitUser, line string, when time.Time, breakable bool, deadline time.Time) error
 	close() error
 }
+
+// sinkWriteTimeout is how long one event may take to reach its destination. A
+// local syslog daemon or file answers in microseconds; this is only reached when
+// the destination has stopped taking data.
+const sinkWriteTimeout = 10 * time.Second
 
 // LogTypes and formats accepted by Configure, matching C's case-sensitive
 // literals (logsrvd/logsrvd_conf.c:919-934, 936-954).
@@ -86,79 +97,144 @@ func ParsePriority(name string) (int, error) {
 	return p, nil
 }
 
+// syslogAddr is one place the local syslog daemon may be listening.
+type syslogAddr struct{ network, path string }
+
+// localSyslog lists them in the order log/syslog tries them.
+func localSyslog() []syslogAddr {
+	var addrs []syslogAddr
+	for _, network := range []string{"unixgram", "unix"} {
+		for _, path := range []string{"/dev/log", "/var/run/syslog", "/var/run/log"} {
+			addrs = append(addrs, syslogAddr{network: network, path: path})
+		}
+	}
+	return addrs
+}
+
 // syslogSink writes to the local syslog daemon.
+//
+// It speaks the protocol itself rather than through log/syslog, whose Writer
+// takes no deadline: a daemon that stops reading would hold its writers, and
+// with them every reconfiguration, for ever.
 type syslogSink struct {
 	facility syslog.Priority
 	maxLen   int
+	addrs    []syslogAddr
 
-	mu sync.Mutex
-	// writers are opened lazily per priority: log/syslog binds the priority at
-	// Dial time, so one connection per priority is the only way to emit at more
-	// than one. C sidesteps this by calling syslog(3) directly.
-	writers map[int]*syslog.Writer
+	mu   sync.Mutex
+	conn net.Conn // nil until the first message, and after a failed one
 }
 
 func newSyslogSink(facility syslog.Priority, maxLen int) *syslogSink {
 	if maxLen <= 0 {
 		maxLen = DefaultSyslogMaxLen
 	}
-	return &syslogSink{facility: facility, maxLen: maxLen, writers: map[int]*syslog.Writer{}}
+	return &syslogSink{facility: facility, maxLen: maxLen, addrs: localSyslog()}
 }
 
-// writerFor returns the connection for one priority, dialling on first use.
-func (s *syslogSink) writerFor(pri int) (*syslog.Writer, error) {
-	if w, ok := s.writers[pri]; ok {
-		return w, nil
+// dial connects to the first address that answers.
+func (s *syslogSink) dial(deadline time.Time) error {
+	dialer := net.Dialer{Deadline: deadline}
+	var errs []error
+	for _, addr := range s.addrs {
+		conn, err := dialer.Dial(addr.network, addr.path)
+		if err == nil {
+			s.conn = conn
+			return nil
+		}
+		errs = append(errs, err)
+	}
+	return fmt.Errorf("cannot reach syslog: %w", errors.Join(errs...))
+}
+
+// transmit writes one message on the open connection, framed as log/syslog
+// frames a local one.
+func (s *syslogSink) transmit(pri int, message string, deadline time.Time) error {
+	if err := s.conn.SetWriteDeadline(deadline); err != nil {
+		return fmt.Errorf("setting the write deadline: %w", err)
+	}
+	if !strings.HasSuffix(message, "\n") {
+		message += "\n"
 	}
 	// "sudo" is the tag C uses (openlog("sudo", 0, facility)), and SIEM rules
 	// written for sudo_logsrvd match on it. Do not change it to "sudosrv".
-	w, err := syslog.New(s.facility|syslog.Priority(pri), "sudo")
-	if err != nil {
-		return nil, err
+	// One Write per message: on a datagram socket that is one datagram.
+	_, err := fmt.Fprintf(s.conn, "<%d>%s sudo[%d]: %s",
+		int(s.facility)|pri, time.Now().Format(time.Stamp), os.Getpid(), message)
+	return err
+}
+
+// send delivers one message, dialling on first use and again when the
+// connection has gone stale, as it does when the daemon restarts.
+func (s *syslogSink) send(pri int, message string, deadline time.Time) error {
+	if s.conn != nil {
+		err := s.transmit(pri, message, deadline)
+		// A message too large for a datagram says nothing about the connection.
+		if err == nil || errors.Is(err, syscall.EMSGSIZE) {
+			return err
+		}
+		// A stream may hold part of the message: never write to it again.
+		s.drop()
+		if errors.Is(err, os.ErrDeadlineExceeded) {
+			return err
+		}
 	}
-	s.writers[pri] = w
-	return w, nil
+	if err := s.dial(deadline); err != nil {
+		return err
+	}
+	err := s.transmit(pri, message, deadline)
+	if err != nil && !errors.Is(err, syscall.EMSGSIZE) {
+		s.drop()
+	}
+	return err
+}
+
+// drop abandons the current connection, so that the next message dials again.
+func (s *syslogSink) drop() {
+	// The error that led here is the one worth reporting.
+	_ = s.conn.Close()
+	s.conn = nil
 }
 
 // write emits one event, splitting over-long sudo-format lines the way C does.
 // A line that must not be broken is sent whole; if syslog will not take it that
 // large, it is split after all rather than lost.
-func (s *syslogSink) write(pri int, submitUser, line string, _ time.Time, breakable bool) {
+func (s *syslogSink) write(pri int, submitUser, line string, _ time.Time, breakable bool, deadline time.Time) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	w, err := s.writerFor(pri)
-	if err != nil {
-		// One warning per event is noisy but a silent audit hole is worse.
-		slog.Warn("Event log: cannot reach syslog", "error", err)
-		return
-	}
+	var notWhole error
 	if !breakable {
-		_, err := w.Write([]byte(syslogPrefix(submitUser) + line))
+		err := s.send(pri, syslogPrefix(submitUser)+line, deadline)
 		if err == nil {
-			return
+			return nil
 		}
-		slog.Warn("Event log: cannot send the record whole, splitting it", "error", err, "bytes", len(line))
+		if errors.Is(err, os.ErrDeadlineExceeded) {
+			return fmt.Errorf("syslog: event not delivered: %w", err)
+		}
+		notWhole = err
 	}
-	for _, part := range splitSyslogLine(submitUser, line, s.maxLen) {
-		if _, err := w.Write([]byte(part)); err != nil {
-			slog.Warn("Event log: syslog write failed", "error", err)
-			return
+	parts := splitSyslogLine(submitUser, line, s.maxLen)
+	for i, part := range parts {
+		if err := s.send(pri, part, deadline); err != nil {
+			return fmt.Errorf("syslog: event not delivered, %d of %d messages sent: %w", i, len(parts), err)
 		}
 	}
+	if notWhole != nil {
+		return fmt.Errorf("syslog: a record of %d bytes was sent split, not whole: %w", len(line), notWhole)
+	}
+	return nil
 }
 
 func (s *syslogSink) close() error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	var firstErr error
-	for pri, w := range s.writers {
-		if err := w.Close(); err != nil && firstErr == nil {
-			firstErr = err
-		}
-		delete(s.writers, pri)
+	if s.conn == nil {
+		return nil
 	}
-	return firstErr
+	err := s.conn.Close()
+	s.conn = nil
+	return err
 }
 
 // continuationMarker is how C marks every message after a record's first
@@ -226,23 +302,49 @@ func newFileSink(path, timeFormat string, mode os.FileMode) (*fileSink, error) {
 	return &fileSink{path: path, timeFormat: timeFormat, f: f}, nil
 }
 
-func (s *fileSink) write(_ int, submitUser, line string, when time.Time, _ bool) {
+// flockRetryInterval is how often a lock held by another process is retried.
+const flockRetryInterval = 10 * time.Millisecond
+
+// lockBy takes the exclusive flock on fd, giving up at deadline. It always tries
+// at least once.
+func lockBy(fd int, deadline time.Time) error {
+	for {
+		err := syscall.Flock(fd, syscall.LOCK_EX|syscall.LOCK_NB)
+		if !errors.Is(err, syscall.EWOULDBLOCK) && !errors.Is(err, syscall.EINTR) {
+			return err
+		}
+		if !time.Now().Before(deadline) {
+			return err
+		}
+		time.Sleep(flockRetryInterval)
+	}
+}
+
+func (s *fileSink) write(_ int, submitUser, line string, when time.Time, _ bool, deadline time.Time) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.f == nil {
+		return fmt.Errorf("logfile %s: event not written: %w", s.path, os.ErrClosed)
+	}
 
 	record := fmt.Sprintf("%s : %s : %s\n", when.Format(s.timeFormat), submitUser, line)
 	// flock, as C does (sudo_lock_file in do_logfile_sudo): O_APPEND alone keeps
 	// writes from interleaving only up to PIPE_BUF, and an event line with a long
-	// command can exceed that.
-	if err := syscall.Flock(int(s.f.Fd()), syscall.LOCK_EX); err != nil {
-		slog.Warn("Event log: cannot lock event log file", "path", s.path, "error", err)
-		return
+	// command can exceed that. A lock that cannot be had by the deadline does not
+	// cost the record: it is appended without one.
+	lockErr := lockBy(int(s.f.Fd()), deadline)
+	if lockErr == nil {
+		// Closing the file releases the lock should this fail.
+		defer func() { _ = syscall.Flock(int(s.f.Fd()), syscall.LOCK_UN) }()
 	}
-	defer func() { _ = syscall.Flock(int(s.f.Fd()), syscall.LOCK_UN) }()
 
 	if _, err := s.f.WriteString(record); err != nil {
-		slog.Warn("Event log: write failed", "path", s.path, "error", err)
+		return fmt.Errorf("logfile %s: event not written: %w", s.path, err)
 	}
+	if lockErr != nil {
+		return fmt.Errorf("logfile %s: event written without the file lock: %w", s.path, lockErr)
+	}
+	return nil
 }
 
 func (s *fileSink) close() error {

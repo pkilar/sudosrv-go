@@ -134,6 +134,9 @@ local_storage:
 # Over syslog, long sudo-format lines are split and each further message is
 # marked "(command continued)"; a json record is sent as one message, so raise
 # your syslog daemon's maximum message size to keep large ones whole.
+# Reloading the configuration loses no event: it waits for the ones being
+# written. A syslog daemon that has stopped reading is given 10 seconds per
+# event, after which the daemon's own log reports the event as not delivered.
 #eventlog:
 #  log_type: "syslog"            # none | syslog | logfile
 #  log_format: "sudo"            # sudo | json

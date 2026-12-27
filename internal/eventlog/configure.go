@@ -192,12 +192,13 @@ func (l *Logger) Prepare(s Settings) (*Pending, error) {
 	}}, nil
 }
 
-// Commit installs the prepared sink and closes the one it replaces.
+// Commit installs the prepared sink and closes the one it replaces. It waits for
+// the events being written to that one, each for sinkWriteTimeout at most.
 func (p *Pending) Commit() {
 	if p.next == nil {
 		return
 	}
-	previous := p.logger.sink.Swap(p.next)
+	previous := p.logger.replace(p.next)
 	p.next = nil
 	if previous != nil && previous.sink != nil {
 		if err := previous.sink.close(); err != nil {
