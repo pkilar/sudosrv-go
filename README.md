@@ -319,13 +319,23 @@ has seen it, which is fail-open with respect to auditing. This is the default.
 
 `require_upstream: true` inverts that. The upstream must be reachable when the
 session is accepted, or the command is refused, the user is told why and the
-connection is closed; no accept is written to the event log for it. Use it
+connection is closed; the event log gets an alert for it, not an accept. Use it
 where policy requires an auditable path to exist before privileged execution, and
 accept the consequence: while the upstream is down, sudo is down.
 
 This mirrors the choice `sudo_logsrvd` makes with `store_first` — its default
 relay streams upstream and refuses the command when the relay list is exhausted;
 its `store_first` mode behaves like this server's default.
+
+### Commands the server does not record
+
+Every command the server answers with an error, whatever the cause (the
+upstream check above, a full or unwritable disk, a message it will not accept),
+leaves one `alert` record in the event log, with the command's fields and a
+reason starting `session refused by log server: `. Watch for it: the command
+may still have run. sudo sends the accept of a command without I/O logging and
+does not wait for the answer, and by default it ignores log errors. The record
+follows `alert_priority`, so `none` there drops it.
 
 ### A note on relay TLS verification
 

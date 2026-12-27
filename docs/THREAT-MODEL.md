@@ -174,7 +174,7 @@ deployment control · **Accepted (C parity)** = same as `sudo_logsrvd`, kept for
 
 | ID | STRIDE | Threat | Actor | Sev | Status | Where |
 |---|---|---|---|---|---|---|
-| CONN-1 | D,R | Failed session creation leaves a typed-nil session; deferred `Close` panics; no `recover`; the daemon exits | A1, A8 | **Critical** | Partly fixed | `internal/connection/handler.go:1026,1038,1081,1092`, `:192-210`; `internal/server/server.go:287-298` |
+| CONN-1 | D,R | Failed session creation leaves a typed-nil session; deferred `Close` panics; no `recover`; the daemon exits | A1, A8 | **Critical** | Fixed | `internal/connection/handler.go:1026,1038,1081,1092`, `:192-210`; `internal/server/server.go:287-298` |
 | CONN-2 | T,R | Reject records are filed under 24 bits of a random UUID and written with `os.WriteFile`: they overwrite each other (and, in the UUID layout, an accepted session's `log.json`); rejects are unlimited per connection | A1, none | **High** | Partly fixed | `handler.go:829-869`; `internal/storage/session.go:853-863` |
 | CONN-3 | D,R | A non-UTF-8 byte in any string (argv, cwd: legal in POSIX paths) makes the Go protobuf decoder refuse a message the C server accepts: the command is refused, or runs unlogged under `ignore_iolog_errors` | A3 | **High** | Open · PoC | `pkg/sudosrv_proto/sudo_logsrv.proto` (proto3 `string` fields) |
 | CONN-4 | R | Sub-command accept/reject and alerts sent inside a session never reach the event log; a session resumed by restart gets no exit event | A3, none | Medium | Open · reasoned | `handler.go:473-491, 574-577` |

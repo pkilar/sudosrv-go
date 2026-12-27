@@ -44,9 +44,22 @@ type refusal struct {
 	cfg     func(t *testing.T) *config.Config
 	msg     *pb.ClientMessage
 	prepare func(*Handler)
-	// accepted marks a refusal that comes after the command was accepted and
-	// logged, so its own accept event is expected.
-	accepted bool
+}
+
+// assertRefusalRecorded checks an event log in sudo's format after the refusal
+// of msg: a refused command leaves one line saying so, a refused restart, which
+// names no command, leaves none.
+func assertRefusalRecorded(t *testing.T, got string, msg *pb.ClientMessage) {
+	t.Helper()
+	if msg.GetAcceptMsg() == nil {
+		if got != "" {
+			t.Errorf("event log after a refused restart = %q, want nothing", got)
+		}
+		return
+	}
+	if strings.Count(got, "\n") != 1 || !strings.Contains(got, refusalReasonPrefix) {
+		t.Errorf("event log after a refused command = %q, want one line with %q", got, refusalReasonPrefix)
+	}
 }
 
 // errorReplySession accepts the session and then answers it with an error
@@ -83,10 +96,9 @@ func refusals() []refusal {
 			msg:  restartOf(missingLogID("")),
 		},
 		{
-			name:     "session answers with an error reply",
-			cfg:      templatedLocalConfig,
-			msg:      acceptFrom("alice", true),
-			accepted: true,
+			name: "session answers with an error reply",
+			cfg:  templatedLocalConfig,
+			msg:  acceptFrom("alice", true),
 			prepare: func(h *Handler) {
 				h.sessionFactories.newLocalStorageSession = func(uuid.UUID, *pb.AcceptMessage, *config.LocalStorageConfig) (SessionHandler, error) {
 					return errorReplySession{}, nil
@@ -147,9 +159,7 @@ func TestRefusedSessionEndsTheExchange(t *testing.T) {
 					}
 
 					got := events()
-					if !tc.accepted && got != "" {
-						t.Errorf("event log after a refused session = %q, want nothing", got)
-					}
+					assertRefusalRecorded(t, got, tc.msg)
 					if strings.Contains(got, "after the refusal") || strings.Contains(got, "mallory") {
 						t.Errorf("event log records the message sent after the refusal: %q", got)
 					}
@@ -173,15 +183,14 @@ func TestUndeliverableRefusalStillEndsTheExchange(t *testing.T) {
 	events := eventLogToFile(t, true)
 	lh := startHandler(t, relayConfig(t.TempDir(), true), nil)
 
-	lh.send(t, acceptFrom("alice", false))
+	msg := acceptFrom("alice", false)
+	lh.send(t, msg)
 	if err := lh.conn.Close(); err != nil {
 		t.Fatalf("Close: %v", err)
 	}
 	lh.expectReturned(t)
 
-	if got := events(); got != "" {
-		t.Errorf("event log = %q, want nothing", got)
-	}
+	assertRefusalRecorded(t, events(), msg)
 }
 
 // TestUpstreamRefusalKeepsNoSessionIdentity pins that the ID drawn for a

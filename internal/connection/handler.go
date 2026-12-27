@@ -477,8 +477,25 @@ type stateMachineViolation struct{ detail string }
 
 func (e *stateMachineViolation) Error() string { return e.detail }
 
-// processMessage contains the main state machine for the protocol.
+// processMessage runs one client message through the state machine. An
+// AcceptMessage that comes back with an error is put on record here, the one
+// place every such path passes through.
 func (h *Handler) processMessage(clientMsg *pb.ClientMessage) (*pb.ServerMessage, error) {
+	inSession := h.session != nil
+	resp, err := h.dispatchMessage(clientMsg)
+	if accept, ok := clientMsg.Type.(*pb.ClientMessage_AcceptMsg); ok {
+		switch {
+		case err != nil:
+			h.recordRefusal(accept.AcceptMsg, inSession, err.Error())
+		case resp.GetError() != "":
+			h.recordRefusal(accept.AcceptMsg, inSession, resp.GetError())
+		}
+	}
+	return resp, err
+}
+
+// dispatchMessage contains the main state machine for the protocol.
+func (h *Handler) dispatchMessage(clientMsg *pb.ClientMessage) (*pb.ServerMessage, error) {
 	// Field bounds first, before the active-session branch below can hand a
 	// message straight to the store or the relay cache. Accept, Reject and
 	// Alert all arrive DURING a session as well as before one: C says so in
@@ -992,19 +1009,17 @@ func validateEvlogInfo(msgType string, infoMsgs []*pb.InfoMessage) error {
 	return nil
 }
 
-// handleAccept sets up a session for an accepted command.
 // refuseUnauditable is the answer to a command that require_upstream forbids.
-// Handle closes the connection after sending it, and the refused session's
-// identity is dropped so that nothing can be logged against it.
+// Handle closes the connection after sending it.
 func (h *Handler) refuseUnauditable() *pb.ServerMessage {
 	slog.Warn("Refusing command: no auditable path to the upstream log server",
 		"remote_addr", h.conn.RemoteAddr())
-	h.logID, h.acceptInfo = "", nil
 	return &pb.ServerMessage{Type: &pb.ServerMessage_Error{
 		Error: "unable to reach upstream log server; command refused (require_upstream is set)",
 	}}
 }
 
+// handleAccept sets up a session for an accepted command.
 func (h *Handler) handleAccept(acceptMsg *pb.AcceptMessage) (*pb.ServerMessage, error) {
 	// Apply the three-tier runcwd fallback logic before processing
 	h.applyRuncwdFallback(acceptMsg)
@@ -1030,8 +1045,11 @@ func (h *Handler) handleAccept(acceptMsg *pb.AcceptMessage) (*pb.ServerMessage, 
 
 	if !acceptMsg.ExpectIobufs {
 		resp, evErr := h.handleEventOnlyAccept(sessionUUID, acceptMsg)
-		// An error reply is a refusal: the command will not run, so it must
-		// not be logged as accepted.
+		// A refused session was not stored, so it is not logged as accepted;
+		// processMessage records it as an alert instead. The refusal does not
+		// mean the command will not run: sudo sends an event-only accept
+		// without waiting for an answer and by default ignores log errors
+		// (def_ignore_logfile_errors).
 		if evErr == nil && resp.GetError() == "" {
 			h.emitEvent(eventlog.Accept, infoMap, "")
 		}
@@ -1077,15 +1095,18 @@ func (h *Handler) handleAccept(acceptMsg *pb.AcceptMessage) (*pb.ServerMessage, 
 		return nil, fmt.Errorf("unknown server mode: %s", h.config.Server.Mode)
 	}
 
-	// Emitted here rather than at the top of handleAccept so TSID carries the
-	// session's real log ID, which is what ties an audit line to its transcript.
-	h.emitEvent(eventlog.Accept, infoMap, "")
-
 	// The first message to the session handler is the AcceptMessage itself
 	// to allow it to initialize and send back the initial log_id. The log_id
 	// is also captured at registerSession time via the logIDProvider getter,
 	// so we don't need to update the registry on the response.
-	return h.session.HandleClientMessage(&pb.ClientMessage{Type: &pb.ClientMessage_AcceptMsg{AcceptMsg: acceptMsg}})
+	resp, err := h.session.HandleClientMessage(&pb.ClientMessage{Type: &pb.ClientMessage_AcceptMsg{AcceptMsg: acceptMsg}})
+	// A local session creates its files on this call, so only now is it known
+	// to be stored. The event is emitted after the session exists so that TSID
+	// carries its log ID, which ties an audit line to its transcript.
+	if err == nil && resp.GetError() == "" {
+		h.emitEvent(eventlog.Accept, infoMap, "")
+	}
+	return resp, err
 }
 
 func (h *Handler) handleEventOnlyAccept(sessionUUID uuid.UUID, acceptMsg *pb.AcceptMessage) (*pb.ServerMessage, error) {

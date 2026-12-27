@@ -94,7 +94,7 @@ local_storage:
 #  facility: "authpriv"     # authpriv | auth | daemon | user | local0-7
 #  accept_priority: "notice"  # "none" disables that class entirely
 #  reject_priority: "alert"
-#  alert_priority: "alert"
+#  alert_priority: "alert"  # also reports commands the server refused to record
 #  maxlen: 960              # sudo-format lines longer than this are split
 #logfile:
 #  path: "/var/log/sudo.log"
