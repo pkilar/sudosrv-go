@@ -1727,7 +1727,7 @@
    "status": "MATCH",
    "severity": "none",
    "go_source": "internal/relay/ownership.go:41-100; internal/relay/session.go:215,297",
-   "notes": "Each journal has one owner: an in-process registry plus a non-blocking flock. Creation and restart fail on a held journal; orphan recovery skips it."
+   "notes": "Each journal has one owner: an in-process registry plus a non-blocking flock. Creation and restart fail on a held journal; orphan recovery skips it. A session waiting for the upstream keeps the registry entry only and takes the flock for each delivery attempt, proceeding only if the name still leads to the same file."
   },
   {
    "id": "RELAY-029",

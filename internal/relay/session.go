@@ -134,7 +134,8 @@ type Session struct {
 	closed    bool // Close was called
 	completed bool // the ExitMessage is in the journal
 	// claim is the ownership of the journal, held until nothing in this session
-	// will touch the file again.
+	// will touch the file again. Its file lock is dropped between delivery
+	// attempts; once the session completed only the runner uses it.
 	claim *journalClaim
 	// writeDone is closed, through endWrite, once no more messages will be
 	// appended because the session completed or was closed.
@@ -392,6 +393,8 @@ func (s *Session) run() {
 	}
 
 	// Phase 2: The client session is complete. Now, persistently try to flush the file.
+	// The journal is not held open while waiting for the upstream.
+	s.claim.unlock()
 	s.phase.Store(&phaseFlushing)
 	slog.Info("Client session complete, beginning persistent flush attempts.", "log_id", s.logID, "file", s.cacheFileName)
 	// Pre-connect splay (0–1s) so many concurrently-completing sessions don't
@@ -420,7 +423,12 @@ func (s *Session) run() {
 		// Connection successful, now flush the file. Protocol operations use
 		// context-aware reads/writes, so shutdown can interrupt stalled upstream I/O.
 		slog.Info("Upstream connection successful, flushing cache.", "log_id", s.logID, "file", s.cacheFileName)
-		err = flushAndClose(s.ctx, proc, s.cacheFileName, s.config)
+		err = s.deliver(proc)
+		if journalGone(s.cacheFileName, err) {
+			slog.Warn("Relay journal is no longer there to deliver; another process moved or removed it",
+				"log_id", s.logID, "file", s.cacheFileName, "error", err)
+			return
+		}
 		if err != nil {
 			// If ctx was cancelled, the error is expected (we closed the conn).
 			if s.ctx.Err() != nil {
@@ -433,8 +441,7 @@ func (s *Session) run() {
 			// already refused for as long as the process lives.
 			// Conformance: docs/logsrvd-reference/ RELAY-049.
 			if errors.Is(err, ErrUpstreamRejected) {
-				deadLetter(s.cacheFileName, RejectedSuffix, err.Error())
-				return
+				return // parked by deliver
 			}
 			slog.Error("Failed during cache flush, will retry.", "log_id", s.logID, "error", err)
 			// Back off here too, not only on the connect branch. A flush that
@@ -463,6 +470,22 @@ func (s *Session) run() {
 	if s.config.ReconnectAttempts != -1 {
 		slog.Error("Relay session has exhausted all reconnect attempts. The cached log remains on disk.", "log_id", s.logID, "attempts", s.config.ReconnectAttempts)
 	}
+}
+
+// deliver makes one delivery attempt over proc, which it closes, holding the
+// journal's lock for as long as the attempt lasts. A journal the upstream
+// refuses is parked before the lock is given up.
+func (s *Session) deliver(proc protocol.Processor) error {
+	if err := s.claim.relock(s.cacheFileName); err != nil {
+		_ = proc.Close() // nothing was sent over it
+		return err
+	}
+	defer s.claim.unlock()
+	err := flushAndClose(s.ctx, proc, s.cacheFileName, s.config)
+	if errors.Is(err, ErrUpstreamRejected) && s.ctx.Err() == nil {
+		deadLetter(s.cacheFileName, RejectedSuffix, err.Error())
+	}
+	return err
 }
 
 // waitForWritePhase blocks until the session stops taking messages, seals the

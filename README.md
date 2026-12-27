@@ -334,7 +334,10 @@ The journal is what the server's acknowledgements rest on:
   session: nothing further is accepted for it, and nothing is acknowledged that
   is not on disk. Messages sent after the `ExitMessage` are refused.
 - A journal has one owner at a time. A lock on the file keeps out a second
-  daemon sharing the cache directory.
+  daemon sharing the cache directory. A finished session waiting for the
+  upstream keeps neither the file open nor the lock, so a long outage does not
+  use up file descriptors; it locks the journal again for each delivery attempt
+  and gives up if another process has meanwhile moved or removed it.
 
 A `RestartMessage` resumes a session from its journal, and is refused when the
 journal
