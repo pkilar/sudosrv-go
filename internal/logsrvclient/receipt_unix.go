@@ -42,5 +42,8 @@ func acknowledged(conn *net.TCPConn) (bool, error) {
 	return true, nil
 }
 
+// bytesAcked cannot be read here, so no wait is ever extended.
+func bytesAcked(*net.TCPConn) uint64 { return 0 }
+
 // peerHasEnded cannot be answered here.
 func peerHasEnded(*net.TCPConn) bool { return false }

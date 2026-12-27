@@ -12,7 +12,6 @@ import (
 	"sudosrv/internal/protocol"
 	pb "sudosrv/pkg/sudosrv_proto"
 	"sync/atomic"
-	"time"
 
 	"google.golang.org/protobuf/proto"
 )
@@ -33,6 +32,9 @@ type upstreamConn struct {
 	// that the message ending the exchange has: an ExitMessage, or a
 	// RejectMessage with no session open.
 	accepted, complete atomic.Bool
+	// records counts the messages written, which the wait for the server to
+	// close grows with.
+	records atomic.Int64
 }
 
 func (u *upstreamConn) WriteClientMessage(msg *pb.ClientMessage) error {
@@ -48,6 +50,7 @@ func (u *upstreamConn) WriteClientMessageContext(ctx context.Context, msg *pb.Cl
 // note records what a message about to be written says of the exchange.
 func (u *upstreamConn) note(msg *pb.ClientMessage) {
 	u.noteEndedEarly()
+	u.records.Add(1)
 	switch msg.GetType().(type) {
 	case *pb.ClientMessage_AcceptMsg:
 		u.accepted.Store(true)
@@ -155,8 +158,12 @@ func dialTLS(ctx context.Context, dialer *net.Dialer, addr string, config *tls.C
 // ErrUpstreamRejected. A reset, a cut-off reply, a TLS connection closed without
 // close_notify, a server that ended its side before the last message was
 // written, one that is shutting down (ErrServerShuttingDown), one that has not
-// acknowledged everything, or one that has not closed within OperationTimeout
-// yields some other error, and the session must be sent again.
+// acknowledged everything, or one that has not closed in time yields some other
+// error, and the session must be sent again.
+//
+// The server has OperationTimeout, and recordAllowance more for each message
+// written, to take them and close. On Linux that is extended by
+// OperationTimeout for as long as it goes on acknowledging data.
 //
 // Only Linux shows what the peer has acknowledged and whether it had ended its
 // side early. On other systems a clean close is accepted when no reset follows
@@ -171,16 +178,16 @@ func AwaitClose(ctx context.Context, proc protocol.Processor, cfg Config) error 
 	if !ok {
 		return fmt.Errorf("cannot half-close a %T: it was not opened by Connect", proc)
 	}
-	// One budget for the whole wait, however much the server sends.
-	deadline := time.Now().Add(cfg.OperationTimeout())
-	if err := up.conn.SetReadDeadline(deadline); err != nil {
+	// One wait for the whole exchange, however much the server sends.
+	wait := newPatience(up.tcp, cfg.OperationTimeout(), up.records.Load())
+	if err := up.conn.SetReadDeadline(wait.deadline); err != nil {
 		return fmt.Errorf("set deadline for the server to close: %w", err)
 	}
-	stop := context.AfterFunc(ctx, func() { _ = up.conn.SetReadDeadline(time.Now()) })
-	defer stop()
 
 	// Read even if this fails: the server's refusal may already be waiting.
 	halfErr := up.endStream()
+	stop := wait.watch(ctx, up.conn)
+	defer stop()
 
 	for {
 		data, err := readFrame(up.conn)
@@ -201,7 +208,8 @@ func AwaitClose(ctx context.Context, proc protocol.Processor, cfg Config) error 
 					return fmt.Errorf("server did not close the connection cleanly: %w", errors.Join(err, ctx.Err()))
 				}
 			}
-			if err := awaitReceipt(ctx, up.tcp, deadline); err != nil {
+			stop() // the watcher is done with wait
+			if err := awaitReceipt(ctx, wait); err != nil {
 				return fmt.Errorf("server closed the connection without taking everything sent to it: %w", err)
 			}
 			return nil

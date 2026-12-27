@@ -379,7 +379,12 @@ that cannot get that far is renamed and kept, and nothing retries or removes it:
 
 The upstream acknowledges nothing for an event-only session (one with I/O
 logging off), a reject or an alert. After sending one the relay ends its side of
-the connection and waits up to `response_timeout` for the upstream to close it.
+the connection and waits for the upstream to close it. The upstream gets
+`response_timeout`, plus 100ms for each record sent, since it stores them one at
+a time, and on Linux `response_timeout` again for as long as it goes on
+acknowledging data. Each time a journal is sent and not confirmed, a `WARN`
+says how many times that has happened since the daemon started: a number that
+keeps growing means the upstream is being sent the same records over and over.
 The journal is deleted only if the close is clean and the upstream's TCP stack
 had acknowledged everything sent to it (read from `TCP_INFO`, so on Linux; on
 other systems the relay can only wait a second for a reset). A reset, a timeout,

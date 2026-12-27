@@ -1100,7 +1100,7 @@ func deadLetter(filePath, suffix, reason string) {
 // The event-only case cannot tell a close by an upstream that stored the session
 // from one by an upstream killed after reading it: the protocol has no message
 // that would.
-func flushFile(ctx context.Context, proc protocol.Processor, filePath string, cfg *config.RelayConfig) error {
+func flushFile(ctx context.Context, proc protocol.Processor, filePath string, cfg *config.RelayConfig) (outcome error) {
 	f, err := os.Open(filePath)
 	if err != nil {
 		return fmt.Errorf("failed to open cache file for flushing: %w", err)
@@ -1117,7 +1117,13 @@ func flushFile(ctx context.Context, proc protocol.Processor, filePath string, cf
 		// ones emitted during the replay.
 		elapsed    time.Duration
 		incomplete bool // cache file ends in a torn record
+		sent       bool // at least one record was written to the upstream
 	)
+	defer func() {
+		if sent {
+			noteSend(filePath, outcome)
+		}
+	}()
 
 	for {
 		msg, readErr := readProtoMessage(f)
@@ -1142,6 +1148,7 @@ func flushFile(ctx context.Context, proc protocol.Processor, filePath string, cf
 		}); err != nil {
 			return fmt.Errorf("failed to send flushed message to upstream: %w", err)
 		}
+		sent = true
 
 		if accept := msg.GetAcceptMsg(); accept != nil {
 			if !sawAccept {
