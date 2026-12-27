@@ -286,6 +286,27 @@ upstream's `ServerHello`, so a client there can observe an upstream outage as a
 delayed or absent greeting. Here it cannot — again matching C's `store_first`
 timing, which sends the greeting up front for the same reason.
 
+The journal is what the server's acknowledgements rest on:
+
+- Each message is written to the journal before the server goes on, and a
+  commit point is sent only after the journal and its directory entry have been
+  fsynced. A stalled cache disk therefore stalls the client.
+- A journal that cannot be opened or written refuses the command, or ends the
+  session: nothing further is accepted for it, and nothing is acknowledged that
+  is not on disk. Messages sent after the `ExitMessage` are refused.
+- A journal has one owner at a time. A lock on the file keeps out a second
+  daemon sharing the cache directory.
+
+A `RestartMessage` resumes a session from its journal, and is refused when the
+journal
+
+- still has an owner: the old connection, which the server keeps until it
+  notices it is gone, a flush in progress, or another daemon;
+- does not exist (it was delivered or parked, or the `log_id` is unknown);
+- already holds the `ExitMessage`, or cannot be parsed;
+- is asked to resume at a `resume_point` that is missing, malformed, or beyond
+  the elapsed time it holds.
+
 ### A note on `require_upstream`
 
 Because relay mode is store-and-forward, an upstream outage does not stop people

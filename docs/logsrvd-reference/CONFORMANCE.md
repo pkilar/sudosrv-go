@@ -12,16 +12,16 @@
 | [Wire Protocol & Message State Machine](02-protocol.md) | 54 | 24 | 1 | 21 | 5 | 1 | 2 |
 | [Configuration Surface & Defaults](03-configuration.md) | 69 | 19 | 15 | 10 | 7 | 13 | 5 |
 | [Local I/O Log Storage Format](04-local-storage.md) | 51 | 27 | 1 | 12 | 9 | 2 | 0 |
-| [Relay Mode & Store-and-Forward](05-relay.md) | 54 | 26 | 7 | 8 | 6 | 2 | 5 |
+| [Relay Mode & Store-and-Forward](05-relay.md) | 54 | 26 | 8 | 8 | 6 | 1 | 5 |
 | [TLS, Authentication & Security Posture](06-tls-and-security.md) | 41 | 12 | 2 | 15 | 3 | 8 | 1 |
 | [Producer-Side Recording & Timing](07-producer.md) | 8 | 7 | 0 | 0 | 1 | 0 | 0 |
-| **Total** | **322** | **129** | **27** | **83** | **36** | **32** | **15** |
+| **Total** | **322** | **129** | **28** | **83** | **36** | **31** | **15** |
 
 Severity of the 178 requirements that are not `MATCH`/`NA`:
 
 | breaking | high | medium | low | informational |
 |--:|--:|--:|--:|--:|
-| 0 | 0 | 0 | 148 | 30 |
+| 0 | 0 | 0 | 147 | 31 |
 
 ## Priority findings
 
@@ -288,56 +288,56 @@ Spec: [`05-relay.md`](05-relay.md)
 | `RELAY-002` | `store_first` selects the journal path and is forced off wi… | INTENTIONAL | low | `README.md:145-157; internal/config/config.go:69-82` | Operators cannot express C's streaming relay; the behavioral impact of that absence is scored under RELAY-003/RELAY-010, not here. |
 | `RELAY-003` | In real-time relay mode the downstream `ServerHello` is def… | INTENTIONAL | low | `internal/connection/handler.go:582-601; internal/relay/sess…` | Deliberate: a client cannot read an upstream outage off a delayed/absent ServerHello, since the greeting is answered from local config before any upstream dial — C's own store_first timing.… |
 | `RELAY-004` | The `ServerHello` sent downstream is the relay's own, not t… | MATCH | none | `internal/connection/handler.go:487-493` | — |
-| `RELAY-005` | The relay synthesizes its own upstream `ClientHello` | MATCH | none | `internal/relay/session.go:983-989` | — |
-| `RELAY-006` | Relay hosts are tried in configuration order until one conn… | PARTIAL | low | `internal/config/config.go:62; internal/relay/session.go:959…` | A two-upstream deployment cannot be expressed. With one host configured the observable behavior is identical to C — a missing option, not a behavioral divergence. |
-| `RELAY-007` | Upstream sockets are non-blocking, with optional TCP keepal… | MATCH | none | `internal/relay/session.go:959-975` | — |
-| `RELAY-008` | `relay.connect_timeout` bounds the TCP connect and the TLS… | PARTIAL | low | `internal/relay/session.go:959-975,1000-1014; internal/confi…` | An upstream slower than 5s fails the connect (or a flush operation) where C would have waited 30s. The cache file is retained and retried, so nothing is lost; C's at-least-once duplicate-on… |
-| `RELAY-009` | A failed upstream TLS handshake falls through to the next r… | PARTIAL | informational | `internal/relay/session.go:280-294,959-998` | None beyond RELAY-006; scoring it twice inflates the count. |
+| `RELAY-005` | The relay synthesizes its own upstream `ClientHello` | MATCH | none | `internal/relay/session.go:1022-1028` | — |
+| `RELAY-006` | Relay hosts are tried in configuration order until one conn… | PARTIAL | low | `internal/config/config.go:62; internal/relay/session.go:998…` | A two-upstream deployment cannot be expressed. With one host configured the observable behavior is identical to C — a missing option, not a behavioral divergence. |
+| `RELAY-007` | Upstream sockets are non-blocking, with optional TCP keepal… | MATCH | none | `internal/relay/session.go:998-1014` | — |
+| `RELAY-008` | `relay.connect_timeout` bounds the TCP connect and the TLS… | PARTIAL | low | `internal/relay/session.go:998-1014,1039-1053; internal/confi…` | An upstream slower than 5s fails the connect (or a flush operation) where C would have waited 30s. The cache file is retained and retried, so nothing is lost; C's at-least-once duplicate-on… |
+| `RELAY-009` | A failed upstream TLS handshake falls through to the next r… | PARTIAL | informational | `internal/relay/session.go:314-331,998-1037` | None beyond RELAY-006; scoring it twice inflates the count. |
 | `RELAY-010` | Exhausting the relay list produces a specific error to the… | INTENTIONAL | low | `internal/config/config.go:115-126; internal/relay/session.g…` | Deliberate fail-open: a privileged command runs during an upstream outage that C's default would have refused, and the record is delivered late rather than lost. Rationale at internal/confi… |
-| `RELAY-011` | Client messages are forwarded byte-for-byte, re-framed only | PARTIAL | informational | `internal/relay/session.go:1019-1032,1035-1053` | None observable to a real sudo client or a real sudo_logsrvd upstream; only a byte-exact proxy test would see it. 'low' overstates a difference with no reachable outcome. |
-| `RELAY-012` | Forwarding order is the receive order | MATCH | none | `internal/relay/session.go:547-554,356-376,859-901` | — |
+| `RELAY-011` | Client messages are forwarded byte-for-byte, re-framed only | PARTIAL | informational | `internal/relay/session.go:1058-1071,1074-1092` | None observable to a real sudo client or a real sudo_logsrvd upstream; only a byte-exact proxy test would see it. 'low' overstates a difference with no reachable outcome. |
+| `RELAY-012` | Forwarding order is the receive order | MATCH | none | `internal/relay/session.go:547-554,393-413,898-940` | — |
 | `RELAY-013` | No local logging occurs in relay mode | MATCH | none | `internal/connection/handler.go:614-618,752-773` | — |
-| `RELAY-014` | In real-time relay mode the server never generates a `commi… | NA | none | `internal/relay/session.go:556-586; README.md:145-157` | none |
-| `RELAY-015` | Upstream `commit_point` values are forwarded verbatim | NA | none | `internal/relay/session.go:903-957` | none |
-| `RELAY-016` | A `commit_point` received before `RUNNING` is a protocol er… | NA | none | `internal/relay/session.go:930-957` | No downstream forwarding of upstream commit points exists, and the flush has no connection state machine to violate, so 'commit_point received before RUNNING' has no meaning. readUpstreamAc… |
+| `RELAY-014` | In real-time relay mode the server never generates a `commi… | NA | none | `internal/relay/session.go:556-585; README.md:145-157` | none |
+| `RELAY-015` | Upstream `commit_point` values are forwarded verbatim | NA | none | `internal/relay/session.go:942-996` | none |
+| `RELAY-016` | A `commit_point` received before `RUNNING` is a protocol er… | NA | none | `internal/relay/session.go:969-996` | No downstream forwarding of upstream commit points exists, and the flush has no connection state machine to violate, so 'commit_point received before RUNNING' has no meaning. readUpstreamAc… |
 | `RELAY-017` | The first `commit_point` after `EXITED` finalizes the sessi… | MATCH | none | `internal/relay/session.go (flushFile durability barrier, re…` | — |
-| `RELAY-018` | Upstream `log_id` is forwarded unmodified | NA | none | `internal/relay/session.go:883-896; internal/relay/session.g…` | none |
-| `RELAY-019` | `log_id` handling is skipped when there is no downstream cl… | MATCH | none | `internal/relay/session.go:886-894,930-957` | — |
-| `RELAY-020` | Upstream `error` messages are relayed and stop relay I/O | MATCH | none | `internal/relay/session.go:945-949,903-917` | — |
-| `RELAY-021` | Upstream `abort` messages are relayed but do not stop relay… | MATCH | none | `internal/relay/session.go:948-949` | — |
+| `RELAY-018` | Upstream `log_id` is forwarded unmodified | NA | none | `internal/relay/session.go:922-935; internal/relay/session.g…` | none |
+| `RELAY-019` | `log_id` handling is skipped when there is no downstream cl… | MATCH | none | `internal/relay/session.go:925-933,969-996` | — |
+| `RELAY-020` | Upstream `error` messages are relayed and stop relay I/O | MATCH | none | `internal/relay/session.go:984-988,942-956` | — |
+| `RELAY-021` | Upstream `abort` messages are relayed but do not stop relay… | MATCH | none | `internal/relay/session.go:987-988` | — |
 | `RELAY-022` | Premature upstream EOF is reported to the client | MATCH | none | `internal/relay/session.go readUpstreamAck` | — |
-| `RELAY-023` | Relay read and write events carry no timeout | DIVERGENT | low | `internal/relay/session.go:1000-1014,877-881,930-943` | Strictly better for liveness: a mute upstream fails the flush and is retried instead of stalling forever. The operator-visible cost is a retry — and therefore a full re-send/duplicate upstr… |
+| `RELAY-023` | Relay read and write events carry no timeout | DIVERGENT | low | `internal/relay/session.go:1039-1053,916-920,969-982` | Strictly better for liveness: a mute upstream fails the flush and is retried instead of stalling forever. The operator-visible cost is a retry — and therefore a full re-send/duplicate upstr… |
 | `RELAY-024` | 2 MB message-size ceiling applies in both directions | MATCH | none | `internal/protocol/processor.go:20,177-178,241-242; internal…` | — |
-| `RELAY-025` | A `RestartMessage` is forwarded verbatim in real-time relay… | NA | none | `internal/connection/handler.go:686-705; internal/relay/sess…` | none |
-| `RELAY-026` | Journal files live in `relay_dir/{incoming,outgoing}/<uuid>` | DIVERGENT | low | `internal/relay/session.go:149-158; internal/config/config.g…` | Operator-visible layout only — no client or upstream contract depends on it, and the tighter 0700 is a security improvement over C's 0711-masked default. |
-| `RELAY-027` | Journal files are created mode 0600 and `O_NOFOLLOW` | PARTIAL | low | `internal/relay/session.go:323 (os.OpenFile 0600), 149-151 (…` | A symlink planted in the cache directory would be followed on create/append/flush. Exploitation requires write access to a daemon-owned 0700 directory, so the practical exposure is small, b… |
-| `RELAY-028` | Each journal is held under a non-blocking exclusive file lo… | ABSENT | low | `internal/relay/session.go:323,203-208,754-789 (no syscall.F…` | Two daemons sharing a cache directory, or a hand-driven sendlog restart against a live session, can interleave records; the file stays parseable but the replayed session is out of order. No… |
-| `RELAY-029` | Journal record framing matches the wire protocol exactly | MATCH | none | `internal/relay/session.go:1019-1032,1035-1053` | — |
+| `RELAY-025` | A `RestartMessage` is forwarded verbatim in real-time relay… | NA | none | `internal/connection/handler.go:686-705; internal/relay/sess…` | Streaming relay mode is not implemented. Store-and-forward resumes locally and refuses a restart if the journal is owned, missing, complete or unparseable, or resume_point is missing, malfo… |
+| `RELAY-026` | Journal files live in `relay_dir/{incoming,outgoing}/<uuid>` | DIVERGENT | low | `internal/relay/session.go:151-160; internal/config/config.g…` | Operator-visible layout only — no client or upstream contract depends on it, and the tighter 0700 is a security improvement over C's 0711-masked default. |
+| `RELAY-027` | Journal files are created mode 0600 and `O_NOFOLLOW` | PARTIAL | low | `internal/relay/ownership.go:65-83; internal/relay/journal.g…` | A symlink planted in the cache directory would be followed on create/append/flush. Exploitation requires write access to a daemon-owned 0700 directory, so the practical exposure is small, b… |
+| `RELAY-028` | Each journal is held under a non-blocking exclusive file lo… | MATCH | none | `internal/relay/ownership.go:41-100; internal/relay/session.…` | — |
+| `RELAY-029` | Journal record framing matches the wire protocol exactly | MATCH | none | `internal/relay/session.go:1058-1071,1074-1092` | — |
 | `RELAY-030` | `ClientHello` and `RestartMessage` are never journalled | MATCH | none | `internal/relay/session.go` | — |
-| `RELAY-031` | Journal writes are buffered and never fsynced | MATCH | none | `internal/relay/session.go:556-586,328-338` | — |
+| `RELAY-031` | Journal writes are buffered and never fsynced | INTENTIONAL | informational | `internal/relay/journal.go:88-130; internal/relay/session.go…` | Stricter than C: the relay fsyncs the journal and its directory before every commit_point, so a client is never told a record is stored while it is only buffered. Cost: a stalled cache disk… |
 | `RELAY-032` | `store_first` answers the client immediately, without the u… | MATCH | none | `internal/connection/handler.go:487-493,201-301` | — |
-| `RELAY-033` | `store_first` `log_id` is base64 of the journal UUID with a… | MATCH | none | `internal/relay/session.go:156-158,522-528; internal/connect…` | — |
-| `RELAY-034` | A sub-command Accept during a journalled session reuses the… | MATCH | none | `internal/relay/session.go:591-609; internal/connection/hand…` | — |
-| `RELAY-035` | `store_first` generates local commit points on the normal s… | PARTIAL | low | `internal/relay/session.go:556-586,42-43,442-461` | Benign for the stock client, which only needs the final value to leave CLOSING (log_client.c handle_commit_point); an idle session simply gets its next commit late. |
-| `RELAY-036` | `journal_restart()` resolves the log_id to `incoming/<uuid>… | PARTIAL | low | `internal/relay/session.go:195-235` | A malformed log_id yields 'no cached session for log_id' instead of 'unable to parse log_id'. No behavioral difference beyond the message. |
-| `RELAY-037` | Journal seek must land exactly on the resume point | INTENTIONAL | low | `internal/relay/session.go:190-194,226-229,320-349` | With sendlog -R, the session delivered upstream can contain the overlap region twice, so sudoreplay shows repeated output for that interval, where C would have refused the restart. Unreacha… |
-| `RELAY-038` | After a restart, journal writes overwrite from the seek pos… | INTENTIONAL | low | `internal/relay/session.go:320-349,190-194` | C's garbage-trailing-record wart cannot occur; the trade is the duplicated overlap scored under RELAY-037. |
-| `RELAY-039` | `ExitMessage` finalizes the journal and moves it to `outgoi… | DIVERGENT | low | `internal/relay/session.go:356-376,240-317` | Operator-visible layout, plus a narrow race in which a restart against an already-exited, mid-flush session appends to an inode that retireCacheFile then removes, losing the appended record… |
-| `RELAY-040` | A finished `store_first` session relays immediately, not vi… | MATCH | none | `internal/relay/session.go:240-317,256-265` | — |
-| `RELAY-041` | Journal replay reads the journal as if it were a client soc… | PARTIAL | low | `internal/relay/session.go:845-901,1035-1053` | A cache file poisoned with an out-of-state record (see RELAY-030) is forwarded to the upstream and rejected there rather than being caught locally, converting a local parse failure into a p… |
+| `RELAY-033` | `store_first` `log_id` is base64 of the journal UUID with a… | MATCH | none | `internal/relay/session.go:158-160,522-528; internal/connect…` | — |
+| `RELAY-034` | A sub-command Accept during a journalled session reuses the… | MATCH | none | `internal/relay/session.go:594-612; internal/connection/hand…` | — |
+| `RELAY-035` | `store_first` generates local commit points on the normal s… | PARTIAL | low | `internal/relay/session.go:581-658,60-61,515-534` | Benign for the stock client, which only needs the final value to leave CLOSING (log_client.c handle_commit_point); an idle session simply gets its next commit late. |
+| `RELAY-036` | `journal_restart()` resolves the log_id to `incoming/<uuid>… | PARTIAL | low | `internal/relay/session.go:279-336; internal/relay/ownership…` | A malformed log_id yields 'no cached session for log_id' instead of 'unable to parse log_id'. No behavioral difference beyond the message. |
+| `RELAY-037` | Journal seek must land exactly on the resume point | INTENTIONAL | low | `internal/relay/restart.go:14-56; internal/relay/session.go:…` | Refuses a resume_point that is missing, malformed or past the elapsed time held, and an owned, missing, complete or unparseable journal. One inside the journal need not be a record boundary… |
+| `RELAY-038` | After a restart, journal writes overwrite from the seek pos… | INTENTIONAL | low | `internal/relay/session.go:279-336; internal/relay/restart.g…` | C's garbage-trailing-record wart cannot occur; the trade is the duplicated overlap scored under RELAY-037. |
+| `RELAY-039` | `ExitMessage` finalizes the journal and moves it to `outgoi… | DIVERGENT | low | `internal/relay/session.go:393-413,255-355` | Operator-visible layout, plus a narrow race in which a restart against an already-exited, mid-flush session appends to an inode that retireCacheFile then removes, losing the appended record… |
+| `RELAY-040` | A finished `store_first` session relays immediately, not vi… | MATCH | none | `internal/relay/session.go:255-355,277-285` | — |
+| `RELAY-041` | Journal replay reads the journal as if it were a client soc… | PARTIAL | low | `internal/relay/session.go:884-940,1074-1092` | A cache file poisoned with an out-of-state record (see RELAY-030) is forwarded to the upstream and rejected there rather than being caught locally, converting a local parse failure into a p… |
 | `RELAY-042` | A successful replay unlinks the journal and pumps the queue | INTENTIONAL | low | `internal/relay/session.go (flushFile retirement switch, dea…` | The unlink condition now matches: a journal is removed only after the upstream's final commit_point for an I/O session, or after a fully transmitted event-only session, which C treats as co… |
-| `RELAY-043` | Journals are re-queued only from the `CONNECTING` state | DIVERGENT | low | `internal/relay/session.go:272-316` | Failures C strands until the next daemon start are retried here, which is more delivery — but see RELAY-044: those in-process retries carry no backoff, so 'strictly better' is only true for… |
+| `RELAY-043` | Journals are re-queued only from the `CONNECTING` state | DIVERGENT | low | `internal/relay/session.go:310-354` | Failures C strands until the next daemon start are retried here, which is more delivery — but see RELAY-044: those in-process retries carry no backoff, so 'strictly better' is only true for… |
 | `RELAY-044` | Retry uses a fixed interval, with no backoff, jitter or att… | MATCH | none | `internal/relay/session.go run` | — |
-| `RELAY-045` | The outgoing queue drains one journal at a time | DIVERGENT | low | `internal/relay/session.go:699-751,240-317` | Higher upstream concurrency after an outage than C would produce, capped at 5 for the recovery path; C's stall-until-some-other-event failure mode is absent. |
+| `RELAY-045` | The outgoing queue drains one journal at a time | DIVERGENT | low | `internal/relay/session.go:707-763,255-355` | Higher upstream concurrency after an outage than C would produce, capped at 5 for the recovery path; C's stall-until-some-other-event failure mode is absent. |
 | `RELAY-046` | The queue is skipped entirely when no relay host is configu… | MATCH | none | `internal/server/server.go:136-143,174-182; internal/config/…` | — |
-| `RELAY-047` | Startup recovery scans only `outgoing/`, only UUID-named en… | DIVERGENT | low | `internal/relay/session.go:648-684; internal/server/server.g…` | A stray foo.log would be attempted and fail at parse. The substantive difference favours Go: sessions still open when the daemon died are recovered and their cached prefix delivered, wherea… |
-| `RELAY-048` | Startup fails if the outgoing directory cannot be opened | MATCH | none | `internal/relay/session.go:651-655; internal/server/server.g…` | — |
+| `RELAY-047` | Startup recovery scans only `outgoing/`, only UUID-named en… | DIVERGENT | low | `internal/relay/session.go:629-692; internal/server/server.g…` | A stray foo.log would be attempted and fail at parse. The substantive difference favours Go: sessions still open when the daemon died are recovered and their cached prefix delivered, wherea… |
+| `RELAY-048` | Startup fails if the outgoing directory cannot be opened | MATCH | none | `internal/relay/session.go:632-654; internal/server/server.g…` | — |
 | `RELAY-049` | An upstream that permanently rejects a journal causes indef… | INTENTIONAL | informational | `internal/relay/session.go (ErrUpstreamRejected, deadLetter,…` | This requirement documents a C behavior rather than a contract: a journal the upstream answers with an error stays in outgoing/ and is retried on every subsequent start, forever, with no po… |
 | `RELAY-050` | Reject-only and alert-only sessions are lost in `store_firs… | MATCH | none | `internal/connection/handler.go:370-384,614-618` | — |
 | `RELAY-051` | Shutdown does not drain relay connections | MATCH | none | `internal/server/server.go:278-340; internal/relay/session.g…` | — |
 | `RELAY-052` | `SIGHUP` does not disturb in-flight relay connections | MATCH | none | `internal/server/server.go:342-384,386-400; internal/connect…` | — |
 | `RELAY-053` | `SIGUSR1` dumps the outgoing queue | ABSENT | low | `internal/server/server.go:278-293 (signal.Notify covers onl…` | kill -USR1 is silent. Partial equivalent exists via the optional management API (GET /api/v1/sessions exposes state, phase and cache path) but it is off by default and lists no pending-flus… |
-| `RELAY-054` | Store-and-forward is at-least-once; real-time relay is at-m… | MATCH | none | `internal/relay/session.go:818-844,845-917,272-316` | — |
+| `RELAY-054` | Store-and-forward is at-least-once; real-time relay is at-m… | MATCH | none | `internal/relay/session.go:841-883,884-956,310-354` | — |
 
 ### TLS, Authentication & Security Posture
 
