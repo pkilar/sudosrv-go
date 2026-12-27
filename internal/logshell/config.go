@@ -59,9 +59,9 @@ type Config struct {
 
 	// LogStdin, LogStdout and LogStderr record the streams of a session with no
 	// terminal (`ssh -T host`, `ssh host bash`, `sh -s <script`). They are
-	// pointers because unset differs from both values: unset records the stream
-	// unless a force_command route matched the client's command, true records
-	// it for routed commands too, and false never records it.
+	// pointers so that unset, which records the stream, differs from false,
+	// which does not. A force_command route with record: false records none of
+	// them, whatever is set here.
 	LogStdin  *bool `yaml:"log_stdin"`
 	LogStdout *bool `yaml:"log_stdout"`
 	LogStderr *bool `yaml:"log_stderr"`
@@ -714,6 +714,7 @@ func (c *Config) Warnings() []string {
 		w = append(w, "log_ttyout is false: an interactive session records essentially nothing")
 	}
 	w = append(w, c.streamWarnings()...)
+	w = append(w, c.routeWarnings()...)
 	for name, shell := range c.Shells {
 		if st, err := os.Stat(shell); err != nil {
 			w = append(w, fmt.Sprintf("shells[%s]: %s is not present on this host", name, shell))
@@ -756,12 +757,8 @@ func (c *Config) streamWarnings() []string {
 		{"log_stderr", c.LogStderr},
 	}
 	var off []string
-	unset := false
 	for _, t := range toggles {
-		switch {
-		case t.setting == nil:
-			unset = true
-		case !*t.setting:
+		if t.setting != nil && !*t.setting {
 			off = append(off, t.key)
 		}
 	}
@@ -770,22 +767,70 @@ func (c *Config) streamWarnings() []string {
 			"`ssh host bash` or `ssh -T host`, runs with that input or output unrecorded. "+
 			"Remove the setting to record it.", strings.Join(off, ", ")))
 	}
-	if !unset {
-		return w
-	}
+	return w
+}
+
+// routeWarnings reports routes with record: false whose program is not the
+// single-purpose one that setting is meant for, or could be replaced by one.
+func (c *Config) routeWarnings() []string {
+	var w []string
 	for _, name := range slices.Sorted(maps.Keys(c.ForceCommand.Routes)) {
 		route := c.ForceCommand.Routes[name]
+		if !route.unrecorded() {
+			continue
+		}
 		program := route.Command
 		if len(route.Exec) > 0 {
 			program = route.Exec[0]
 		}
-		if c.isShell(program) {
-			w = append(w, fmt.Sprintf("force_command.routes[%s] runs %s, a shell: the streams "+
-				"of a routed command are recorded only if log_stdin, log_stdout and log_stderr "+
-				"are true", name, program))
+		// git-shell runs whatever the user put in ~/git-shell-commands.
+		if c.isShell(program) || filepath.Base(program) == "git-shell" {
+			w = append(w, fmt.Sprintf("force_command.routes[%s] has record: false and runs %s, "+
+				"a shell: what is typed into it is not recorded", name, program))
+		}
+		if dir := replaceableBy(program); dir != "" {
+			w = append(w, fmt.Sprintf("force_command.routes[%s] has record: false and %s can be "+
+				"written by users other than root: a recorded user who can write it can put "+
+				"any program there and run it unrecorded", name, dir))
 		}
 	}
 	return w
+}
+
+// replaceableBy returns the first of program, what it links to and the
+// directories above them that someone other than root can write, or "". An
+// entry of a sticky directory cannot be replaced by others than its owner, so
+// such a directory does not count.
+func replaceableBy(program string) string {
+	paths := []string{program}
+	if target, err := filepath.EvalSymlinks(program); err == nil && target != program {
+		paths = append(paths, target)
+	}
+	for _, path := range paths {
+		for {
+			if st, err := os.Stat(path); err == nil && writableByOthers(st) {
+				return path
+			}
+			parent := filepath.Dir(path)
+			if parent == path {
+				break
+			}
+			path = parent
+		}
+	}
+	return ""
+}
+
+func writableByOthers(st os.FileInfo) bool {
+	if st.IsDir() && st.Mode()&os.ModeSticky != 0 {
+		return false
+	}
+	owner, ok := st.Sys().(*syscall.Stat_t)
+	if !ok {
+		return false
+	}
+	perm := st.Mode().Perm()
+	return owner.Uid != 0 || perm&0o002 != 0 || (owner.Gid != 0 && perm&0o020 != 0)
 }
 
 // isShell reports whether program is a general-purpose shell, by the shells map

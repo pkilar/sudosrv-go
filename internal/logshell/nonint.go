@@ -58,11 +58,10 @@ type RunSpec struct {
 	// whether any stream is being captured.
 	Config *Config
 
-	// Routed reports that a force_command route matched the client's command,
-	// so what runs is a program the configuration named for it -- an sftp
-	// server, rrsync, git-shell -- rather than a shell. Its streams are recorded
-	// only where the configuration says so explicitly. The zero value records.
-	Routed bool
+	// Unrecorded reports that the force_command route which matched has
+	// record: false, so the streams of a session with no terminal are not
+	// recorded. The zero value records.
+	Unrecorded bool
 
 	// Invocation is argv[0] and the arguments handed through to the shell. Its
 	// zero value is legitimate -- that is a shell started with no arguments.
@@ -113,12 +112,12 @@ func (s streamCapture) any() bool { return s.stdin || s.stdout || s.stderr }
 
 // capturedStreams applies the configuration to this session.
 func (spec RunSpec) capturedStreams() streamCapture {
-	record := func(setting *bool) bool {
-		if setting != nil {
-			return *setting
-		}
-		return !spec.Routed
+	// A route that sets its streams aside is more particular than the
+	// settings for all sessions, so it comes first.
+	if spec.Unrecorded {
+		return streamCapture{}
 	}
+	record := func(setting *bool) bool { return setting == nil || *setting }
 	cfg := spec.Config
 	return streamCapture{stdin: record(cfg.LogStdin), stdout: record(cfg.LogStdout), stderr: record(cfg.LogStderr)}
 }
@@ -131,10 +130,10 @@ func (spec RunSpec) capturedStreams() streamCapture {
 // relayed through logsh byte for byte, with end-of-file passed on and the
 // producer held back when the consumer or the log server is slow.
 //
-// A command matched by a force_command route (spec.Routed) is recorded as
-// METADATA ONLY -- who ran what, when, and how it exited -- with the streams
-// passed through untouched, so a 10 GB transfer does not produce a 10 GB
-// transcript. log_stdin / log_stdout / log_stderr override either default.
+// A command matched by a force_command route is recorded the same way. A route
+// with record: false (spec.Unrecorded) is recorded as METADATA ONLY -- who ran
+// what, when, and how it exited -- with the streams passed through untouched,
+// so a 10 GB transfer does not produce a 10 GB transcript.
 func RunNonInteractive(ctx context.Context, spec RunSpec) (Outcome, error) {
 	return runPassthrough(ctx, spec,
 		Nesting{SudoUID: -1, SudoGID: -1}, spec.capturedStreams())

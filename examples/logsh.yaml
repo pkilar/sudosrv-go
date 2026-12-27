@@ -59,12 +59,12 @@ log_ttyin: false # session input  (off by default)
 # file transfers included. Secrets piped to a command are recorded as sent: the
 # server's password filter does not look at these streams.
 #
-# A command matched by a force_command route (sftp-server, rrsync, git-shell) is
-# the exception: unset, it is recorded as METADATA ONLY -- who ran what, when,
-# how it exited -- with its streams passed straight through.
+# A command matched by a force_command route is recorded the same way. The one
+# exception is a route with `record: false` (see force_command below): it is
+# recorded as METADATA ONLY -- who ran what, when, how it exited -- with its
+# streams passed straight through, whatever is set here.
 #
 #   false   never record that stream
-#   true    record it for routed commands as well
 #
 # Note that interactive sessions are unaffected by these three -- a PTY session
 # is governed by log_ttyin/log_ttyout above.
@@ -306,6 +306,12 @@ force_command:
   # which is exactly what sshd does with no ForceCommand at all. So this table
   # is for commands that CANNOT run as-is -- not for restricting what root may
   # do. Restriction belongs in the certificate's critical options.
+  # A route's streams are recorded, like any other command's, unless the route
+  # says `record: false`. Set that only for a program that moves bulk data and
+  # cannot be made to run anything else.
+  #
+  # UPGRADING: earlier releases recorded no routed command's streams. Routes of
+  # your own are now recorded; add `record: false` where you want them as before.
   routes:
     # The one entry most deployments need. internal-sftp is implemented
     # in-process inside sshd and has no binary to exec, so it must be
@@ -335,13 +341,17 @@ force_command:
     # than guessing from the list above.
     # internal-sftp:
     #   exec: [/usr/libexec/openssh/sftp-server, -l, INFO]
+    #   record: false
 
     # Optional. rrsync reads $SSH_ORIGINAL_COMMAND itself, so a fixed argv is
     # all it needs. Note this CONFINES rsync to one subtree, which is a policy
     # decision rather than a logging one -- leave it out unless you want that.
+    # What it moves is recorded byte for byte unless you add `record: false`.
     # rsync:
     #   exec: [/usr/bin/rrsync, -no-del, /srv]
 
     # Optional. Runs: git-shell -c "<the client's command>"
+    # Do NOT add `record: false`: git-shell runs any program the user has put in
+    # ~/git-shell-commands.
     # git-shell:
     #   command: /usr/bin/git-shell

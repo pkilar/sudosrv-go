@@ -16,9 +16,9 @@ import (
 )
 
 // A forced command with no terminal is recorded stream by stream unless a route
-// matched it. The log server is unreachable, so what each session recorded is
+// with record: false matched it. The log server is unreachable, so what each session recorded is
 // left in its journal for the test to read.
-func TestForcedCommandStreamsAreRecordedUnlessRouted(t *testing.T) {
+func TestForcedCommandStreamsAreRecordedUnlessTheRouteSaysNot(t *testing.T) {
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
@@ -33,8 +33,10 @@ func TestForcedCommandStreamsAreRecordedUnlessRouted(t *testing.T) {
 	}{
 		"unmatched command":           {"cat", true},
 		"route name followed by more": {"internal-sftp; cat", true},
-		"matched exec route":          {"internal-sftp", false},
-		"matched command route":       {"git-upload-pack repo", false},
+		"matched exec route":          {"rsync --server", true},
+		"matched command route":       {"git-upload-pack repo", true},
+		"exec route set aside":        {"internal-sftp", false},
+		"command route set aside":     {"git-receive-pack repo", false},
 	} {
 		t.Run(name, func(t *testing.T) {
 			// Each waits out the journal's delivery retries.
@@ -51,8 +53,10 @@ func TestForcedCommandStreamsAreRecordedUnlessRouted(t *testing.T) {
 				"shells:\n  sh: /bin/sh\n" +
 				"server:\n  log_servers: [\"" + deadServer + "\"]\n  journal_directory: " + journal + "\n" +
 				"force_command:\n  shell: /bin/sh\n  routes:\n" +
-				"    internal-sftp:\n      exec: [/bin/cat]\n" +
-				"    git-upload-pack:\n      command: " + echo + "\n"
+				"    internal-sftp:\n      exec: [/bin/cat]\n      record: false\n" +
+				"    rsync:\n      exec: [/bin/cat]\n" +
+				"    git-upload-pack:\n      command: " + echo + "\n" +
+				"    git-receive-pack:\n      command: " + echo + "\n      record: false\n"
 			if err := os.WriteFile(cfgPath, []byte(cfg), 0o600); err != nil {
 				t.Fatal(err)
 			}

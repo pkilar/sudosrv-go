@@ -45,7 +45,18 @@ type Route struct {
 	// command as ONE argv element that is never re-split and never passed
 	// through a shell by logsh. This is the shape git-shell expects.
 	Command string `yaml:"command"`
+
+	// Record says whether the streams of a session this route matched are
+	// recorded when it has no terminal. They are, like any other command's,
+	// unless this is false. Set false only for a program that moves bulk data
+	// and cannot be made to run anything else, such as an sftp server: what
+	// passes through it is then not recorded at all, whatever log_stdin,
+	// log_stdout and log_stderr say.
+	Record *bool `yaml:"record"`
 }
+
+// unrecorded reports that the configuration set the route's streams aside.
+func (r Route) unrecorded() bool { return r.Record != nil && !*r.Record }
 
 // RouteKind is what a resolved target turns out to be.
 type RouteKind int
@@ -93,6 +104,10 @@ type Target struct {
 
 	// Original is SSH_ORIGINAL_COMMAND verbatim, for the session record.
 	Original string
+
+	// Unrecorded reports that the route which matched has record: false. The
+	// zero value records.
+	Unrecorded bool
 }
 
 // Routed reports whether a route matched, so the target runs what the
@@ -143,17 +158,19 @@ func (f ForceCommandConfig) Resolve(original string) Target {
 				// appears in it; the client's string travels in the inherited
 				// SSH_ORIGINAL_COMMAND, as sshd would have delivered it.
 				return Target{
-					Kind:     RouteExec,
-					Path:     r.Exec[0],
-					Args:     append([]string(nil), r.Exec[1:]...),
-					Original: original,
+					Kind:       RouteExec,
+					Path:       r.Exec[0],
+					Args:       append([]string(nil), r.Exec[1:]...),
+					Original:   original,
+					Unrecorded: r.unrecorded(),
 				}
 			case r.Command != "":
 				return Target{
-					Kind:     RouteCommand,
-					Path:     r.Command,
-					Args:     []string{"-c", original},
-					Original: original,
+					Kind:       RouteCommand,
+					Path:       r.Command,
+					Args:       []string{"-c", original},
+					Original:   original,
+					Unrecorded: r.unrecorded(),
 				}
 			}
 			// r has neither Exec nor Command: a malformed entry (a "exce:" typo

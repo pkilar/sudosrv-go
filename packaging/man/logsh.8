@@ -170,8 +170,16 @@ is set to
 .BR false .
 A command matched by a
 .B force_command
-route is recorded as metadata only unless they are set to
-.BR true .
+route is recorded in the same way, unless the route says
+.BR "record: false" ,
+which leaves only its metadata recorded whatever those settings say.
+Set it only for a program that moves bulk data and can run nothing else;
+.B logsh \-validate
+warns about a shell,
+.BR git\-shell (1)
+or a program others than root can replace.
+Routes written for earlier releases, which recorded none of their streams, now
+record them.
 Data piped to a command is recorded as sent; the server's password filter does
 not apply to these streams.
 .PP

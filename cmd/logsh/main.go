@@ -470,7 +470,7 @@ func runSelftest(path string) int {
 				"scp fail for forced-command sessions.\n", label, logshell.SshdConfigPath)
 		if found := logshell.FindSftpServer(); found != "" {
 			_, _ = fmt.Fprintf(out, "      Add to force_command.routes:\n"+
-				"        internal-sftp:\n          exec: [%s, -l, INFO]\n", found)
+				"        internal-sftp:\n          exec: [%s, -l, INFO]\n          record: false\n", found)
 		} else {
 			_, _ = fmt.Fprintf(out, "      No sftp-server binary found in the usual locations.\n")
 		}

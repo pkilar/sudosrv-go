@@ -41,9 +41,15 @@ anything that execs the shell named in the account's passwd entry. Sessions
 without a terminal (`ssh -T host`, `ssh host bash`, `ssh host cmd`, scp, rsync,
 git-over-ssh) have their stdin, stdout and stderr recorded. As a login shell that
 includes every transferred byte, and sftp where sshd runs an external
-`sftp-server` through the shell; forced-command deployments can leave routed
-programs as [metadata only](logsh-forcecommand.md#7-what-gets-recorded), which
-also lists what capture costs.
+`sftp-server` through the shell. Forced-command deployments record routed programs
+too, and can set `record: false` on a route to keep a transfer program's session as
+[metadata only](logsh-forcecommand.md#7-what-gets-recorded), which also lists what
+capture costs.
+
+**Routes written for an earlier release are now recorded.** No routed command's
+streams used to be recorded. Add `record: false` to a route for a bulk transfer
+program if you want it to stay that way, and never to one for a shell or
+`git-shell`.
 
 **A configuration from an earlier release may switch this off.** The example
 `logsh.yaml` used to set `log_stdin`, `log_stdout` and `log_stderr` to `false`, and

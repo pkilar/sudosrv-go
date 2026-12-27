@@ -256,6 +256,7 @@ force_command:
   routes:
     internal-sftp:
       exec: [/usr/libexec/openssh/sftp-server, -l, INFO]   # path is per-distro
+      record: false   # do not record the files themselves; see section 7
 ```
 
 The binary lives in `/usr/libexec/openssh` on RHEL and Fedora,
@@ -346,9 +347,9 @@ FAIL  force_command.routes: /etc/ssh/sshd_config says 'Subsystem sftp internal-s
 | Session | Record |
 |---|---|
 | with a terminal | full `ttyout` transcript with timing, replayable with `sudoreplay` |
-| no terminal: `ssh -T host`, `ssh host bash`, `ssh host cmd`, `sh -s`, and `scp` or `rsync` without a route | `stdin`, `stdout` and `stderr` byte for byte, with who, what command, when and exit status |
-| no terminal, command matched by a route | attributable metadata only: who, what command, when, exit status |
-| sftp through a route | metadata, plus the sftp server's own per-operation syslog at `-l INFO` |
+| no terminal: `ssh -T host`, `ssh host bash`, `ssh host cmd`, `sh -s`, `scp`, `rsync`, and any command matched by a route | `stdin`, `stdout` and `stderr` byte for byte, with who, what command, when and exit status |
+| no terminal, command matched by a route with `record: false` | attributable metadata only: who, what command, when, exit status |
+| sftp through a route with `record: false` | metadata, plus the sftp server's own per-operation syslog at `-l INFO` |
 
 Whether there is a transcript or three separate streams is decided by **whether a
 terminal is attached, never by whether a command was supplied**. `ssh -t
@@ -360,16 +361,26 @@ A shell started without a terminal is still a shell. It runs whatever arrives on
 stdin, so its streams are recorded unless the configuration says otherwise.
 `log_stdin`, `log_stdout` and `log_stderr` control this:
 
-| Setting | Shell, and any unrouted command | Command matched by a route |
+| Setting | Shell, any unrouted command, and a routed one | Command matched by a route with `record: false` |
 |---|---|---|
 | unset (the default) | recorded | not recorded |
 | `false` | not recorded | not recorded |
-| `true` | recorded | recorded |
+| `true` | recorded | not recorded |
+
+A route's program is recorded like anything else unless the route says
+`record: false`, which is for a program that moves bulk data and cannot be made
+to run anything else, such as `sftp-server`. **Do not set it for `git-shell`.**
+`git-shell` runs whatever the user has put in `~/git-shell-commands`, so
+`ssh host git-shell` can start any program, including a shell.
 
 `logsh -validate` warns about a stream set to `false`. It also warns about a route
-whose program is a shell: a routed command's streams are not recorded by default,
-so routes are for programs that do only their own job (`sftp-server`, `rrsync`,
-`git-shell`), never a general shell.
+with `record: false` whose program is a shell or `git-shell`, or could be replaced
+by a user other than root because of who can write it or a directory above it.
+
+**Upgrading with your own routes.** Earlier releases did not record the streams of
+any routed command. They do now. To keep a transfer program unrecorded, add
+`record: false` to its route. This includes an `internal-sftp` route copied from an
+earlier example: without the setting, the files it transfers are recorded.
 
 Recorded streams reach the program and the client unchanged, end-of-file is
 passed on, a slow reader or log server holds the producer back, and exit status
@@ -392,9 +403,9 @@ and signals are preserved. What does differ, and is worth knowing:
   has closed it, as it does for an `ssh` client. Input is no longer forwarded
   once the command itself has exited.
 
-A command matched by a route is handed the client's own descriptors -- no pipe,
-no copying goroutine -- so an sftp transfer is full speed and does not produce a
-record the size of the payload.
+A route with `record: false` hands its program the client's own descriptors -- no
+pipe, no copying goroutine -- so an sftp transfer is full speed and does not
+produce a record the size of the payload.
 
 **`log_ttyin: false` does not mean keystrokes go unrecorded.** Terminal echo puts
 nearly everything typed into the `ttyout` stream regardless. What the setting

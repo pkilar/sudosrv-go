@@ -258,7 +258,7 @@ later change in this series closes the rest, or the row says what remains.
 
 | ID | STRIDE | Threat | Actor | Sev | Status | Where |
 |---|---|---|---|---|---|---|
-| LSH-1 | R | A shell with no terminal on stdin (`ssh -T host`, `ssh host bash`) is recorded as metadata only under the default settings: any number of commands, and the record names only the interpreter | A3 | **High** | Partly fixed | `internal/logshell/nonint.go:101-118`; `cmd/logsh/session.go:162-166` |
+| LSH-1 | R | A shell with no terminal on stdin (`ssh -T host`, `ssh host bash`) is recorded as metadata only under the default settings: any number of commands, and the record names only the interpreter | A3 | **High** | Fixed | `internal/logshell/nonint.go:101-118`; `cmd/logsh/session.go:162-166` |
 | LSH-2 | R | The interactive recorder handles no SIGHUP/SIGTERM/SIGINT/SIGQUIT: a dropped connection kills it before finalisation. Journal mode: the session is never delivered (left as `*.journal`, later judged corrupt). Stream mode: no exit record. Certificate-expiry enforcement dies with it | A3, A8 | **High** | Fixed | `internal/logshell/relay.go:106-265` |
 | LSH-3 | R | The nested-session skip trusts `LOGSH_SESSION` from the environment and any ancestor whose process name looks like logsh; an outer logsh that itself records nothing also counts. Result: an unrecorded root shell with one INFO line | A3, A4 | **High** | Fixed | `internal/logshell/nested.go:88-162, 211-216` |
 | LSH-4 | R | One failed or blocked write to the user's terminal ends output recording while the shell keeps running (`su - root >/dev/full`); the server holds a "successful" session with an empty transcript | A3 | **High** | Fixed | `logshell/relay.go:405-423`; `nonint.go:319-325` |

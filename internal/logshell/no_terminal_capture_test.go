@@ -279,17 +279,20 @@ func TestEachStreamCanBeOptedOut(t *testing.T) {
 	}
 }
 
-// A routed command -- sftp server, rrsync, git-shell -- is handed the client's
-// own descriptors and recorded as metadata only, unless the configuration asks
-// for its streams.
-func TestRoutedCommandStreamsAreRecordedOnlyWhenAskedFor(t *testing.T) {
+// A routed command is recorded like any other. Only a route with record: false
+// is handed the client's own descriptors and recorded as metadata only,
+// whatever the settings for all sessions say.
+func TestRoutedCommandStreamsAreRecordedUnlessTheRouteSaysNot(t *testing.T) {
 	for name, test := range map[string]struct {
-		set      *bool
-		captured bool
+		set        *bool
+		unrecorded bool
+		captured   bool
 	}{
-		"unset": {nil, false},
-		"false": {new(false), false},
-		"true":  {new(true), true},
+		"unset":                     {nil, false, true},
+		"false":                     {new(false), false, false},
+		"true":                      {new(true), false, true},
+		"route set aside":           {nil, true, false},
+		"route set aside, all true": {new(true), true, false},
 	} {
 		t.Run(name, func(t *testing.T) {
 			srv := newStreamServer(t)
@@ -301,7 +304,7 @@ func TestRoutedCommandStreamsAreRecordedOnlyWhenAskedFor(t *testing.T) {
 				t.Fatal(err)
 			}
 			spec := shellSpec(cfg, std, "readlink /proc/self/fd/0; cat >/dev/null")
-			spec.Routed = true
+			spec.Unrecorded = test.unrecorded
 			readOut, readErr := out.collect(), errOut.collect()
 			wait := startSession(t, spec, func() { _ = in.peer.Close() })
 			if _, err := in.peer.WriteString("payload"); err != nil {
@@ -394,11 +397,12 @@ func TestStreamToggleParsing(t *testing.T) {
 }
 
 func TestWarningsNameWhatIsLeftUnrecorded(t *testing.T) {
-	// Only the lines about streams: other warnings depend on the host.
+	// Only the lines about what goes unrecorded: other warnings depend on the
+	// host.
 	joined := func(c *Config) string {
 		var lines []string
 		for _, w := range c.Warnings() {
-			if strings.Contains(w, "log_stdin") {
+			if strings.Contains(w, "log_stdin") || strings.Contains(w, "record: false") {
 				lines = append(lines, w)
 			}
 		}
@@ -417,22 +421,25 @@ func TestWarningsNameWhatIsLeftUnrecorded(t *testing.T) {
 
 	cfg = DefaultConfig()
 	cfg.ForceCommand.Routes = map[string]Route{
-		"sftp-server": {Exec: []string{"/usr/lib/ssh/sftp-server"}},
-		"deploy":      {Command: "/bin/bash"},
-		"menu":        {Exec: []string{"/usr/local/bin/zsh", "-l"}},
+		"sftp-server": {Exec: []string{"/usr/bin/cat"}, Record: new(false)},
+		"deploy":      {Command: "/bin/bash", Record: new(false)},
+		"menu":        {Exec: []string{"/usr/local/bin/zsh", "-l"}, Record: new(false)},
 	}
 	got := joined(cfg)
-	for _, want := range []string{"routes[deploy] runs /bin/bash", "routes[menu] runs /usr/local/bin/zsh"} {
+	for _, want := range []string{
+		"routes[deploy] has record: false and runs /bin/bash",
+		"routes[menu] has record: false and runs /usr/local/bin/zsh",
+	} {
 		if !strings.Contains(got, want) {
 			t.Errorf("warnings = %q, want %q", got, want)
 		}
 	}
 	if strings.Contains(got, "sftp-server") {
-		t.Errorf("warnings = %q: sftp-server is not a shell", got)
+		t.Errorf("warnings = %q: a single-purpose program of root's", got)
 	}
-	cfg.LogStdin, cfg.LogStdout, cfg.LogStderr = new(true), new(true), new(true)
+	cfg.ForceCommand.Routes = map[string]Route{"deploy": {Command: "/bin/bash"}}
 	if got := joined(cfg); got != "" {
-		t.Errorf("warnings with every stream asked for: %s", got)
+		t.Errorf("warnings for a route that is recorded: %s", got)
 	}
 }
 
