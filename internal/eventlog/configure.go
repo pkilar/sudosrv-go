@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"os"
 	"sudosrv/internal/config"
+	"time"
 )
 
 // Settings is the resolved event-log configuration, decoupled from the YAML
@@ -133,6 +134,41 @@ func (l *Logger) Configure(s Settings) error {
 	pending.Commit()
 	return nil
 }
+
+// Shutdown closes the destination for good, after the writes in flight have
+// returned. Unlike Close, it does not let a later event vanish: one that would
+// have been written is reported, record and all, in the operational log.
+// Configure installs a destination again.
+func (l *Logger) Shutdown() error {
+	l.mu.Lock()
+	previous := l.active
+	if previous == nil || previous.sink == nil {
+		l.mu.Unlock()
+		return nil // nothing was being recorded, so nothing can be missed
+	}
+	// The same selection of events, so that only those that were being
+	// recorded are reported.
+	after := *previous
+	after.sink = shutDownSink{}
+	l.active = &after
+	l.mu.Unlock()
+
+	return previous.sink.close()
+}
+
+// shutDownSink stands in for the destination after Shutdown.
+type shutDownSink struct{}
+
+// write reports a late record. It logs here rather than returning the failure,
+// which Log would report as a warning, below what an operator logging only
+// errors sees. No reconfiguration is left for this to hold up.
+func (shutDownSink) write(_ int, submitUser, line string, when time.Time, _ bool, _ time.Time) error {
+	slog.Error("Event log: event arrived after the log was closed for shutdown and was not written to it",
+		"submituser", submitUser, "event_time", when.Format(time.RFC3339), "record", line)
+	return nil
+}
+
+func (shutDownSink) close() error { return nil }
 
 // Pending is a validated configuration with its destination open, not yet
 // installed. Exactly one of Commit or Discard takes effect; calling either

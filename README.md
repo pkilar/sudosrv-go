@@ -140,6 +140,9 @@ local_storage:
 # Reloading the configuration loses no event: it waits for the ones being
 # written. A syslog daemon that has stopped reading is given 10 seconds per
 # event, after which the daemon's own log reports the event as not delivered.
+# On shutdown the event log is closed last, once the connections have finished.
+# An event from a connection still running when the shutdown timeout expired is
+# reported, with its record, at ERROR in the daemon's own log.
 #eventlog:
 #  log_type: "syslog"            # none | syslog | logfile
 #  log_format: "sudo"            # sudo | json

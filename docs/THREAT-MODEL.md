@@ -229,7 +229,7 @@ later change in this series closes the rest, or the row says what remains.
 | ID | STRIDE | Threat | Actor | Sev | Status | Where |
 |---|---|---|---|---|---|---|
 | EVT-1 | R | The event carries only the command path: every argument is dropped (C appends `runargv[1..]`) | none | **High** | Fixed | `internal/eventlog/eventlog.go:55-68, 126`; `handler.go:996-1001` |
-| EVT-2 | R | Shutdown closes the event log before connections drain; events in that window are dropped without error | A8 | Medium | Open · PoC | `server.go:354-365` |
+| EVT-2 | R | Shutdown closes the event log before connections drain; events in that window are dropped without error | A8 | Medium | Partly fixed | `server.go:354-365` |
 | EVT-3 | R | Reconfiguring the sink (every SIGHUP, including logrotate's) races writers and drops events | A7, A8 | Medium | Partly fixed | `internal/eventlog/configure.go:167-177` |
 | EVT-4 | T | Split syslog records carry no "(command continued)" marker: a user-chosen cwd of about 950 bytes produces a second message that reads as a separate audit record; the cut also splits UTF-8 sequences | A3 | Medium | Fixed | `internal/eventlog/sink.go:162-183` |
 | EVT-5 | R,T | Write failures only warn, there is no fsync, an oversize datagram is dropped, `" ; "` inside a value reads as a field separator, and C1 control characters (U+0080 to U+009F) are not escaped | A3, A8 | Low | Accepted (C parity) / Open | `eventlog/sink.go:123-138, 209-226` |

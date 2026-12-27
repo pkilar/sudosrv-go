@@ -388,12 +388,24 @@ func (s *Server) Wait(shutdownTimeout time.Duration) {
 		break
 	}
 
-	// Cancel context to signal all goroutines to stop
-	s.cancel()
+	s.gracefulShutdown(shutdownTimeout)
+}
 
-	// Stop the management API first so callers see a clean refusal rather than
-	// a stale snapshot of sessions that are about to tear down. http.Server.Shutdown
-	// drains in-flight requests but stops accepting new ones immediately.
+// gracefulShutdown stops the server. The order matters: nothing new is taken
+// on, then what is running is told to stop and waited for, and only then is the
+// event log closed, because a connection records events until it is finished.
+func (s *Server) gracefulShutdown(shutdownTimeout time.Duration) {
+	// Stop accepting. This unblocks the accept loops.
+	for _, l := range s.listeners {
+		if err := l.ln.Close(); err != nil {
+			slog.Error("Failed to close listener", "address", l.addr, "error", err)
+		}
+	}
+
+	// Stop the management API before the sessions, so callers see a clean
+	// refusal rather than a stale snapshot of sessions that are about to tear
+	// down. http.Server.Shutdown drains in-flight requests but stops accepting
+	// new ones immediately.
 	// Give it at most half of the overall shutdown budget so the protocol
 	// listeners and their handlers still get their fair share.
 	if s.apiServer != nil {
@@ -408,20 +420,22 @@ func (s *Server) Wait(shutdownTimeout time.Duration) {
 		cancel()
 	}
 
-	// Close all listeners to unblock acceptLoop
-	for _, l := range s.listeners {
-		if err := l.ln.Close(); err != nil {
-			slog.Error("Failed to close listener", "address", l.addr, "error", err)
-		}
-	}
+	// Tell the connection handlers and the background work to stop, and wait
+	// for them. An event logged while they unwind still reaches its destination.
+	s.cancel()
+	s.waitForGoroutines(shutdownTimeout)
 
-	// Release the event log after the listeners so a session still tearing down
-	// can still record its exit.
-	if err := eventlog.Global.Close(); err != nil {
+	// Last. Whatever outlived the timeout has its later events reported in the
+	// operational log instead.
+	if err := eventlog.Global.Shutdown(); err != nil {
 		slog.Error("Event log close error", "error", err)
 	}
+}
 
-	// Wait for all goroutines to finish, bounded by shutdownTimeout.
+// waitForGoroutines waits for everything under the server's WaitGroup (accept
+// loops, connection handlers, the management API, orphan relay recovery), for
+// shutdownTimeout at most. Zero or less means no limit.
+func (s *Server) waitForGoroutines(shutdownTimeout time.Duration) {
 	done := make(chan struct{})
 	go func() {
 		s.waitGroup.Wait()
