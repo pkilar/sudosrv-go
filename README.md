@@ -8,7 +8,7 @@ The server captures complete transcripts of user sessions run via sudo, includin
 
 ## Features
 
-- **Protocol Compatibility**: Implements the `sudo_logsrv.proto` protocol buffer specification used by sudo for remote logging. Strings are accepted as arbitrary bytes, as sudo sends them (a command argument or working directory need not be UTF-8): file names on disk and relayed messages keep the bytes, while `log`, `log.json`, the event log, the API and the daemon's own log show each invalid byte as U+FFFD.
+- **Protocol Compatibility**: Implements the `sudo_logsrv.proto` protocol buffer specification used by sudo for remote logging. Strings are accepted as arbitrary bytes, as sudo sends them (a command argument or working directory need not be UTF-8): file names on disk and relayed messages keep the bytes, and text records name each invalid byte (see [Strings That Are Not UTF-8](#strings-that-are-not-utf-8)).
 - **Dual-Mode Operation**:
   - **Local Storage Mode**: Saves I/O logs to the local filesystem in a format **100% compatible with `sudoreplay`**.
   - **Relay Mode**: Forwards logs to an upstream `sudo_logsrvd` or compatible server with **store-and-forward caching** and exponential backoff reconnection to handle network interruptions without data loss.
@@ -519,7 +519,7 @@ replaced or dropped:
 
 | Where | How the byte `0xff` appears |
 |---|---|
-| `log.json`, `events.jsonl`, the `json` event log, the management API | the four characters `\xff` (`"\\xff"` in the raw JSON) |
+| `log.json` (reject records too), `events.jsonl`, the `json` event log, the management API, client strings in the daemon's own log | the four characters `\xff` (`"\\xff"` in the raw JSON) |
 | the `sudo` format event log, the plain-text `log` file | octal, `#377` |
 | `iolog_dir` / `iolog_file` path components | the byte itself, as `sudo_logsrvd` writes it |
 

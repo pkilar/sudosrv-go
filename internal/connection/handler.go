@@ -537,7 +537,7 @@ func (h *Handler) dispatchMessage(clientMsg *pb.ClientMessage) (*pb.ServerMessag
 	// Handle pre-session messages
 	switch event := clientMsg.Type.(type) {
 	case *pb.ClientMessage_HelloMsg:
-		slog.Info("Received ClientHello", "client_id", event.HelloMsg.ClientId, "remote_addr", h.conn.RemoteAddr())
+		slog.Info("Received ClientHello", "client_id", eventlog.EscapeInvalidUTF8(event.HelloMsg.ClientId), "remote_addr", h.conn.RemoteAddr())
 		return h.handleHello()
 
 	case *pb.ClientMessage_AcceptMsg:
@@ -546,13 +546,14 @@ func (h *Handler) dispatchMessage(clientMsg *pb.ClientMessage) (*pb.ServerMessag
 
 	case *pb.ClientMessage_AlertMsg:
 		slog.Info("Received pre-session AlertMessage",
-			"reason", event.AlertMsg.GetReason(),
+			"reason", eventlog.EscapeInvalidUTF8(event.AlertMsg.GetReason()),
 			"remote_addr", h.conn.RemoteAddr())
 		if alertTime := event.AlertMsg.GetAlertTime(); alertTime != nil {
 			slog.Info("Alert details", "alert_time", time.Unix(alertTime.TvSec, int64(alertTime.TvNsec)).UTC())
 		}
 		for _, info := range event.AlertMsg.GetInfoMsgs() {
-			slog.Info("Alert info", "key", info.GetKey(), "value", info.GetStrval())
+			slog.Info("Alert info", "key", eventlog.EscapeInvalidUTF8(info.GetKey()),
+				"value", eventlog.EscapeInvalidUTF8(info.GetStrval()))
 		}
 		h.emitEvent(eventlog.Alert, newEventInfo(event.AlertMsg.GetInfoMsgs()), event.AlertMsg.GetReason())
 		// In local mode the event log is the whole record, as in C. A relay
@@ -569,13 +570,13 @@ func (h *Handler) dispatchMessage(clientMsg *pb.ClientMessage) (*pb.ServerMessag
 		return nil, nil // No response needed for alerts
 
 	case *pb.ClientMessage_RejectMsg:
-		slog.Info("Received RejectMessage", "reason", event.RejectMsg.Reason, "remote_addr", h.conn.RemoteAddr())
+		slog.Info("Received RejectMessage", "reason", eventlog.EscapeInvalidUTF8(event.RejectMsg.Reason), "remote_addr", h.conn.RemoteAddr())
 		resp, err := h.handleReject(event.RejectMsg)
 		h.finished = err == nil
 		return resp, err
 
 	case *pb.ClientMessage_RestartMsg:
-		slog.Info("Received RestartMessage", "log_id", event.RestartMsg.GetLogId(), "remote_addr", h.conn.RemoteAddr())
+		slog.Info("Received RestartMessage", "log_id", eventlog.EscapeInvalidUTF8(event.RestartMsg.GetLogId()), "remote_addr", h.conn.RemoteAddr())
 		return h.handleRestart(event.RestartMsg)
 
 	case *pb.ClientMessage_ExitMsg:
@@ -947,7 +948,7 @@ func (h *Handler) handleReject(rejectMsg *pb.RejectMessage) (*pb.ServerMessage, 
 		eventRecord[k] = v
 	}
 
-	data, err := json.MarshalIndent(eventRecord, "", "  ")
+	data, err := json.MarshalIndent(eventlog.EscapeInvalidUTF8Map(eventRecord), "", "  ")
 	if err != nil {
 		return nil, fmt.Errorf("%w: %w", errRejectNotStored, err)
 	}
@@ -960,7 +961,7 @@ func (h *Handler) handleReject(rejectMsg *pb.RejectMessage) (*pb.ServerMessage, 
 		return nil, fmt.Errorf("%w: %w", errRejectNotStored, err)
 	}
 
-	slog.Info("Wrote reject event log", "path", logJSONPath, "reason", rejectMsg.GetReason())
+	slog.Info("Wrote reject event log", "path", logJSONPath, "reason", eventlog.EscapeInvalidUTF8(rejectMsg.GetReason()))
 	return nil, nil
 }
 
