@@ -20,6 +20,11 @@ import (
 // connection. A sudo session can be silent for hours, and dropping it makes sudo
 // kill the command it is logging, so established sessions have no read timeout
 // unless idle_timeout asks for one.
+//
+// The message and the timer race, and the message wins if it gets through: one
+// that was read in full while the timer was firing is admitted by the handler,
+// so the connection it arrived on must stay. The bound is then lifted again
+// rather than left to drop that session at its next read.
 // Conformance: docs/logsrvd-reference/ ARCH-024.
 
 // preSessionListener puts a preSessionConn around every accepted connection. It
@@ -48,7 +53,10 @@ type preSessionConn struct {
 	mu      sync.Mutex
 	timer   *time.Timer // nil unless armed
 	settled bool        // the peer met the bound, or no longer has to
-	expired bool        // the bound ran out first
+	expired bool        // reads are cut off: the bound ran out, unmet
+	// readDeadline is the one last asked for through this connection, which
+	// is what comes back into force if the bound is lifted after expiring.
+	readDeadline time.Time
 }
 
 // preSessionConnOf finds the preSessionConn of an accepted connection, or nil.
@@ -75,6 +83,28 @@ func (c *preSessionConn) arm(timeout time.Duration) {
 func (c *preSessionConn) disarm() {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	c.settleLocked()
+}
+
+// meet records that the peer's first session message got through, lifting the
+// cut-off if the timer fired while it was being decoded.
+func (c *preSessionConn) meet() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.settleLocked()
+	if !c.expired {
+		return
+	}
+	c.expired = false
+	slog.Info("First message had already arrived when server_timeout ran out; keeping the connection",
+		"remote_addr", c.RemoteAddr())
+	if err := c.Conn.SetReadDeadline(c.readDeadline); err != nil {
+		slog.Warn("Failed to restore the read deadline", "error", err, "remote_addr", c.RemoteAddr())
+	}
+}
+
+// settleLocked makes a timer that has not yet acted do nothing.
+func (c *preSessionConn) settleLocked() {
 	c.settled = true
 	if c.timer != nil {
 		c.timer.Stop()
@@ -85,7 +115,7 @@ func (c *preSessionConn) disarm() {
 func (c *preSessionConn) ObserveClientMessage(msg *pb.ClientMessage) {
 	switch msg.Type.(type) {
 	case *pb.ClientMessage_AcceptMsg, *pb.ClientMessage_RejectMsg, *pb.ClientMessage_RestartMsg:
-		c.disarm()
+		c.meet()
 	}
 }
 
@@ -107,10 +137,11 @@ func (c *preSessionConn) expire(timeout time.Duration) {
 	}
 }
 
-// SetReadDeadline does nothing once the bound has run out.
+// SetReadDeadline does not move the deadline once the bound has run out.
 func (c *preSessionConn) SetReadDeadline(t time.Time) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	c.readDeadline = t
 	if c.expired {
 		return nil
 	}
@@ -121,6 +152,7 @@ func (c *preSessionConn) SetReadDeadline(t time.Time) error {
 func (c *preSessionConn) SetDeadline(t time.Time) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	c.readDeadline = t
 	if c.expired {
 		return c.SetWriteDeadline(t)
 	}

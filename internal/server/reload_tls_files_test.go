@@ -3,6 +3,7 @@ package server
 import (
 	"crypto/tls"
 	"crypto/x509"
+	"errors"
 	"fmt"
 	"math/big"
 	"net"
@@ -152,19 +153,22 @@ func TestReload_RemovedCACannotResumeSessions(t *testing.T) {
 		ClientSessionCache: cache,
 	})
 	if err != nil {
-		return // refused in the handshake
+		// TLS 1.3: the client's handshake is done before the server judges it.
+		t.Fatalf("dial: %v", err)
 	}
 	defer conn.Close()
-	if err := conn.SetDeadline(time.Now().Add(5 * time.Second)); err != nil {
-		t.Fatalf("SetDeadline: %v", err)
+	if conn.ConnectionState().DidResume {
+		t.Error("a ticket issued under the removed CA was resumed")
 	}
-	proc := protocol.NewProcessor(conn, conn)
-	if err := proc.WriteClientMessage(helloMessage()); err != nil {
-		return
+	if err := conn.SetReadDeadline(time.Now().Add(5 * time.Second)); err != nil {
+		t.Fatalf("SetReadDeadline: %v", err)
 	}
-	if reply, err := proc.ReadServerMessage(); err == nil {
-		t.Errorf("holder of a ticket from the removed CA was served: resumed=%t, reply=%v",
-			conn.ConnectionState().DidResume, reply)
+	// The refusal is an alert on the first read: the resumption is declined,
+	// and the certificate then asked for does not chain to the new CA.
+	_, err = conn.Read(make([]byte, 1))
+	alert, ok := errors.AsType[*net.OpError](err)
+	if !ok || alert.Op != "remote error" || alert.Err.Error() != "tls: unknown certificate authority" {
+		t.Errorf("read = %v, want the server's \"unknown certificate authority\" alert", err)
 	}
 }
 
