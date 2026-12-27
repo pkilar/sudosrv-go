@@ -19,6 +19,8 @@ import (
 	"time"
 
 	"uuid"
+
+	"google.golang.org/protobuf/proto"
 )
 
 // Sink is where a session's messages go. Two implementations exist and the
@@ -60,6 +62,10 @@ const (
 	// from indeterminate: a refusal means it stored nothing, so there is no
 	// duplication risk, just no point retrying.
 	journalRejected = ".rejected"
+	// journalIncomplete marks a journal that recording could not finish: it has
+	// a gap that nothing in it marks, or lacks what it needs to be stored, or
+	// may not all have reached the disk. It is never delivered as it stands.
+	journalIncomplete = ".incomplete"
 )
 
 // Terminal outcomes a journal can reach. None of them is retryable, and all of
@@ -75,6 +81,11 @@ var (
 	// it such that a duplicate would be recognised. Guessing "not delivered" and
 	// retrying is what produces the same transcript under two log ids.
 	ErrJournalIndeterminate = errors.New("journal delivery is indeterminate")
+	// ErrJournalIncomplete reports a journal that was set aside unfinished.
+	ErrJournalIncomplete = errors.New("journal is incomplete")
+	// ErrRecordNotDurable reports a finished journal that could not be made
+	// sure of on disk. It is a recording failure like any other.
+	ErrRecordNotDurable = errors.New("the session record may not be on disk")
 )
 
 // OpenSink chooses how this session will be recorded.
@@ -263,6 +274,11 @@ type journalSink struct {
 }
 
 func newJournalSink(dir string, cfg *Config) (*journalSink, error) {
+	// A journal that cannot grow is an unusable spool, like one that cannot be
+	// written: the server is tried instead.
+	if err := checkFileSizeLimit(minJournalLimit); err != nil {
+		return nil, err
+	}
 	if err := os.MkdirAll(dir, 0o700); err != nil && !os.IsExist(err) {
 		return nil, fmt.Errorf("create journal directory %s: %w", dir, err)
 	}
@@ -281,6 +297,12 @@ func newJournalSink(dir string, cfg *Config) (*journalSink, error) {
 // yet: the server assigns one when the journal is finally delivered, and nothing
 // in the session needs it before then.
 func (j *journalSink) Start(_ context.Context, accept *pb.ClientMessage) (string, error) {
+	// A session is not begun that could not be closed. The 4 is the length
+	// prefix.
+	if err := checkFileSizeLimit(uint64(4 + proto.Size(accept) + closingRoom)); err != nil {
+		// Nothing has been written, so there is no record to keep.
+		return "", errors.Join(err, os.Remove(j.path))
+	}
 	return "", j.append(accept)
 }
 
@@ -320,13 +342,14 @@ func (j *journalSink) intact() bool { return j.torn == nil }
 // of that session, and losing it silently is the one outcome worse than
 // delivering it late.
 func (j *journalSink) Finish(ctx context.Context, _ time.Duration) error {
-	if err := j.file.Sync(); err != nil {
-		return fmt.Errorf("sync journal %s: %w", j.path, err)
+	if err := j.seal(); err != nil {
+		// What did not reach the disk is a gap that nothing in the journal can
+		// mark, and the journal already says how the session ended. So it is
+		// not delivered.
+		kept, parkErr := j.abandon()
+		recordingAlert(fmt.Sprintf("session record may be incomplete and is not delivered; journal kept at %s: %v", kept, err))
+		return fmt.Errorf("%w; journal kept at %s: %w", ErrRecordNotDurable, kept, errors.Join(err, parkErr))
 	}
-	if err := j.file.Close(); err != nil {
-		return fmt.Errorf("close journal %s: %w", j.path, err)
-	}
-	j.file = nil
 
 	err := flushWithBudget(ctx, j.path, j.cfg, journalRetryBudget)
 	if err == nil {
@@ -350,6 +373,31 @@ func (j *journalSink) Finish(ctx context.Context, _ time.Duration) error {
 	return fmt.Errorf("session recorded to %s but not delivered: %w", dead, err)
 }
 
+// seal makes sure of the journal on disk and closes it.
+func (j *journalSink) seal() error {
+	if j.file == nil {
+		return nil
+	}
+	syncErr := j.file.Sync()
+	closeErr := j.file.Close()
+	j.file = nil
+	if err := errors.Join(syncErr, closeErr); err != nil {
+		return fmt.Errorf("sync journal %s: %w", j.path, err)
+	}
+	return nil
+}
+
+// abandon sets aside a journal that cannot be completed, under a name nothing
+// delivers, and returns where it is.
+func (j *journalSink) abandon() (kept string, err error) {
+	err = j.seal()
+	held := j.path + journalIncomplete
+	if rnErr := os.Rename(j.path, held); rnErr != nil {
+		return j.path, errors.Join(err, fmt.Errorf("set aside journal %s: %w", j.path, rnErr))
+	}
+	return held, err
+}
+
 func (j *journalSink) Close() error {
 	if j.file == nil {
 		return nil
@@ -370,11 +418,18 @@ func (j *journalSink) Close() error {
 // spool loses or duplicates audit records:
 //
 //	corrupt        -> parked .corrupt.        Never replayable; retrying is futile.
+//	incomplete     -> left where it is.       Recording set it aside.
 //	indeterminate  -> parked .indeterminate.  Bytes reached the server but no
 //	                                          acknowledgement came back, so a retry
 //	                                          might store the session twice.
 //	anything else  -> un-claimed.             Nothing was sent; safe to try again.
 func FlushJournal(ctx context.Context, path string, cfg *Config) error {
+	// Its name is what says so, and delivering it could store a session with a
+	// gap that nothing marks. A person decides what to do with it.
+	if strings.HasSuffix(path, journalIncomplete) {
+		return fmt.Errorf("%w, not delivered: %s", ErrJournalIncomplete, path)
+	}
+
 	flushing := path + journalFlushing
 	if err := os.Rename(path, flushing); err != nil {
 		return fmt.Errorf("claim journal %s: %w", path, err)
@@ -564,11 +619,19 @@ type bufferedSink struct {
 	// failed is told of the first failure, and returns what to put in the
 	// record to say so.
 	failed func(error) *pb.ClientMessage
+	// expectIO is set by Start: such a session is stored only if it has an exit.
+	expectIO bool
+
+	// What follows belongs to run until Finish has waited for it.
+	marker   *pb.ClientMessage // says where the record has a gap
+	marked   bool              // the marker is in the record
+	exitKept bool              // and so is how the session ended
 }
 
 // closesRecord reports the messages still worth trying to send after a failure:
 // the ones that say how the session ended and that its record is incomplete.
-// Anything else would sit after a hole that nothing marks.
+// Anything else would sit after a hole that nothing marks, and so would these
+// until the marker of the gap is in.
 func closesRecord(msg *pb.ClientMessage) bool {
 	switch msg.Type.(type) {
 	case *pb.ClientMessage_AlertMsg, *pb.ClientMessage_ExitMsg:
@@ -598,11 +661,15 @@ func (b *bufferedSink) run() {
 		b.mu.Lock()
 		broken := b.sendErr != nil
 		b.mu.Unlock()
-		if broken && !closesRecord(msg) {
+		// The marker may not have fitted when it was first tried. Nothing goes
+		// in ahead of it, least of all an exit, which would make the record
+		// look complete.
+		if broken && (!closesRecord(msg) || !b.mark()) {
 			continue
 		}
 		err := b.inner.Send(msg)
 		if err == nil {
+			b.exitKept = b.exitKept || msg.GetExitMsg() != nil
 			continue
 		}
 		b.mu.Lock()
@@ -618,17 +685,29 @@ func (b *bufferedSink) run() {
 		// The marker goes in here, directly behind the last record that was
 		// kept, so that the record says it is incomplete however soon the
 		// session ends.
-		if marker := failed(err); marker != nil {
-			if merr := b.inner.Send(marker); merr != nil {
-				expiryAuditf(syslog.LOG_ERR, "session record could not be marked incomplete: %v", merr)
-			}
-		}
+		b.marker = failed(err)
+		b.mark()
 	}
+}
+
+// mark puts the marker of the gap into the record, if it is not there yet, and
+// reports whether it is.
+func (b *bufferedSink) mark() bool {
+	if b.marked || b.marker == nil {
+		return b.marked
+	}
+	if err := b.inner.Send(b.marker); err != nil {
+		expiryAuditf(syslog.LOG_ERR, "session record could not be marked incomplete: %v", err)
+		return false
+	}
+	b.marked = true
+	return true
 }
 
 func (b *bufferedSink) Start(ctx context.Context, accept *pb.ClientMessage) (string, error) {
 	// The accept goes synchronously: its log id is the session's identity and the
 	// caller cannot proceed without knowing the server took the session.
+	b.expectIO = accept.GetAcceptMsg().GetExpectIobufs()
 	return b.inner.Start(ctx, accept)
 }
 
@@ -662,15 +741,23 @@ func (b *bufferedSink) Finish(ctx context.Context, elapsed time.Duration) error 
 	b.mu.Lock()
 	sendErr := b.sendErr
 	b.mu.Unlock()
-	if sendErr != nil {
-		// A journal that is still readable is delivered for what it holds. A
-		// broken stream has nothing left to finish.
-		if s, ok := b.inner.(interface{ intact() bool }); ok && s.intact() {
-			return fmt.Errorf("records were lost: %w", errors.Join(sendErr, b.inner.Finish(ctx, elapsed)))
-		}
-		return fmt.Errorf("records were lost: %w", sendErr)
+	if sendErr == nil {
+		return b.inner.Finish(ctx, elapsed)
 	}
-	return b.inner.Finish(ctx, elapsed)
+
+	// A journal that is still readable is delivered for what it holds, provided
+	// it says it has a gap, and can be stored: a session with I/O only with its
+	// exit.
+	if s, ok := b.inner.(interface{ intact() bool }); ok && s.intact() && b.marked && (b.exitKept || !b.expectIO) {
+		return fmt.Errorf("records were lost: %w", errors.Join(sendErr, b.inner.Finish(ctx, elapsed)))
+	}
+	if j, ok := b.inner.(interface{ abandon() (string, error) }); ok {
+		kept, err := j.abandon()
+		recordingAlert("session record is incomplete and is not delivered; journal kept at " + kept)
+		return fmt.Errorf("records were lost: %w", errors.Join(sendErr, fmt.Errorf("%w, kept at %s", ErrJournalIncomplete, kept), err))
+	}
+	// A broken stream has nothing left to finish.
+	return fmt.Errorf("records were lost: %w", sendErr)
 }
 
 func (b *bufferedSink) Close() error {

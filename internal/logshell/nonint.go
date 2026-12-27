@@ -167,6 +167,8 @@ func RunMetadataOnly(ctx context.Context, spec RunSpec, nesting Nesting) (Outcom
 }
 
 func runPassthrough(ctx context.Context, spec RunSpec, nesting Nesting, capture streamCapture) (outcome Outcome, err error) {
+	// Held until the record is finalised. See holdFileSizeLimit.
+	defer holdFileSizeLimit()()
 	// Held from before there is a record until it is finalised. See hangup.
 	hung := watchHangup()
 	defer hung.close()

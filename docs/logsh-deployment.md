@@ -450,9 +450,19 @@ In both cases:
 
 - Nothing is appended behind the gap. After the failure only an alert record
   saying the recording is incomplete and the record of how the session ended are
-  still written. A journal keeps everything before the failure and is delivered
-  as usual; a half-written record is removed first. A broken stream cannot take
-  either, so the server is left with a session that never exited.
+  still written, **in that order**: the record of how it ended is never written
+  without the alert ahead of it, so a record with a hole cannot look complete.
+  The alert is kept small (it names the user, host and command) so that it fits
+  where little else does.
+- A journal keeps everything before the failure and is delivered as usual once
+  it holds the alert; a half-written record is removed first. If the alert still
+  cannot be written, or a session with I/O has no exit record, the journal is not
+  delivered: it is renamed to `*.journal.incomplete` and a second `crit` alert
+  says where it is. The same happens to a finished journal that cannot be synced
+  to disk.
+- A streamed session keeps the alert and tries it again before sending the exit
+  record. A broken stream cannot take either, so the server is left with a
+  session that never exited.
 - A `logsh` started inside the session records itself again instead of relying on
   the recorder that failed.
 
@@ -469,9 +479,20 @@ What this cannot see:
   the session stalls instead.
 - A shell that ignores the hangup runs, unrecorded, for up to 5s under
   `fail_closed`. A job that left the session (`setsid`) is not reached.
-- If the spool is so full that not even the closing records fit, the journal has
-  no exit record and is parked as `.corrupt` instead of delivered. It is still
-  on disk.
+- A recorder that is killed between a failed write and the alert leaves a
+  journal with no exit record. Delivery refuses such a journal of a session with
+  I/O as `.corrupt`; an event-only one is delivered and shows no exit.
+
+#### File size limits
+
+The limit on file size (`ulimit -f`) is one the user can set before `logsh`
+starts, through `su` or from a shell of their own. While it records, `logsh`
+raises its own soft limit to the hard one; the shell is still started with the
+limits `logsh` was given. A hard limit that leaves no room for a session's
+record is a failure to record from the start: a limit under 4096 bytes makes the
+spool unusable and the server is tried instead, and a session refused for it is
+subject to `fail_closed` like any other. A hard limit large enough to start with
+can still be reached during a long session, which is then handled as above.
 
 ### Parked journals
 
@@ -483,6 +504,7 @@ tell them apart:
 |---|---|
 | `.undelivered` | Definitely not delivered; the retry budget ran out. Safe for a sweeper to replay. |
 | `.indeterminate` | Transmitted, but no acknowledgement came back. **Do not blindly replay.** The server may already hold it, and the protocol carries no idempotency key, so a second attempt can store the same transcript under a different log id. Reconcile against the server first. |
+| `.incomplete` | Recording failed and the journal could not be completed: a gap that nothing marks, no exit record, or a failed sync. **Never delivered automatically**; read it with `wiredump` and decide. |
 | `.corrupt` | Failed to parse — truncated, bad framing, or no opening AcceptMessage. Never replayable; kept because whatever survived is still evidence. |
 | `.rejected` | The server parsed it and refused. It stored nothing, so there is no duplication risk and no point retrying. |
 

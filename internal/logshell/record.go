@@ -15,6 +15,7 @@ import (
 	"strings"
 	pb "sudosrv/pkg/sudosrv_proto"
 	"sync"
+	"syscall"
 	"time"
 )
 
@@ -522,7 +523,7 @@ func newRecorder(sink Sink, cfg *Config, start time.Time, logID string, accept *
 	}); ok {
 		s.onFailure(func(err error) *pb.ClientMessage {
 			r.fail(err)
-			return r.alertMessage("recording failed, this record is incomplete: " + err.Error())
+			return r.gapMarker(err)
 		})
 	}
 	return r
@@ -592,6 +593,27 @@ func (r *Recorder) alertMessage(reason string) *pb.ClientMessage {
 		Reason:    reason,
 		InfoMsgs:  r.info,
 	}}}
+}
+
+// gapMarker is the alert that says a record has a gap. It is written when there
+// may be hardly any room left, so it is kept small: the fault without the
+// paths, and of the session only what a server requires of an alert that says
+// whose it is.
+func (r *Recorder) gapMarker(cause error) *pb.ClientMessage {
+	reason := "recording failed, this record is incomplete"
+	if errno, ok := errors.AsType[syscall.Errno](cause); ok {
+		reason += ": " + errno.Error()
+	}
+	marker := r.alertMessage(reason)
+	var identity []*pb.InfoMessage
+	for _, info := range r.info {
+		switch info.GetKey() {
+		case "submituser", "submithost", "runuser", "command":
+			identity = append(identity, info)
+		}
+	}
+	marker.GetAlertMsg().InfoMsgs = identity
+	return marker
 }
 
 // StartRecorder opens a sink for the session and delivers its AcceptMessage.
@@ -750,7 +772,21 @@ func (r *Recorder) Exit(ctx context.Context, code int, signal string, coreDumped
 	r.mu.Lock()
 	elapsed := r.elapsed
 	r.mu.Unlock()
-	return r.sink.Finish(ctx, elapsed)
+	err := r.sink.Finish(ctx, elapsed)
+	// Delivery that failed leaves the record whole. A journal that may not be
+	// on disk does not.
+	if errors.Is(err, ErrRecordNotDurable) {
+		r.fail(err)
+	}
+	// A failure found only now, while the record was being finished, has had
+	// nobody watching for it.
+	r.failMu.Lock()
+	failure, reported := r.failure, r.reported
+	r.failMu.Unlock()
+	if failure != nil && !reported {
+		recordingAlert("session recording failed while the record was being finished: " + failure.Error())
+	}
+	return err
 }
 
 // Close releases the sink. Safe to call after Exit.

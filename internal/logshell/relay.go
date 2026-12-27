@@ -104,6 +104,8 @@ func RunRecorded(ctx context.Context, spec RunSpec, tio TerminalIO) (Outcome, er
 // metadataNesting selects a metadata-only record for a nested interactive
 // session that still needs a private controlling terminal for expiry teardown.
 func runRecorded(ctx context.Context, spec RunSpec, tio TerminalIO, metadataNesting *Nesting) (outcome Outcome, err error) {
+	// Held until the record is finalised. See holdFileSizeLimit.
+	defer holdFileSizeLimit()()
 	// Held from before there is a record until it is finalised. See hangup.
 	hung := watchHangup()
 	defer hung.close()
@@ -421,7 +423,7 @@ func startChild(build func() *exec.Cmd, cfg *Config, cmdLog *CommandLog, hooks .
 	if err := check(); err != nil {
 		return nil, err
 	}
-	if err := cmd.Start(); err != nil {
+	if err := startWithInheritedLimit(cmd); err != nil {
 		return nil, err
 	}
 	started(cmd)

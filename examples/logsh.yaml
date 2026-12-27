@@ -137,7 +137,9 @@ server:
   #
   # Undelivered journals are parked as *.journal.undelivered and NEVER pruned:
   # each is the only copy of a session that never reached the server. Sweep them
-  # with a timer, and never point logrotate at this directory.
+  # with a timer, and never point logrotate at this directory. A journal that
+  # recording could not finish is parked as *.journal.incomplete: leave those
+  # out of the sweep, and have someone look at them.
   journal_directory: ""
 
 # What to do when logsh finds itself inside something that may already be
@@ -227,7 +229,9 @@ command_log:
 #
 # It also decides what happens when recording fails DURING a session (a full
 # spool, a broken stream): true ends the session, false lets it carry on
-# unrecorded. Either way the failure is alerted and the user is told.
+# unrecorded. Either way the failure is alerted and the user is told, and a
+# record with a gap is marked as incomplete or, when even the mark cannot be
+# written, kept as *.journal.incomplete and not delivered.
 fail_closed: true
 
 # Break-glass: while this root-owned file exists, sessions proceed UNRECORDED
