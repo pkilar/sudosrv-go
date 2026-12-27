@@ -82,7 +82,8 @@ with its stack and the peer address, and counted as `connection_panics` in the p
 line. Any non-zero count is a bug worth reporting.
 
 In local mode each rejected command is stored as a `log.json` in a new directory of its own under
-`log_directory`, synced to disk. If that fails, the client is sent `error logging reject event`, the connection is
+`log_directory`, synced to disk. The file takes that name only once all of it
+is written, so a failed write leaves no partial record. If it fails, the client is sent `error logging reject event`, the connection is
 closed and `message_errors` is incremented.
 
 ## Configuration
@@ -370,7 +371,8 @@ When `iolog_dir` or `iolog_file` is unset, each session is stored in
 `<log_directory>/aa/bb/cc/<session-uuid>/`, where `aa`, `bb` and `cc` are the
 first three bytes of the UUID. That directory is always newly created: the
 server refuses a session whose directory already exists rather than writing
-into it. Reject records use the same layout. `sudoreplay -d <log_directory> -l`
+into it. Reject records use the same layout, including the rule below for
+directories left by earlier releases. `sudoreplay -d <log_directory> -l`
 lists the sessions, and each is replayed by the `TSID` it prints.
 
 Earlier releases stored these sessions in `<log_directory>/aa/bb/cc/` itself.

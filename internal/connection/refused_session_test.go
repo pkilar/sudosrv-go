@@ -129,10 +129,11 @@ func TestRefusedSessionEndsTheExchange(t *testing.T) {
 				if pipelined {
 					name += " in one write"
 				}
-				t.Run(name, func(t *testing.T) {
+				passed := t.Run(name, func(t *testing.T) {
 					events := eventLogToFile(t, true)
 					cfg := tc.cfg(t)
 					lh := startHandler(t, cfg, tc.prepare)
+					failPromptly(t, lh)
 
 					written := make(chan error, 1)
 					if pipelined {
@@ -172,6 +173,10 @@ func TestRefusedSessionEndsTheExchange(t *testing.T) {
 						}
 					}
 				})
+				if !passed {
+					// The others would each wait out the same deadline.
+					t.FailNow()
+				}
 			}
 		}
 	}

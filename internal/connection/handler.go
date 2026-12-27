@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net"
+	"os"
 	"sudosrv/internal/config"
 	"sudosrv/internal/eventlog"
 	"sudosrv/internal/metrics"
@@ -54,6 +55,10 @@ type Handler struct {
 	// newRecordID names the directory of a record that belongs to no session.
 	// Replaced in tests to force collisions.
 	newRecordID func() uuid.UUID
+	// createRecordDir and syncRecord are the file system steps of storing such
+	// a record. Replaced in tests to inject faults.
+	createRecordDir func(logDirectory string, id uuid.UUID, perm os.FileMode) (string, error)
+	syncRecord      func(*os.File) error
 	// sessionFactories allows for injecting mock session creators during tests.
 	sessionFactories struct {
 		newLocalStorageSession func(sessionUUID uuid.UUID, acceptMsg *pb.AcceptMessage, cfg *config.LocalStorageConfig) (SessionHandler, error)
@@ -145,17 +150,19 @@ func NewHandler(conn net.Conn, cfg *config.Config) *Handler {
 func NewHandlerWithContext(ctx context.Context, conn net.Conn, cfg *config.Config, registry *sessions.Registry) *Handler {
 	_, isTLS := conn.(*tls.Conn)
 	h := &Handler{
-		ctx:            ctx,
-		conn:           conn,
-		config:         cfg,
-		processor:      protocol.NewProcessorWithCloser(conn, conn, conn),
-		registry:       registry,
-		startedAt:      time.Now(),
-		isTLS:          isTLS,
-		rateTokens:     rateBurst,
-		rateLastRefill: time.Now(),
-		newRecordID:    uuid.NewV4,
-		finishedLinger: finishedLinger,
+		ctx:             ctx,
+		conn:            conn,
+		config:          cfg,
+		processor:       protocol.NewProcessorWithCloser(conn, conn, conn),
+		registry:        registry,
+		startedAt:       time.Now(),
+		isTLS:           isTLS,
+		rateTokens:      rateBurst,
+		rateLastRefill:  time.Now(),
+		newRecordID:     uuid.NewV4,
+		createRecordDir: storage.CreateUUIDRecordDir,
+		syncRecord:      (*os.File).Sync,
+		finishedLinger:  finishedLinger,
 	}
 
 	// Initialize factories to point to the real session creation functions.
@@ -917,7 +924,7 @@ func (h *Handler) handleReject(rejectMsg *pb.RejectMessage) (*pb.ServerMessage, 
 	// not storage's iolog_dir templating: a template can reference %{command}
 	// and %{runuser}, and a rejected command has no run identity to expand them
 	// from.
-	logJSONPath, err := storeRejectRecord(&h.config.LocalStorage, data, h.newRecordID)
+	logJSONPath, err := h.storeRejectRecord(data)
 	if err != nil {
 		return nil, fmt.Errorf("%w: %w", errRejectNotStored, err)
 	}

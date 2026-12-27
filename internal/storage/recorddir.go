@@ -1,0 +1,19 @@
+// SPDX-License-Identifier: Apache-2.0
+// Filename: internal/storage/recorddir.go
+
+package storage
+
+import (
+	"os"
+	"uuid"
+)
+
+// CreateUUIDRecordDir creates the directory of a record filed in the UUID
+// layout below logDirectory, by the rules sessions follow: the leaf is created
+// exclusively, so the error matches fs.ErrExist when it is already taken, and
+// it is never placed inside a session of the older aa/bb/cc layout. It returns
+// the directory created, which is therefore not always
+// UUIDHierarchyPath(logDirectory, id).
+func CreateUUIDRecordDir(logDirectory string, id uuid.UUID, perm os.FileMode) (string, error) {
+	return createUUIDSessionDir(UUIDHierarchyPath(logDirectory, id), perm)
+}
