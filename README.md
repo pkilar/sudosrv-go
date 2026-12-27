@@ -166,6 +166,23 @@ server:
 
 The packaged file carries the same lines, commented out.
 
+**Which listeners are opened.** `127.0.0.1:30343` is the default only for a file that
+sets neither `listen_address` nor `listen_address_tls`. As soon as either key appears,
+you get exactly what the file names: a file with only `listen_address_tls` has no
+plaintext listener, and an empty value counts as setting the key.
+
+With `tls_check_peer: true` a plaintext listener would let a client skip the
+certificate check. The configuration is therefore **refused** (at startup, on SIGHUP
+and by `-validate`/`-dry-run`) when that listener is not on loopback, meaning
+anything other than a `127.0.0.0/8` address, `::1` or `localhost`. On loopback it is
+allowed and reported with a warning, since any local user can use it.
+
+**Upgrade note: `listen_address_tls` alone.** Such a configuration used to open the
+loopback plaintext listener as well. It no longer does. If something on this host
+relies on that port, for example a local `logsh` or `sudo` sending without `(tls)`,
+add `listen_address: "127.0.0.1:30343"` explicitly. A SIGHUP applies the same rule
+and closes the port; connections already open on it are not interrupted.
+
 **Upgrading a package.** Earlier packages shipped `listen_address: "0.0.0.0:30343"`.
 The deb, rpm and Arch packages replace a configuration file that was never edited, so
 such an install listens on loopback only after the upgrade and remote sudo clients can

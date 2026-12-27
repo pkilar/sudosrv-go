@@ -1,11 +1,16 @@
 server:
   mode: "local"
   # The plaintext listener has neither encryption nor authentication: whoever
-  # reaches it can submit session logs. It listens on loopback only.
+  # reaches it can submit session logs. It listens on loopback only. It is opened
+  # by default only if neither listen_address nor listen_address_tls is set, so
+  # deleting this line while the TLS listener is enabled closes it.
   listen_address: "127.0.0.1:30343"
   # A listener that faces the network should be the TLS one. To accept logs from
   # other hosts, install a certificate, key and client CA, then uncomment all
-  # five lines. Clients then need a certificate signed by that CA.
+  # five lines. Clients then need a certificate signed by that CA. Local users
+  # can still send without one through the loopback listener above (the server
+  # warns about it); delete listen_address if nothing on this host needs it.
+  # tls_check_peer is refused with a plaintext listener off loopback.
   # listen_address_tls: "0.0.0.0:30344"
   # tls_cert_file: "/etc/sudosrv/server.crt"
   # tls_key_file: "/etc/sudosrv/server.key"

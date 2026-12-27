@@ -10,18 +10,18 @@
 |---|--:|--:|--:|--:|--:|--:|--:|
 | [Daemon Architecture & Connection Lifecycle](01-architecture.md) | 45 | 14 | 1 | 17 | 5 | 6 | 2 |
 | [Wire Protocol & Message State Machine](02-protocol.md) | 54 | 24 | 1 | 21 | 5 | 1 | 2 |
-| [Configuration Surface & Defaults](03-configuration.md) | 69 | 20 | 14 | 10 | 7 | 13 | 5 |
+| [Configuration Surface & Defaults](03-configuration.md) | 69 | 19 | 15 | 10 | 7 | 13 | 5 |
 | [Local I/O Log Storage Format](04-local-storage.md) | 51 | 25 | 1 | 13 | 10 | 2 | 0 |
 | [Relay Mode & Store-and-Forward](05-relay.md) | 54 | 26 | 7 | 8 | 6 | 2 | 5 |
 | [TLS, Authentication & Security Posture](06-tls-and-security.md) | 41 | 12 | 2 | 15 | 3 | 8 | 1 |
 | [Producer-Side Recording & Timing](07-producer.md) | 8 | 7 | 0 | 0 | 1 | 0 | 0 |
-| **Total** | **322** | **128** | **26** | **84** | **37** | **32** | **15** |
+| **Total** | **322** | **127** | **27** | **84** | **37** | **32** | **15** |
 
-Severity of the 179 requirements that are not `MATCH`/`NA`:
+Severity of the 180 requirements that are not `MATCH`/`NA`:
 
 | breaking | high | medium | low | informational |
 |--:|--:|--:|--:|--:|
-| 0 | 0 | 0 | 150 | 29 |
+| 0 | 0 | 0 | 150 | 30 |
 
 ## Priority findings
 
@@ -172,7 +172,7 @@ Spec: [`03-configuration.md`](03-configuration.md)
 | `CONF-020` | Log files are reopened on every apply, enabling rotation | ABSENT | low | `cmd/sudosrv/main.go:198 (slog JSON handler on os.Stdout)` | Rotation is whatever journald or the container runtime provides. Operator-visible only. |
 | `CONF-021` | `pid_file` is written only at daemonize time | ABSENT | low | `cmd/sudosrv/main.go:54-100 (no pid-file code path anywhere…` | Tooling expecting /run/sudo/sudo_logsrvd.pid finds nothing. |
 | `CONF-022` | `[server] listen_address` syntax | DIVERGENT | low | `internal/config/config.go:44-45; internal/server/server.go:…` | A named host that resolves to both A and AAAA yields a single listener; a client reaching the server over the other family gets ECONNREFUSED. Every C-style address string fails loudly at st… |
-| `CONF-023` | Default `listen_address` depends on TLS certificate availab… | DIVERGENT | low | `internal/config/config.go:151 (ListenAddress default '127.0…` | A hand-written minimal config accepts only local clients and remote clients get ECONNREFUSED — diagnosable in one startup line, and every shipped config sets the address explicitly. Droppin… |
+| `CONF-023` | Default `listen_address` depends on TLS certificate availab… | DIVERGENT | low | `internal/config/config.go:151 (ListenAddress default '127.0…` | Default is loopback plaintext, used only when a file sets neither listen_address nor listen_address_tls, so a TLS-only file opens no plaintext port. A minimal config accepts only local clie… |
 | `CONF-024` | Wildcard `*` is accepted for `listen_address` but rejected… | DIVERGENT | low | `internal/server/server.go:78,104; internal/config/config.go…` | Both failures are visible; neither is silent data loss. |
 | `CONF-025` | `[server] timeout` | MATCH | none | `internal/config/config.go, packaging/config/sudosrv.yaml…` | — |
 | `CONF-026` | `[server] tcp_keepalive` | PARTIAL | low | `internal/server/server.go:78,104,209 (net.Listen/tls.Listen…` | None at C's defaults; probes are more aggressive than a typical system default. Missing option, not a divergence. |
@@ -184,7 +184,7 @@ Spec: [`03-configuration.md`](03-configuration.md)
 | `CONF-032` | `[server] tls_dhparams` | NA | none | `internal/server/server.go:100-103` | Go's crypto/tls implements no finite-field Diffie-Hellman (DHE) suites — key exchange is ECDHE, or RSA under TLS 1.2 — and exposes no API to supply DH parameters. A tls_dhparams setting cou… |
 | `CONF-033` | `[server] tls_ciphers_v12` and `tls_ciphers_v13` | INTENTIONAL | low | `internal/config/config.go (CipherSuites), internal/server/t…` | tls_ciphers_v12 selects TLS 1.2 suites by IANA name, not as an OpenSSL cipher string -- nothing in Go can parse 'HIGH:!aNULL', so a config written for C fails to load rather than being gues… |
 | `CONF-034` | `[server] tls_verify` | ABSENT | low | `internal/server/server.go:90-94 (tls.LoadX509KeyPair only)` | Diagnostics only, and it cuts both ways: a broken chain surfaces at every client handshake instead of once at startup, while a self-signed server certificate needs no opt-out here. |
-| `CONF-035` | `[server] tls_checkpeer` | MATCH | none | `internal/config/config.go TLSCheckPeer` | — |
+| `CONF-035` | `[server] tls_checkpeer` | INTENTIONAL | informational | `internal/config/config.go TLSCheckPeer` | Stricter than C: tls_check_peer with a plaintext listener off loopback is refused, and one on loopback is warned about, since it admits clients with no certificate. |
 | `CONF-036` | `[server] tls_checkhost` | ABSENT | low | `internal/server/server.go:100-103` | None at C's defaults; subsumed by CONF-035. |
 | `CONF-037` | `(tls)` is rejected when OpenSSL support is not compiled in | NA | none | `internal/server/server.go:85-108` | crypto/tls is unconditionally part of the Go standard library; there is no build variant without it, so the 'TLS not supported' rejection path and the conditional tls_* key table have no an… |
 | `CONF-038` | `[relay] relay_host` selects relay mode | MATCH | none | `internal/config/config.go` | — |

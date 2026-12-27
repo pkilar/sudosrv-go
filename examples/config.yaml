@@ -2,6 +2,9 @@ server:
   mode: "local"
   # The plaintext listener has neither encryption nor authentication: keep it on
   # loopback. A listener that faces the network should be the TLS one.
+  # 127.0.0.1:30343 is the default only when neither listen_address nor
+  # listen_address_tls is set: a file with just the TLS key has no plaintext
+  # listener. tls_check_peer is refused with a plaintext listener off loopback.
   listen_address: "127.0.0.1:30343"
 #  listen_address_tls: "0.0.0.0:30344"
 #  tls_cert_file: "server.crt" # Required if listen_address_tls is set

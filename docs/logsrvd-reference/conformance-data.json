@@ -474,7 +474,7 @@
    "status": "DIVERGENT",
    "severity": "low",
    "go_source": "internal/config/config.go:151 (ListenAddress default '127.0…",
-   "notes": "A hand-written minimal config accepts only local clients and remote clients get ECONNREFUSED — diagnosable in one startup line, and every shipped config sets the address explicitly. Droppin…"
+   "notes": "Default is loopback plaintext, used only when a file sets neither listen_address nor listen_address_tls, so a TLS-only file opens no plaintext port. A minimal config accepts only local clients; every shipped config sets the address."
   },
   {
    "id": "CONF-024",
@@ -555,10 +555,10 @@
   },
   {
    "id": "CONF-035",
-   "status": "MATCH",
-   "severity": "none",
+   "status": "INTENTIONAL",
+   "severity": "informational",
    "go_source": "internal/config/config.go TLSCheckPeer",
-   "notes": ""
+   "notes": "Stricter than C: tls_check_peer with a plaintext listener off loopback is refused, and one on loopback is warned about, since it admits clients with no certificate."
   },
   {
    "id": "CONF-036",
