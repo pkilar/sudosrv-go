@@ -108,6 +108,15 @@ timestamp in a replay renders in whatever timezone the person replaying it
 happens to be in, which is a real problem when reconstructing an incident across
 sites.
 
+**Values are recorded byte for byte.** File names, arguments and environment
+values need not be UTF-8, and logsh sends them as they are, as sudo does; bytes
+that are not UTF-8 never stop a session being recorded. Two values are
+shortened when long, and both are cut between characters rather than inside
+one: `logsh_ssh_command` is kept to 960 bytes and then ends in `...`, and a
+command log record is kept to `command_log.max_len` bytes and then ends in
+`...[truncated, N bytes]`, where `N` is its full length. The command log shows
+a byte that is not UTF-8 as an octal escape such as `#377`.
+
 `TZ` is passed through verbatim when the session has it set, including the empty
 value POSIX defines as UTC. When it is unset the value is *derived* — the
 `/etc/localtime` symlink target, then `/etc/timezone`, then the zone

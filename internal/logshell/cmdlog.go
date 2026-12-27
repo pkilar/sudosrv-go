@@ -260,8 +260,7 @@ func (c *CommandLog) write(line string) {
 		// Say so in the record. A silently clipped audit line is one somebody
 		// will later read as the whole command.
 		marker := fmt.Sprintf("...[truncated, %d bytes]", len(line))
-		keep := max(c.maxLen-len(marker), 0)
-		line = line[:keep] + marker
+		line = cutText(line, max(c.maxLen-len(marker), 0)) + marker
 	}
 	c.out(line)
 }

@@ -17,6 +17,7 @@ import (
 	"sync"
 	"syscall"
 	"time"
+	"unicode/utf8"
 )
 
 // SessionInfo is what the forced-command entry point learns from sshd.
@@ -336,6 +337,21 @@ func stripRealm(keyID string, realms []string) string {
 	return keyID
 }
 
+// cutText returns the longest prefix of s that is at most n bytes and does not
+// end inside a UTF-8 character. Shortening valid UTF-8 therefore leaves valid
+// UTF-8. Bytes that are not part of a character are kept as they are, since a
+// recorded value is whatever the user supplied. n must be less than len(s).
+func cutText(s string, n int) string {
+	for start := n - 1; start >= 0 && start > n-utf8.UTFMax; start-- {
+		// An encoding error has size 1, so only a whole character can reach
+		// past n.
+		if _, size := utf8.DecodeRuneInString(s[start:]); size > n-start {
+			return s[:start]
+		}
+	}
+	return s[:n]
+}
+
 // truncateForRecord bounds an attacker-controlled string, visibly.
 //
 // SSH_ORIGINAL_COMMAND has no length limit worth relying on, and this value goes
@@ -345,7 +361,7 @@ func truncateForRecord(s string) string {
 	if len(s) <= DefaultCommandLogMaxLen {
 		return s
 	}
-	return s[:DefaultCommandLogMaxLen-3] + "..."
+	return cutText(s, DefaultCommandLogMaxLen-len("...")) + "..."
 }
 
 func strInfo(key, val string) *pb.InfoMessage {
