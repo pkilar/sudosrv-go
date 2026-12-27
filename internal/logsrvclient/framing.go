@@ -45,13 +45,27 @@ func WriteMessage(w io.Writer, msg *pb.ClientMessage) error {
 // anywhere inside a record, directly after its length prefix included, yields
 // io.ErrUnexpectedEOF: callers retire a journal on the former.
 func ReadMessage(r io.Reader) (*pb.ClientMessage, error) {
+	data, err := readFrame(r)
+	if err != nil {
+		return nil, err
+	}
+	msg := &pb.ClientMessage{}
+	if err := proto.Unmarshal(data, msg); err != nil {
+		return nil, err
+	}
+	return msg, nil
+}
+
+// readFrame reads the payload of one length-prefixed record, reporting io.EOF
+// only if the input ends before its first byte.
+func readFrame(r io.Reader) ([]byte, error) {
 	lenBuf := make([]byte, 4)
 	if _, err := io.ReadFull(r, lenBuf); err != nil {
 		return nil, err
 	}
 	msgLen := binary.BigEndian.Uint32(lenBuf)
 	if msgLen > protocol.MaxMessageSize {
-		return nil, fmt.Errorf("journal message size %d exceeds limit of %d", msgLen, protocol.MaxMessageSize)
+		return nil, fmt.Errorf("message size %d exceeds limit of %d", msgLen, protocol.MaxMessageSize)
 	}
 	data := make([]byte, msgLen)
 	if _, err := io.ReadFull(r, data); err != nil {
@@ -62,9 +76,5 @@ func ReadMessage(r io.Reader) (*pb.ClientMessage, error) {
 		}
 		return nil, err
 	}
-	msg := &pb.ClientMessage{}
-	if err := proto.Unmarshal(data, msg); err != nil {
-		return nil, err
-	}
-	return msg, nil
+	return data, nil
 }

@@ -991,15 +991,19 @@ func deadLetter(filePath, suffix, reason string) {
 //     new_session && log_io) and a final commit_point once the ExitMessage is
 //     stored (logsrvd/logsrvd.c handle_exit → state EXITED → commit_ev). The
 //     commit point is the durability signal, and we wait for it.
-//   - Event-only session (expect_iobufs=false) and sub-command accepts: the
-//     upstream sends NOTHING — handle_exit goes straight to FINISHED with the
-//     comment "No commit point to send to client, we are finished." Waiting for
-//     an acknowledgement here would fail every flush and re-deliver the accept
-//     event on each retry, forever. Matching C, the write is the completion.
+//   - Event-only session (expect_iobufs=false): the upstream acknowledges
+//     nothing — handle_exit goes straight to FINISHED with the comment "No
+//     commit point to send to client, we are finished." There is no reply to
+//     wait for, but there may be a refusal, so the flush half-closes the
+//     connection and reads until the upstream closes it (AwaitClose).
 //
-// Any error/abort ServerMessage aborts the flush with the cache file intact, so
-// an upstream that rejects the session (disk full, iolog permission failure)
-// causes a retry rather than a silent discard.
+// An error or abort from the upstream, wherever it is read, fails the flush with
+// ErrUpstreamRejected and the caller parks the journal. A reset, a timeout or
+// any other failure leaves it for another attempt.
+//
+// The event-only case cannot tell a close by an upstream that stored the session
+// from one by an upstream killed after reading it: the protocol has no message
+// that would.
 func flushFile(ctx context.Context, proc protocol.Processor, filePath string, cfg *config.RelayConfig) error {
 	f, err := os.Open(filePath)
 	if err != nil {
@@ -1093,6 +1097,13 @@ func flushFile(ctx context.Context, proc protocol.Processor, filePath string, cf
 		deadLetter(filePath, IncompleteSuffix, reason)
 		return nil
 
+	default:
+		// Never acknowledged, so the upstream closing the connection once it
+		// has read everything is all the answer there is. Writing the records
+		// is not one: a refusal, or a reset, can still be on its way.
+		if err := logsrvclient.AwaitClose(ctx, proc, clientConfig(cfg)); err != nil {
+			return fmt.Errorf("upstream did not take the session; keeping cache file: %w", err)
+		}
 	}
 
 	// A journal is retired only if it parsed to its end. Behind the records
@@ -1131,7 +1142,7 @@ func flushFile(ctx context.Context, proc protocol.Processor, filePath string, cf
 // ends up in no log server anywhere with no retry scheduled: silent audit loss.
 //
 // Event-only sessions are unaffected: they are never acknowledged at all, so
-// flushFile does not call this function for them.
+// flushFile waits for the upstream to close instead of calling this.
 //
 // An error or abort from the upstream is always a failure.
 // readUpstreamCommit waits for a commit point covering the WHOLE replayed

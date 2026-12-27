@@ -120,6 +120,7 @@ func (c Config) WithTimeout(parent context.Context, fn func(context.Context) err
 func Connect(ctx context.Context, cfg Config) (protocol.Processor, error) {
 	dialer := &net.Dialer{Timeout: cfg.ConnectTimeout}
 	var conn net.Conn
+	var raw *eofRecorder
 	var err error
 
 	slog.Debug("Dialing log server", "host", cfg.UpstreamHost, "use_tls", cfg.UseTLS, "tls_skip_verify", cfg.TLSSkipVerify)
@@ -128,8 +129,7 @@ func Connect(ctx context.Context, cfg Config) (protocol.Processor, error) {
 		if tlsErr != nil {
 			return nil, tlsErr
 		}
-		tlsDialer := tls.Dialer{NetDialer: dialer, Config: tlsConfig}
-		conn, err = tlsDialer.DialContext(ctx, "tcp", cfg.UpstreamHost)
+		conn, raw, err = dialTLS(ctx, dialer, cfg.UpstreamHost, tlsConfig)
 	} else {
 		conn, err = dialer.DialContext(ctx, "tcp", cfg.UpstreamHost)
 	}
@@ -154,7 +154,7 @@ func Connect(ctx context.Context, cfg Config) (protocol.Processor, error) {
 		_ = proc.Close()
 		return nil, fmt.Errorf("failed to receive ServerHello: %w", err)
 	}
-	return proc, nil
+	return &upstreamConn{Processor: proc, conn: conn, raw: raw}, nil
 }
 
 func buildTLSConfig(cfg Config) (*tls.Config, error) {

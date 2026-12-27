@@ -1565,35 +1565,35 @@
    "id": "RELAY-005",
    "status": "MATCH",
    "severity": "none",
-   "go_source": "internal/relay/session.go:1038-1044",
+   "go_source": "internal/relay/session.go:1042-1048",
    "notes": ""
   },
   {
    "id": "RELAY-006",
    "status": "PARTIAL",
    "severity": "low",
-   "go_source": "internal/config/config.go:62; internal/relay/session.go:1014…",
+   "go_source": "internal/config/config.go:62; internal/relay/session.go:1018…",
    "notes": "A two-upstream deployment cannot be expressed. With one host configured the observable behavior is identical to C — a missing option, not a behavioral divergence."
   },
   {
    "id": "RELAY-007",
    "status": "MATCH",
    "severity": "none",
-   "go_source": "internal/relay/session.go:1014-1030",
+   "go_source": "internal/relay/session.go:1018-1034",
    "notes": ""
   },
   {
    "id": "RELAY-008",
    "status": "PARTIAL",
    "severity": "low",
-   "go_source": "internal/relay/session.go:1014-1030,1055-1069; internal/confi…",
+   "go_source": "internal/relay/session.go:1018-1034,1059-1073; internal/confi…",
    "notes": "An upstream slower than 5s fails the connect (or a flush operation) where C would have waited 30s. The cache file is retained and retried, so nothing is lost; C's at-least-once duplicate-on…"
   },
   {
    "id": "RELAY-009",
    "status": "PARTIAL",
    "severity": "informational",
-   "go_source": "internal/relay/session.go:323-340,1014-1053",
+   "go_source": "internal/relay/session.go:323-340,1018-1057",
    "notes": "None beyond RELAY-006; scoring it twice inflates the count."
   },
   {
@@ -1607,7 +1607,7 @@
    "id": "RELAY-011",
    "status": "PARTIAL",
    "severity": "informational",
-   "go_source": "internal/relay/session.go:1074-1087,1090-1109",
+   "go_source": "internal/relay/session.go:1078-1091,1094-1120",
    "notes": "None observable to a real sudo client or a real sudo_logsrvd upstream; only a byte-exact proxy test would see it. 'low' overstates a difference with no reachable outcome."
   },
   {
@@ -1635,14 +1635,14 @@
    "id": "RELAY-015",
    "status": "NA",
    "severity": "none",
-   "go_source": "internal/relay/session.go:958-1012",
+   "go_source": "internal/relay/session.go:958-1016",
    "notes": "none"
   },
   {
    "id": "RELAY-016",
    "status": "NA",
    "severity": "none",
-   "go_source": "internal/relay/session.go:985-1012",
+   "go_source": "internal/relay/session.go:985-1016",
    "notes": "No downstream forwarding of upstream commit points exists, and the flush has no connection state machine to violate, so 'commit_point received before RUNNING' has no meaning. readUpstreamAc…"
   },
   {
@@ -1663,21 +1663,21 @@
    "id": "RELAY-019",
    "status": "MATCH",
    "severity": "none",
-   "go_source": "internal/relay/session.go:941-949,985-1012",
+   "go_source": "internal/relay/session.go:941-949,985-1016",
    "notes": ""
   },
   {
    "id": "RELAY-020",
    "status": "MATCH",
    "severity": "none",
-   "go_source": "internal/relay/session.go:1000-1004,958-972",
+   "go_source": "internal/relay/session.go:1000-1008,958-972",
    "notes": ""
   },
   {
    "id": "RELAY-021",
    "status": "MATCH",
    "severity": "none",
-   "go_source": "internal/relay/session.go:1003-1004",
+   "go_source": "internal/relay/session.go:1007-1008",
    "notes": ""
   },
   {
@@ -1691,7 +1691,7 @@
    "id": "RELAY-023",
    "status": "DIVERGENT",
    "severity": "low",
-   "go_source": "internal/relay/session.go:1055-1069,932-936,985-998",
+   "go_source": "internal/relay/session.go:1059-1073,932-936,985-998",
    "notes": "Strictly better for liveness: a mute upstream fails the flush and is retried instead of stalling forever. The operator-visible cost is a retry — and therefore a full re-send/duplicate upstr…"
   },
   {
@@ -1733,7 +1733,7 @@
    "id": "RELAY-029",
    "status": "MATCH",
    "severity": "none",
-   "go_source": "internal/relay/session.go:1074-1087,1090-1109",
+   "go_source": "internal/relay/session.go:1078-1091,1094-1120",
    "notes": ""
   },
   {
@@ -1817,7 +1817,7 @@
    "id": "RELAY-041",
    "status": "PARTIAL",
    "severity": "low",
-   "go_source": "internal/relay/session.go:901-956,1090-1109",
+   "go_source": "internal/relay/session.go:901-956,1094-1120",
    "notes": "A cache file poisoned with an out-of-state record (see RELAY-030) is forwarded to the upstream and rejected there rather than being caught locally, converting a local parse failure into a p…"
   },
   {
@@ -1825,7 +1825,7 @@
    "status": "INTENTIONAL",
    "severity": "low",
    "go_source": "internal/relay/session.go (flushFile retirement switch, deadLetter)",
-   "notes": "A journal is removed only after it parsed to its end and the upstream's final commit_point arrived (I/O) or the whole of it was sent (event-only). One that can never get there -- an I/O session with no ExitMessage, or any journal ending in a torn record -- is renamed to *.incomplete, so the bytes survive for an operator and nothing replays them forever; C retries such a journal on every start. Guarded by TestIOSessionWithoutExitIsParkedNotRemoved and TestFlushParksTornJournalWithItsWholeRecords."
+   "notes": "A journal is removed only after it parsed to its end and the upstream's final commit_point arrived (I/O), or the upstream took the whole of it and closed without an error (event-only, which C never acknowledges; over TLS the close must carry close_notify). One that can never get there -- an I/O session with no ExitMessage, or any journal ending in a torn record -- is renamed to *.incomplete, so the bytes survive for an operator and nothing replays them forever; C retries such a journal on every start. Guarded by TestIOSessionWithoutExitIsParkedNotRemoved, TestFlushParksTornJournalWithItsWholeRecords and TestEventOnlyJournalIsKeptWhenTheCloseIsNotClean."
   },
   {
    "id": "RELAY-043",
@@ -1874,7 +1874,7 @@
    "status": "INTENTIONAL",
    "severity": "informational",
    "go_source": "internal/relay/session.go (ErrUpstreamRejected, deadLetter, FlushOrphanedFile)",
-   "notes": "This requirement documents a C behavior rather than a contract: a journal the upstream answers with an error stays in outgoing/ and is retried on every subsequent start, forever, with no poison-message or dead-letter handling. Deliberately NOT reproduced. An error or abort ServerMessage is a definitive refusal -- the upstream parsed the session and said no -- and is now distinguished from a failure to be reached: the journal is renamed to *.rejected, which matches neither orphan-recovery glob, and the retry loop ends. Transient failures still retry forever, which is the store-and-forward behavior operators expect. Guarded by TestRejectedOrphanIsParkedNotRetried."
+   "notes": "This requirement documents a C behavior rather than a contract: a journal the upstream answers with an error stays in outgoing/ and is retried on every subsequent start, forever, with no poison-message or dead-letter handling. Deliberately NOT reproduced. An error or abort ServerMessage is a definitive refusal -- the upstream parsed the session and said no -- and is distinguished from a failure to be reached: the journal is renamed to *.rejected, which matches neither orphan-recovery glob, and the retry loop ends. That includes a refusal of an event-only session, read while waiting for the upstream to close. Transient failures still retry forever, which is the store-and-forward behavior operators expect. Guarded by TestRejectedOrphanIsParkedNotRetried and TestRefusedEventOnlyJournalIsParkedAsRejected."
   },
   {
    "id": "RELAY-050",

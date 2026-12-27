@@ -328,6 +328,14 @@ that cannot get that far is renamed and kept, and nothing retries or removes it:
   in a torn record. The whole records in it were sent upstream.
 - `*.log.rejected`: the upstream answered with an error or abort.
 
+The upstream acknowledges nothing for an event-only session (one with I/O
+logging off). After sending one the relay half-closes the connection and waits
+up to `response_timeout` for the upstream to close it, and only a clean close
+deletes the journal. A reset, a timeout or, over TLS, a close without
+`close_notify` keeps it for another attempt, so the upstream can receive such a
+session twice. A TLS terminator in front of the upstream that drops connections
+without `close_notify` makes every event-only journal stay and be resent.
+
 A panic while a journal is being forwarded does not stop the server. It is
 logged at `ERROR` with its stack, that journal stays in the cache directory, and
 orphan recovery retries it at the next start.
