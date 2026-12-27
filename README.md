@@ -100,7 +100,7 @@ server:
   # tls_check_peer: false         # require + verify client certificates (mutual TLS)
   # tls_cacert_file: "ca.pem"     # CA bundle for them; empty = system trust store
   # idle_timeout: 30m             # off by default; see note below
-  # server_timeout: 30s           # write + TLS handshake deadline (default 30s)
+  # server_timeout: 30s           # write deadline, and time to the first Accept (default 30s)
   server_operational_log_level: "info"
 
 # Settings for when server.mode is "local"
@@ -286,6 +286,16 @@ value only delays that; a root shell left open overnight still dies.
 Any value `<= 0` (including omitting the key) disables the deadline. Set a
 positive duration only if you accept the above and specifically need idle
 connections reclaimed sooner than TCP keepalive does.
+
+#### Connections that never start a session
+
+Before a session starts there is nothing to protect, so there is a bound: a client has
+`server_timeout` (default 30s), counted from the connection being accepted, to deliver
+its first `AcceptMessage`, `RejectMessage` or `RestartMessage`. That includes the TLS
+handshake and the hello. A client that has not is disconnected and its
+`max_connections` slot freed, and the daemon logs `No Accept, Reject or Restart message
+within server_timeout`. From that message on the connection has no read deadline, as
+above. `server_timeout: 0` removes the bound. `sudo_logsrvd` has no such limit.
 
 ### A note on relay mode: store-and-forward only
 

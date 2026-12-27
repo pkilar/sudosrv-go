@@ -163,10 +163,10 @@
   },
   {
    "id": "ARCH-024",
-   "status": "MATCH",
-   "severity": "none",
-   "go_source": "internal/connection/handler.go:231-236, internal/config/con…",
-   "notes": ""
+   "status": "INTENTIONAL",
+   "severity": "informational",
+   "go_source": "internal/connection/handler.go:231-236, internal/config/con…, internal/server/presession.go",
+   "notes": "Identical once a session is established: no read deadline unless idle_timeout asks for one. Deliberately different before that: a peer has server_timeout from accept to deliver its first Accept, Reject or Restart message, where C arms no read timeout at all, so that silent peers cannot hold max_connections slots. Guarded by TestEstablishedSessionsOutliveServerTimeout and TestPeersWithoutASessionAreDisconnected."
   },
   {
    "id": "ARCH-025",

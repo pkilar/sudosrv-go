@@ -310,7 +310,16 @@ func (s *Server) acceptLoop(listener net.Listener) {
 		slog.Info("Accepted new connection", "remote_addr", conn.RemoteAddr(), "local_addr", conn.LocalAddr(),
 			"total_connections", metrics.Global.GetTotalConnections(), "active_connections", metrics.Global.GetActiveConnections())
 
+		// Bound how long the peer may take to say what it is here for.
+		guard := preSessionConnOf(conn)
+		if guard != nil {
+			guard.arm(s.config.Load().Server.ServerTimeout)
+		}
+
 		s.waitGroup.Go(func() {
+			if guard != nil {
+				defer guard.disarm()
+			}
 			defer func() {
 				if s.connSem != nil {
 					<-s.connSem

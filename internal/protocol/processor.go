@@ -7,6 +7,8 @@ import (
 	"encoding/binary"
 	"fmt"
 	"io"
+	"net"
+	"slices"
 	pb "sudosrv/pkg/sudosrv_proto"
 	"sync"
 	"time"
@@ -32,11 +34,32 @@ type Processor interface {
 	Close() error
 }
 
+// ClientMessageObserver may be implemented by the reader a Processor reads
+// from, or by the connection beneath it that the reader's NetConn method returns,
+// as that of *tls.Conn does. It is given each ClientMessage as it arrives,
+// before the caller of the Processor sees it. It must not block or change the
+// message.
+type ClientMessageObserver interface {
+	ObserveClientMessage(*pb.ClientMessage)
+}
+
+func observerOf(reader io.Reader) ClientMessageObserver {
+	if o, ok := reader.(ClientMessageObserver); ok {
+		return o
+	}
+	if wrapper, ok := reader.(interface{ NetConn() net.Conn }); ok {
+		o, _ := wrapper.NetConn().(ClientMessageObserver)
+		return o
+	}
+	return nil
+}
+
 type processor struct {
 	reader   io.Reader
 	writer   io.Writer
 	writeMux sync.Mutex
-	closer   io.Closer // Optional closer for the underlying connection
+	closer   io.Closer             // Optional closer for the underlying connection
+	observer ClientMessageObserver // Optional, found on the reader
 }
 
 type readDeadlineSetter interface {
@@ -50,17 +73,19 @@ type writeDeadlineSetter interface {
 // NewProcessor creates a new protocol processor.
 func NewProcessor(r io.Reader, w io.Writer) Processor {
 	return &processor{
-		reader: r,
-		writer: w,
+		reader:   r,
+		writer:   w,
+		observer: observerOf(r),
 	}
 }
 
 // NewProcessorWithCloser creates a new protocol processor with a closer for the underlying connection.
 func NewProcessorWithCloser(r io.Reader, w io.Writer, c io.Closer) Processor {
 	return &processor{
-		reader: r,
-		writer: w,
-		closer: c,
+		reader:   r,
+		writer:   w,
+		closer:   c,
+		observer: observerOf(r),
 	}
 }
 
@@ -90,10 +115,12 @@ func withReadContext(ctx context.Context, reader io.Reader, fn func() error) err
 
 	done := make(chan struct{})
 	watcherDone := make(chan struct{})
+	fired := false // written by the watcher, read once it has finished
 	go func() {
 		defer close(watcherDone)
 		select {
 		case <-ctx.Done():
+			fired = true
 			_ = setter.SetReadDeadline(time.Now())
 		case <-done:
 		}
@@ -102,7 +129,11 @@ func withReadContext(ctx context.Context, reader io.Reader, fn func() error) err
 	err := fn()
 	close(done)
 	<-watcherDone
-	_ = setter.SetReadDeadline(time.Time{})
+	// Clear only a deadline set here. One the caller set bounds the whole
+	// message, length prefix and payload alike.
+	if fired {
+		_ = setter.SetReadDeadline(time.Time{})
+	}
 	if err != nil && ctx.Err() != nil {
 		return ctx.Err()
 	}
@@ -168,6 +199,36 @@ func writeFull(writer io.Writer, buf []byte) error {
 	return nil
 }
 
+// payloadChunkSize is the most memory set aside for payload bytes that have not
+// arrived yet.
+const payloadChunkSize = 64 << 10
+
+// readPayload reads exactly n bytes, growing the buffer as they arrive. A peer
+// chooses n and may then send nothing, so n is not allocated up front.
+//
+// As from io.ReadFull, io.EOF means that no byte of the payload was there; a
+// stream that ends part way through yields io.ErrUnexpectedEOF.
+func readPayload(reader io.Reader, n int) ([]byte, error) {
+	buf := make([]byte, min(n, payloadChunkSize))
+	filled := 0
+	for {
+		if _, err := io.ReadFull(reader, buf[filled:]); err != nil {
+			// ReadFull reports a bare EOF for a stream that ends between two
+			// chunks, which callers would take for a clean end.
+			if err == io.EOF && filled > 0 {
+				err = io.ErrUnexpectedEOF
+			}
+			return nil, err
+		}
+		filled = len(buf)
+		if filled == n {
+			return buf, nil
+		}
+		next := min(n-filled, payloadChunkSize)
+		buf = slices.Grow(buf, next)[:filled+next]
+	}
+}
+
 // readMessage is a generic helper to read a length-prefixed message.
 func (p *processor) readMessage(ctx context.Context, reader io.Reader) ([]byte, error) {
 	lenBuf := make([]byte, 4)
@@ -183,9 +244,10 @@ func (p *processor) readMessage(ctx context.Context, reader io.Reader) ([]byte, 
 		return nil, fmt.Errorf("message size %d exceeds limit of %d", msgLen, MaxMessageSize)
 	}
 
-	msgBuf := make([]byte, msgLen)
+	var msgBuf []byte
 	if err := withReadContext(ctx, reader, func() error {
-		_, err := io.ReadFull(reader, msgBuf)
+		var err error
+		msgBuf, err = readPayload(reader, int(msgLen))
 		return err
 	}); err != nil {
 		return nil, fmt.Errorf("failed to read message payload: %w", err)
@@ -210,6 +272,9 @@ func (p *processor) ReadClientMessageContext(ctx context.Context) (*pb.ClientMes
 	clientMsg := &pb.ClientMessage{}
 	if err := proto.Unmarshal(msgBuf, clientMsg); err != nil {
 		return nil, fmt.Errorf("failed to unmarshal ClientMessage: %w", err)
+	}
+	if p.observer != nil {
+		p.observer.ObserveClientMessage(clientMsg)
 	}
 
 	return clientMsg, nil

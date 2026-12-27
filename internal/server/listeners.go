@@ -61,13 +61,13 @@ func (s *Server) bindListener(addr string, isTLS bool, provider *tlsConfigProvid
 		}
 		return nil, fmt.Errorf("failed to start %s listener on %s: %w", kind, addr, err)
 	}
-	bl := &boundListener{addr: addr, isTLS: isTLS, ln: base}
+	bl := &boundListener{addr: addr, isTLS: isTLS, ln: preSessionListener{base}}
 	if isTLS {
 		if provider == nil {
 			_ = base.Close()
 			return nil, fmt.Errorf("internal: TLS listener requested on %s with no TLS configuration built", addr)
 		}
-		bl.ln = tls.NewListener(base, provider.listenerConfig())
+		bl.ln = tls.NewListener(bl.ln, provider.listenerConfig())
 	}
 	return bl, nil
 }

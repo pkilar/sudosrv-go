@@ -8,20 +8,20 @@
 
 | Subsystem | Reqs | MATCH | INTENTIONAL | PARTIAL | DIVERGENT | ABSENT | NA |
 |---|--:|--:|--:|--:|--:|--:|--:|
-| [Daemon Architecture & Connection Lifecycle](01-architecture.md) | 45 | 14 | 1 | 17 | 5 | 6 | 2 |
+| [Daemon Architecture & Connection Lifecycle](01-architecture.md) | 45 | 13 | 2 | 17 | 5 | 6 | 2 |
 | [Wire Protocol & Message State Machine](02-protocol.md) | 54 | 25 | 1 | 20 | 5 | 1 | 2 |
 | [Configuration Surface & Defaults](03-configuration.md) | 69 | 18 | 15 | 11 | 7 | 13 | 5 |
 | [Local I/O Log Storage Format](04-local-storage.md) | 51 | 27 | 1 | 12 | 9 | 2 | 0 |
 | [Relay Mode & Store-and-Forward](05-relay.md) | 54 | 26 | 8 | 8 | 6 | 1 | 5 |
 | [TLS, Authentication & Security Posture](06-tls-and-security.md) | 41 | 12 | 2 | 15 | 3 | 8 | 1 |
 | [Producer-Side Recording & Timing](07-producer.md) | 8 | 7 | 0 | 0 | 1 | 0 | 0 |
-| **Total** | **322** | **129** | **28** | **83** | **36** | **31** | **15** |
+| **Total** | **322** | **128** | **29** | **83** | **36** | **31** | **15** |
 
-Severity of the 178 requirements that are not `MATCH`/`NA`:
+Severity of the 179 requirements that are not `MATCH`/`NA`:
 
 | breaking | high | medium | low | informational |
 |--:|--:|--:|--:|--:|
-| 0 | 0 | 0 | 147 | 31 |
+| 0 | 0 | 0 | 147 | 32 |
 
 ## Priority findings
 
@@ -60,7 +60,7 @@ Spec: [`01-architecture.md`](01-architecture.md)
 | `ARCH-021` | Signals are handled synchronously from the event loop | MATCH | none | `internal/server/server.go:278-293` | — |
 | `ARCH-022` | No `SIGCHLD` handling | MATCH | none | `—` | — |
 | `ARCH-023` | Connection closure allocation and handler selection | PARTIAL | low | `internal/connection/handler.go:102-157, internal/server/ser…` | none client-visible; structural only. It is the reason SIGUSR1 has nothing to dump (ARCH-020) and shutdown cannot walk connections (ARCH-039). |
-| `ARCH-024` | The client read event has no timeout | MATCH | none | `internal/connection/handler.go:231-236, internal/config/con…` | — |
+| `ARCH-024` | The client read event has no timeout | INTENTIONAL | informational | `internal/connection/handler.go:231-236, internal/config/con…` | Identical once a session is established: no read deadline unless idle_timeout asks for one. Deliberately different before that: a peer has server_timeout from accept to deliver its first Ac… |
 | `ARCH-025` | `start_protocol` sends `ServerHello` and arms both events | DIVERGENT | low | `internal/connection/handler.go:359-364, internal/connection…` | Only a non-stock peer that connects and waits for an unsolicited banner stalls until its own timeout. No shipped client is affected. |
 | `ARCH-026` | Protocol start is deferred behind TLS handshake and relay c… | MATCH | none | `internal/connection/handler.go:194-198, internal/connection…` | — |
 | `ARCH-027` | TLS handshake event flips direction and is bounded by `serv… | MATCH | none | `internal/connection/handler.go:340-348, internal/connection…` | — |
