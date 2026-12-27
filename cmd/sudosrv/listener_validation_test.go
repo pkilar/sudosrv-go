@@ -14,11 +14,13 @@ import (
 // -validate and -dry-run are what an operator runs before a restart, so both
 // have to refuse a plaintext listener that undoes tls_check_peer.
 func TestValidationFlagsRefuseExposedPlaintextWithCheckPeer(t *testing.T) {
+	cert, key := writeKeyPair(t, t.TempDir(), "server")
 	write := func(t *testing.T, plaintext string) string {
 		t.Helper()
 		path := filepath.Join(t.TempDir(), "config.yaml")
 		body := fmt.Sprintf("server:\n  listen_address: %q\n  listen_address_tls: \"0.0.0.0:30344\"\n"+
-			"  tls_cert_file: /x.crt\n  tls_key_file: /x.key\n  tls_check_peer: true\n", plaintext)
+			"  tls_cert_file: %s\n  tls_key_file: %s\n  tls_check_peer: true\n  tls_cacert_file: %s\n",
+			plaintext, cert, key, cert)
 		if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
 			t.Fatalf("WriteFile: %v", err)
 		}

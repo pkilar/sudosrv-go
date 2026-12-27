@@ -181,8 +181,9 @@ type ServerConfig struct {
 	IdleTimeout   time.Duration `yaml:"idle_timeout"`
 	// ServerTimeout bounds writes to the client and the TLS handshake, mirroring
 	// C's [server] timeout (default 30s). It is NOT an idle read deadline — see
-	// IdleTimeout, which is a different knob with the opposite default. 0 or
-	// negative disables it, matching C's "A value of 0 will disable the timeout".
+	// IdleTimeout, which is a different knob with the opposite default. 0
+	// disables it, matching C's "A value of 0 will disable the timeout";
+	// Validate refuses a negative value.
 	ServerTimeout             time.Duration `yaml:"server_timeout"`
 	MaxConnections            int           `yaml:"max_connections"`              // 0 disables the cap
 	ServerOperationalLogLevel string        `yaml:"server_operational_log_level"` // e.g., "debug", "info", "warn", "error"
@@ -767,6 +768,12 @@ func Validate(cfg *Config) error {
 				"listen_address", cfg.API.ListenAddress)
 		}
 	}
+	for _, check := range []func(*Config) error{validateListenAddresses, validatePaths, validateDurations} {
+		if err := check(cfg); err != nil {
+			return err
+		}
+	}
+	warnExposure(cfg)
 	return nil
 }
 

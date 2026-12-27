@@ -99,10 +99,10 @@ server:
   mode: "local"                    # "local" or "relay"
   listen_address: "127.0.0.1:30343" # plaintext, unauthenticated: keep on loopback
   # listen_address_tls: "0.0.0.0:30344" # what a network-facing listener should be
-  # tls_cert_file: "server.crt"
-  # tls_key_file: "server.key"
+  # tls_cert_file: "/etc/sudosrv/server.crt"
+  # tls_key_file: "/etc/sudosrv/server.key"
   # tls_check_peer: false         # require + verify client certificates (mutual TLS)
-  # tls_cacert_file: "ca.pem"     # CA bundle for them; empty = system trust store
+  # tls_cacert_file: "/etc/sudosrv/ca.pem"# CA bundle for them; empty = system trust store
   # idle_timeout: 30m             # off by default; see note below
   # server_timeout: 30s           # write deadline, and time to the first Accept (default 30s)
   server_operational_log_level: "info"
@@ -150,9 +150,9 @@ local_storage:
 #   relay_cache_directory: "/var/log/gosudo-relay-cache"
 #   reconnect_attempts: -1         # -1 = infinite
 #   require_upstream: false        # true = refuse commands when upstream is down
-#   tls_cert_file: "relay.crt"     # client cert presented upstream (inherits server's)
-#   tls_key_file: "relay.key"      # (inherits server's)
-#   tls_cacert_file: "ca.pem"      # CA used to verify the upstream (inherits server's)
+#   tls_cert_file: "/etc/sudosrv/relay.crt"# client cert presented upstream (inherits server's)
+#   tls_key_file: "/etc/sudosrv/relay.key"# (inherits server's)
+#   tls_cacert_file: "/etc/sudosrv/ca.pem"# CA used to verify the upstream (inherits server's)
 #   max_reconnect_interval: 1m
 
 # Optional read-only management API. Omit the block (or leave listen_address
@@ -218,6 +218,23 @@ that is a silent auditing gap, so it fails at startup where you will see it.
 The same applies to a `relay` block left with `mode: "local"` — rather than quietly
 running local storage and never contacting the upstream, the load is rejected.
 
+Values that cannot work safely are rejected too:
+
+- **Paths** must be absolute, so that they do not depend on the directory the daemon was
+  started from. `iolog_dir` may also start with `%{LIVEDIR}`.
+- **Listen addresses** must be `host:port` (`:port` for all interfaces).
+- **Durations** may not be negative. `server_timeout: 0` disables that timeout, and
+  `idle_timeout` is off at `0` or below. `reconnect_attempts` may not be below `-1`.
+
+Two things only draw a warning at startup: a plaintext listener that is not on loopback,
+and a `log_directory` (or, in relay mode, `relay_cache_directory`) that is writable by
+group or others or is not owned by the user the daemon runs as.
+
+`-validate` and `-dry-run` also load the certificates, keys, CA bundles and API token, and
+check the event log settings, without binding a port or creating a file. Run them as the
+service user (`sudo -u sudosrv sudosrv -validate -config /etc/sudosrv/config.yaml`), so
+that file permissions and the ownership warning reflect what the daemon will see.
+
 ### Mutual TLS
 
 `tls_check_peer: true` makes a client certificate **mandatory** on the TLS listener: a
@@ -243,11 +260,11 @@ unset, matching C's `TLS_RELAY_STR` behaviour:
 
 ```yaml
 server:
-  tls_cert_file: "host.crt"      # also used by the relay unless it overrides
-  tls_key_file:  "host.key"
-  tls_cacert_file: "ca.pem"
+  tls_cert_file: "/etc/sudosrv/host.crt"      # also used by the relay unless it overrides
+  tls_key_file:  "/etc/sudosrv/host.key"
+  tls_cacert_file: "/etc/sudosrv/ca.pem"
 relay:
-  tls_cacert_file: "upstream-ca.pem"   # only the CA differs; cert and key still inherit
+  tls_cacert_file: "/etc/sudosrv/upstream-ca.pem"   # only the CA differs; cert and key still inherit
 ```
 
 Inheritance is per key, not all-or-nothing. Overriding just the CA above leaves the relay
@@ -611,8 +628,8 @@ api:
   listen_address: "127.0.0.1:30345"        # empty disables the API
   auth_token_file: "/etc/sudosrv/api.token" # preferred over inline auth_token
   # auth_token: "raw-token"                 # alternative; inline (discouraged)
-  # tls_cert_file: "api.crt"                # optional TLS for the listener
-  # tls_key_file:  "api.key"
+  # tls_cert_file: "/etc/sudosrv/api.crt"# optional TLS for the listener
+  # tls_key_file:  "/etc/sudosrv/api.key"
 ```
 
 The bearer token is loaded once at startup; rotating it requires a restart.

@@ -289,8 +289,8 @@ func TestValidate(t *testing.T) {
 			mutate: func(_ *testing.T, c *Config) {
 				c.Server.ListenAddress = ""
 				c.Server.ListenAddressTLS = "127.0.0.1:30344"
-				c.Server.TLSCertFile = "cert"
-				c.Server.TLSKeyFile = "key"
+				c.Server.TLSCertFile = "/etc/sudosrv/server.crt"
+				c.Server.TLSKeyFile = "/etc/sudosrv/server.key"
 			},
 		},
 		{
@@ -379,8 +379,8 @@ func TestValidate(t *testing.T) {
 			mutate: func(_ *testing.T, c *Config) {
 				c.API.ListenAddress = "127.0.0.1:30345"
 				c.API.AuthToken = "secret"
-				c.API.TLSCertFile = "api.crt"
-				c.API.TLSKeyFile = "api.key"
+				c.API.TLSCertFile = "/etc/sudosrv/api.crt"
+				c.API.TLSKeyFile = "/etc/sudosrv/api.key"
 			},
 		},
 		{

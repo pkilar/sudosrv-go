@@ -5,6 +5,7 @@ package config
 import (
 	"bytes"
 	"log/slog"
+	"net"
 	"os"
 	"path/filepath"
 	"strings"
@@ -142,10 +143,15 @@ func TestCheckPeerRefusesExposedPlaintextListener(t *testing.T) {
 				t.Errorf("Validate() in relay mode = %v, want the plaintext listener refused", err)
 			}
 			// Without client verification the same listener stays the
-			// operator's decision.
+			// operator's decision, as long as it can be bound at all.
 			cfg = mutualTLSConfig(t, addr)
 			cfg.Server.TLSCheckPeer = false
-			if err := Validate(cfg); err != nil {
+			err = Validate(cfg)
+			if _, _, splitErr := net.SplitHostPort(addr); splitErr != nil {
+				if err == nil || !strings.Contains(err.Error(), "not a host:port address") {
+					t.Errorf("Validate() without tls_check_peer = %v, want the address refused", err)
+				}
+			} else if err != nil {
 				t.Errorf("Validate() without tls_check_peer = %v, want nil", err)
 			}
 		})
