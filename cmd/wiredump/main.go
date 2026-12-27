@@ -26,7 +26,9 @@
 // PRIVACY. -content prints the first bytes of each buffer, which is session
 // content. A journal is written by the client, so it has NOT been through the
 // server's password filter: ttyin may hold a password that would have been
-// masked in the finished I/O log. Use -content=false when that matters.
+// masked in the finished I/O log. Use -content=false when that matters: no byte
+// of any I/O buffer is then printed. Message metadata, which includes the
+// command and any alert text, is printed either way.
 //
 // Exit status is 0 for a file that decodes cleanly to its end, 1 for one that
 // is truncated, oversized or malformed, and 2 for a usage or I/O error.
@@ -38,6 +40,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"io/fs"
 	"os"
 	"strconv"
 	"strings"
@@ -85,15 +88,18 @@ func preview(b []byte) string {
 
 // describe reduces one message to the kind, delay, payload size and a preview.
 //
-// isContent distinguishes a preview that is SESSION DATA from one that is
-// metadata. Only the I/O buffers carry what the user typed and saw; the accept
-// summary, the exit status and the window size are what identify a session and
-// are the most useful thing on the line. Suppressing those along with the
-// buffers would make -content=false a way to hide the structure rather than
-// the content.
-func describe(msg *pb.ClientMessage) (kind string, delay time.Duration, size int, prev string, isContent bool) {
-	buf := func(b *pb.IoBuffer) (time.Duration, int, string, bool) {
-		return duration(b.GetDelay()), len(b.GetData()), preview(b.GetData()), true
+// showContent governs the preview of the I/O buffers, which carry what the user
+// typed and saw; without it none is built. The accept summary, the exit status
+// and the window size are not session data: they identify a session and are the
+// most useful thing on the line. Suppressing those along with the buffers would
+// make -content=false a way to hide the structure rather than the content.
+func describe(msg *pb.ClientMessage, showContent bool) (kind string, delay time.Duration, size int, prev string) {
+	buf := func(b *pb.IoBuffer) (time.Duration, int, string) {
+		var p string
+		if showContent {
+			p = preview(b.GetData())
+		}
+		return duration(b.GetDelay()), len(b.GetData()), p
 	}
 	switch m := msg.Type.(type) {
 	case *pb.ClientMessage_AcceptMsg:
@@ -109,39 +115,39 @@ func describe(msg *pb.ClientMessage) (kind string, delay time.Duration, size int
 		return "accept", 0, 0, fmt.Sprintf(
 			"command=%q ttyname=%s lines=%s cols=%s expect_iobufs=%v",
 			info["command"], info["ttyname"], info["lines"], info["columns"],
-			m.AcceptMsg.GetExpectIobufs()), false
+			m.AcceptMsg.GetExpectIobufs())
 	case *pb.ClientMessage_TtyoutBuf:
-		d, n, p, c := buf(m.TtyoutBuf)
-		return "ttyout", d, n, p, c
+		d, n, p := buf(m.TtyoutBuf)
+		return "ttyout", d, n, p
 	case *pb.ClientMessage_TtyinBuf:
-		d, n, p, c := buf(m.TtyinBuf)
-		return "ttyin", d, n, p, c
+		d, n, p := buf(m.TtyinBuf)
+		return "ttyin", d, n, p
 	case *pb.ClientMessage_StdoutBuf:
-		d, n, p, c := buf(m.StdoutBuf)
-		return "stdout", d, n, p, c
+		d, n, p := buf(m.StdoutBuf)
+		return "stdout", d, n, p
 	case *pb.ClientMessage_StderrBuf:
-		d, n, p, c := buf(m.StderrBuf)
-		return "stderr", d, n, p, c
+		d, n, p := buf(m.StderrBuf)
+		return "stderr", d, n, p
 	case *pb.ClientMessage_StdinBuf:
-		d, n, p, c := buf(m.StdinBuf)
-		return "stdin", d, n, p, c
+		d, n, p := buf(m.StdinBuf)
+		return "stdin", d, n, p
 	case *pb.ClientMessage_WinsizeEvent:
 		e := m.WinsizeEvent
 		return "winsize", duration(e.GetDelay()), 0,
-			fmt.Sprintf("%dx%d", e.GetRows(), e.GetCols()), false
+			fmt.Sprintf("%dx%d", e.GetRows(), e.GetCols())
 	case *pb.ClientMessage_SuspendEvent:
 		e := m.SuspendEvent
-		return "suspend", duration(e.GetDelay()), 0, e.GetSignal(), false
+		return "suspend", duration(e.GetDelay()), 0, e.GetSignal()
 	case *pb.ClientMessage_ExitMsg:
 		e := m.ExitMsg
 		return "exit", 0, 0, fmt.Sprintf("exit_value=%d signal=%q run_time=%v",
-			e.GetExitValue(), e.GetSignal(), duration(e.GetRunTime())), false
+			e.GetExitValue(), e.GetSignal(), duration(e.GetRunTime()))
 	case *pb.ClientMessage_RestartMsg:
-		return "restart", 0, 0, m.RestartMsg.GetLogId(), false
+		return "restart", 0, 0, m.RestartMsg.GetLogId()
 	case *pb.ClientMessage_AlertMsg:
-		return "alert", 0, 0, m.AlertMsg.GetReason(), false
+		return "alert", 0, 0, m.AlertMsg.GetReason()
 	default:
-		return fmt.Sprintf("%T", m), 0, 0, "", false
+		return fmt.Sprintf("%T", m), 0, 0, ""
 	}
 }
 
@@ -184,14 +190,14 @@ func dump(r io.Reader, w io.Writer, showContent bool) result {
 		}
 		res.messages++
 
-		kind, delay, size, prev, isContent := describe(msg)
+		kind, delay, size, prev := describe(msg, showContent)
 		res.total += delay
 		if delay >= gapThreshold {
-			res.gaps = append(res.gaps, fmt.Sprintf("#%d %s after %.3fs -> %s",
-				res.messages, kind, delay.Seconds(), prev))
-		}
-		if isContent && !showContent {
-			prev = ""
+			gap := fmt.Sprintf("#%d %s after %.3fs", res.messages, kind, delay.Seconds())
+			if prev != "" {
+				gap += " -> " + prev
+			}
+			res.gaps = append(res.gaps, gap)
 		}
 		_, _ = fmt.Fprintf(w, "%5d %10.3f %12.3f %-9s %7d  %s\n",
 			res.messages, delay.Seconds(), res.total.Seconds(), kind, size, prev)
@@ -208,16 +214,28 @@ func dump(r io.Reader, w io.Writer, showContent bool) result {
 		}
 	}
 	if res.err != nil {
-		_, _ = fmt.Fprintf(w, "\nfile does not decode to its end: %v\n", res.err)
+		_, _ = fmt.Fprintf(w, "\nfile does not decode to its end: %s\n", failure(res, showContent))
 	}
 	return res
+}
+
+// failure words the decode error. An oversized length is whatever four bytes
+// stood where a length was expected, and after damage those can be part of a
+// buffer, so without -content only errors that carry no file data are quoted.
+func failure(res result, showContent bool) string {
+	_, ioFailed := errors.AsType[*fs.PathError](res.err)
+	if showContent || ioFailed || errors.Is(res.err, io.ErrUnexpectedEOF) {
+		return res.err.Error()
+	}
+	return fmt.Sprintf("after %d messages: malformed or oversized record", res.messages)
 }
 
 func main() {
 	showContent := flag.Bool("content", true,
 		"show a short preview of each I/O buffer; this is session content, and "+
 			"a journal has not been through the server's password filter. "+
-			"Message metadata is shown either way")
+			"With -content=false no byte of a buffer is printed; message "+
+			"metadata is shown either way")
 	flag.Usage = func() {
 		fmt.Fprintf(os.Stderr,
 			"usage: wiredump [-content=false] <journal-or-cache-file>\n\n"+
