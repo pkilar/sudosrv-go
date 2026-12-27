@@ -30,7 +30,10 @@ ROOT="${ROOT:-}"
 SBINDIR="${SBINDIR:-/usr/sbin}"
 CONFDIR="${CONFDIR:-/etc/logsh}"
 SHELLS_FILE="${SHELLS_FILE:-/etc/shells}"
-PASSWD_FILE="${PASSWD_FILE:-/etc/passwd}"
+# Read here; written only by usermod(8), which edits $ROOT/etc/passwd.
+PASSWD_FILE="/etc/passwd"
+# Seconds set_shell may spend waiting for the password file lock.
+LOCK_WAIT=10
 
 BINARY="$SBINDIR/logsh"
 CONFIG="$CONFDIR/logsh.yaml"
@@ -84,7 +87,7 @@ usage: logsh-install.sh <command> [args]
   check-sshd              exit non-zero if sshd still references logsh-entry;
                           changes nothing (used by the pacman removal hook)
 
-Environment: ROOT, SBINDIR, CONFDIR, SHELLS_FILE, PASSWD_FILE
+Environment: ROOT, SBINDIR, CONFDIR, SHELLS_FILE
 USAGE
 	exit 2
 }
@@ -109,38 +112,96 @@ remove_shell() {
 	_path="$1"
 	_file="$(r "$SHELLS_FILE")"
 	[ -f "$_file" ] || return 0
+	# Edit a copy and rename it over the original, so that a full disk or an
+	# interrupted run leaves the old list in place. cp -p carries the mode and
+	# owner over, and readlink keeps a symlinked list a symlink.
+	_file="$(readlink -f "$_file")"
 	_tmp="$_file.logsh.$$"
-	grep -vxF "$_path" "$_file" > "$_tmp" || true
-	cat "$_tmp" > "$_file"
-	rm -f "$_tmp"
+	cp -p "$_file" "$_tmp" || die "cannot copy $SHELLS_FILE"
+	# Status 1 means no line was left to print, which is not a failure.
+	_rc=0
+	grep -vxF "$_path" "$_file" > "$_tmp" || _rc=$?
+	if [ "$_rc" -gt 1 ]; then
+		rm -f "$_tmp"
+		die "cannot rewrite $SHELLS_FILE; left unchanged"
+	fi
+	mv -f "$_tmp" "$_file" || die "cannot replace $SHELLS_FILE"
 }
 
-# users_with_shell lists accounts whose login shell is exactly $1.
-users_with_shell() {
-	_shell="$1"
+# is_logsh_shell reports whether a login shell leads to logsh, however the path
+# is spelt: /sbin/lbash or /usr/bin/lbash where those are aliases of $SBINDIR,
+# or a symlink of the administrator's own that ends at the binary.
+is_logsh_shell() {
+	case $1 in
+	/*) ;;
+	*) return 1 ;;
+	esac
+	# One of our names in our directory, whether or not the link still exists.
+	_dir="$(readlink -f "$(r "${1%/*}/")" 2>/dev/null)" || _dir=""
+	for _name in $SYMLINKS $LEGACY_SYMLINKS; do
+		if [ "${1##*/}" = "$_name" ] &&
+			[ "$_dir" = "$(readlink -f "$(r "$SBINDIR")")" ]; then
+			return 0
+		fi
+	done
+	# Anything else that resolves to the binary.
+	_real="$(readlink -f "$(r "$1")" 2>/dev/null)" || return 1
+	[ "$_real" = "$(readlink -f "$(r "$BINARY")")" ]
+}
+
+# accounts_on_logsh prints "user<TAB>shell" for every account in $PASSWD_FILE
+# whose shell leads to logsh. It fails if the file cannot be read: an empty
+# answer would let uninstall delete shells that are still in use.
+accounts_on_logsh() {
 	_file="$(r "$PASSWD_FILE")"
 	[ -f "$_file" ] || return 0
-	awk -F: -v s="$_shell" '$7 == s { print $1 }' "$_file"
+	_all="$(awk -F: '$7 != "" { print $7 }' "$_file")" || return 1
+	printf '%s\n' "$_all" | sort -u | while IFS= read -r _sh; do
+		if is_logsh_shell "$_sh"; then
+			awk -F: -v s="$_sh" '$7 == s { print $1 "\t" $7 }' "$_file"
+		fi
+	done
 }
 
-# set_shell rewrites one account's shell field in place.
+# set_shell changes one account's login shell.
 #
-# It edits $PASSWD_FILE directly rather than calling chsh(1) so that it works
-# against a scratch root under test, and so that it cannot fail because the
-# target shell is momentarily absent from /etc/shells.
+# usermod(8) takes the password file lock and replaces the file atomically, so a
+# concurrent useradd loses nothing and a failure leaves the old file. Unlike
+# chsh(1) it does not require the target to be listed in /etc/shells.
+#
+# usermod gives up at once when another tool holds the lock, so it is retried:
+# a removal that cannot restore an account is worse than a slow one, and on Arch
+# pacman removes the package whatever this script returns. The waiting is shared
+# by all accounts of one run, so a lock that is never released costs
+# LOCK_WAIT seconds, not that much per account.
+#
+# It returns non-zero if the change failed. Callers that test the status turn
+# `set -e` off in here, so every step is checked by hand.
 set_shell() {
 	_user="$1"; _shell="$2"
 	_file="$(r "$PASSWD_FILE")"
 	[ -f "$_file" ] || die "$PASSWD_FILE not found"
-	grep -q "^$_user:" "$_file" || die "no such account: $_user"
+	awk -F: -v u="$_user" '$1 == u { found = 1 } END { exit !found }' "$_file" ||
+		die "no such account: $_user"
+	command -v usermod >/dev/null 2>&1 || die "usermod not found in PATH"
 
-	_tmp="$_file.logsh.$$"
-	awk -F: -v OFS=: -v u="$_user" -v s="$_shell" \
-		'$1 == u { $7 = s } { print }' "$_file" > "$_tmp"
-	# Preserve the original inode and mode: replacing /etc/passwd wholesale with
-	# a fresh file is how its permissions get quietly widened.
-	cat "$_tmp" > "$_file"
-	rm -f "$_tmp"
+	while :; do
+		_rc=0
+		if [ -n "$ROOT" ]; then
+			usermod --prefix "$ROOT" -s "$_shell" "$_user" </dev/null || _rc=$?
+		else
+			usermod -s "$_shell" "$_user" </dev/null || _rc=$?
+		fi
+		if [ "$_rc" -eq 0 ]; then
+			break
+		fi
+		# Status 1 is "cannot update the password file", which a held lock is.
+		if [ "$_rc" -ne 1 ] || [ "$LOCK_WAIT" -le 0 ]; then
+			return 1
+		fi
+		LOCK_WAIT=$((LOCK_WAIT - 1))
+		sleep 1
+	done
 	note "$_user -> $_shell"
 }
 
@@ -185,13 +246,13 @@ cmd_enable() {
 	cmd_verify
 	grep -qxF "$_target" "$(r "$SHELLS_FILE")" || die "$_target is not in $SHELLS_FILE"
 
-	set_shell "$_user" "$_target"
+	set_shell "$_user" "$_target" || die "could not change the shell of $_user"
 	note "REMINDER: keep an open root session until you have confirmed a new login works."
 }
 
 cmd_disable() {
 	[ $# -eq 2 ] || usage
-	set_shell "$1" "$2"
+	set_shell "$1" "$2" || die "could not change the shell of $1"
 }
 
 # entry_in_sshd_config prints every sshd config line naming the entry symlink.
@@ -371,13 +432,21 @@ cmd_uninstall() {
 
 	_fallback="${FALLBACK_SHELL:-/bin/sh}"
 
-	for name in $SYMLINKS $LEGACY_SYMLINKS; do
-		_target="$SBINDIR/$name"
-		for u in $(users_with_shell "$_target"); do
-			note "restoring $u from $_target to $_fallback"
-			set_shell "$u" "$_fallback"
-		done
-	done
+	_restore="$(accounts_on_logsh)" ||
+		die "cannot read $PASSWD_FILE; nothing removed"
+	# Try every account before giving up: one that fails must not leave the
+	# others, root among them, on a shell that is about to disappear.
+	_failed=""
+	_tab="$(printf '\t')"
+	while IFS="$_tab" read -r u _from; do
+		[ -n "$u" ] || continue
+		note "restoring $u from $_from to $_fallback"
+		set_shell "$u" "$_fallback" || _failed="$_failed $u"
+	done <<EOF
+$_restore
+EOF
+	[ -z "$_failed" ] ||
+		die "could not restore:$_failed; nothing removed"
 
 	for name in $SYMLINKS $LEGACY_SYMLINKS; do
 		remove_shell "$SBINDIR/$name"

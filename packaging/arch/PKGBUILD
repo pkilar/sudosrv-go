@@ -101,7 +101,8 @@ package_logsh() {
     # What logsh-install.sh needs, since it drives every install and removal
     # step. All are in base on Arch, but declaring them keeps the requirement
     # honest and matches what the other two formats state.
-    depends=('coreutils' 'gawk' 'grep' 'bash')
+    # shadow has usermod, which changes login shells under the passwd lock.
+    depends=('coreutils' 'gawk' 'grep' 'bash' 'shadow')
     optdepends=('sudosrv: the log server these sessions are recorded to')
     backup=('etc/logsh/logsh.yaml')
     install=logsh.install

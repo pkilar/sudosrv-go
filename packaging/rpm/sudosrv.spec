@@ -66,6 +66,8 @@ Requires:       coreutils
 Requires:       gawk
 Requires:       grep
 Requires:       /bin/sh
+# usermod, which changes login shells under the password file lock.
+Requires:       shadow-utils
 Recommends:     sudosrv
 
 %description -n logsh
