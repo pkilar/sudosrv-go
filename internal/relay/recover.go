@@ -44,6 +44,9 @@ func (s *Session) abandon() {
 	defer s.mu.Unlock()
 	s.closed = true
 	s.endWrite()
+	if !journalHasFailed(s.cacheFileName) {
+		noteWaiting(s.cacheFileName)
+	}
 	// The panic may have come from the journal itself.
 	defer recoverTask("relay journal seal", "log_id", s.logID, "file", s.cacheFileName)
 	if err := s.journal.close(); err != nil {

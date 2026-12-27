@@ -11,7 +11,6 @@ import (
 	"io"
 	"io/fs"
 	"log/slog"
-	"math/rand/v2"
 	"os"
 	"path/filepath"
 	"strings"
@@ -101,8 +100,9 @@ var (
 //   - The upstream never sees a session in progress, so it cannot offer a live
 //     view of a running command. The management API on this server can.
 //   - A client that dies without sending ExitMessage leaves its journal in the
-//     cache until the daemon next starts and orphan recovery claims it
-//     (see RecoverOrphans). The record arrives late, not never.
+//     cache for a grace period, in which it may resume the session, and it is
+//     delivered after that (see awaitRestart). The record arrives late, not
+//     never.
 //
 // A third follows in the connection layer: the downstream ServerHello is
 // answered immediately rather than deferred behind an upstream connect. See
@@ -148,6 +148,9 @@ type Session struct {
 	lastCommitTime  time.Time     // When last commit point was sent to client
 	ctx             context.Context
 	cancel          context.CancelFunc
+	// parent is the context the session was created with. It outlives the
+	// runner, and bounds what is left to do with the journal after it.
+	parent context.Context
 	// onDone is invoked exactly once after the background runner exits — i.e.
 	// after both the cache-write phase and any upstream-flush phase finish.
 	// Connection-side bookkeeping that needs to outlive the client connection
@@ -281,8 +284,10 @@ func createSession(ctx context.Context, sessionUUID uuid.UUID, first *pb.ClientM
 		return nil, err
 	}
 
+	parent := ctx
 	ctx, cancel := context.WithCancel(ctx)
 	s := &Session{
+		parent:        parent,
 		logID:         logID,
 		config:        cfg,
 		journal:       j,
@@ -370,8 +375,10 @@ func NewRestartSession(ctx context.Context, restartMsg *pb.RestartMessage, cfg *
 		return nil, fmt.Errorf("relay restart: %w", err)
 	}
 
+	parent := ctx
 	ctx, cancel := context.WithCancel(ctx)
 	s := &Session{
+		parent:        parent,
 		logID:         restartMsg.GetLogId(),
 		config:        cfg,
 		journal:       j,
@@ -390,6 +397,9 @@ func NewRestartSession(ctx context.Context, restartMsg *pb.RestartMessage, cfg *
 	// commit points continue from where the interrupted session left off.
 	s.cumulativeDelay = protocol.DelayDuration(resumePoint)
 	s.phase.Store(&phaseWriting)
+	// The journal is being written again: no delivery is due.
+	cancelGrace(cacheFileName)
+	forgetWaiting(cacheFileName)
 
 	s.wg.Go(s.run)
 
@@ -427,7 +437,8 @@ func (s *Session) run() {
 	// Phase 1: HandleClientMessage journals the messages itself. Wait until no
 	// more are coming, then make sure the journal is sealed.
 	if !s.waitForWritePhase() {
-		slog.Warn("Relay session ended without a final ExitMessage. The cached log will be flushed by the next server startup.", "log_id", s.logID)
+		slog.Warn("Relay session ended without a final ExitMessage; the cached log is delivered if no restart resumes it within the grace period",
+			"log_id", s.logID, "file", s.cacheFileName, "grace_period", restartGrace(s.parent, s.config))
 		return
 	}
 
@@ -435,96 +446,8 @@ func (s *Session) run() {
 	// The journal is not held open while waiting for the upstream.
 	s.claim.unlock()
 	s.phase.Store(&phaseFlushing)
-	slog.Info("Client session complete, beginning persistent flush attempts.", "log_id", s.logID, "file", s.cacheFileName)
-	// Pre-connect splay (0–1s) so many concurrently-completing sessions don't
-	// all hit the upstream in lockstep when it comes back online. Per-session
-	// backoff already jitters; this addresses synchronized first attempts.
-	if err := sleepWithContext(s.ctx, time.Duration(rand.Int64N(int64(time.Second)))); err != nil {
-		return
-	}
-	for attempt := 0; s.config.ReconnectAttempts == -1 || attempt < s.config.ReconnectAttempts; attempt++ {
-		select {
-		case <-s.ctx.Done():
-			slog.Info("Relay session cancelled, stopping flush attempts", "log_id", s.logID)
-			return
-		default:
-		}
-
-		proc, err := dialUpstream(s.ctx, s.config)
-		if err != nil {
-			slog.Warn("Upstream connection attempt failed", "log_id", s.logID, "error", err)
-			if !s.waitBeforeRetry(attempt) {
-				return
-			}
-			continue
-		}
-
-		// Connection successful, now flush the file. Protocol operations use
-		// context-aware reads/writes, so shutdown can interrupt stalled upstream I/O.
-		slog.Info("Upstream connection successful, flushing cache.", "log_id", s.logID, "file", s.cacheFileName)
-		err = s.deliver(proc)
-		if journalGone(s.cacheFileName, err) {
-			slog.Warn("Relay journal is no longer there to deliver; another process moved or removed it",
-				"log_id", s.logID, "file", s.cacheFileName, "error", err)
-			return
-		}
-		if err != nil {
-			// If ctx was cancelled, the error is expected (we closed the conn).
-			if s.ctx.Err() != nil {
-				slog.Info("Relay flush aborted due to session cancellation", "log_id", s.logID)
-				return
-			}
-			// A definitive refusal ends the loop. With the default
-			// reconnect_attempts of -1 there is no other exit, so without this
-			// the daemon reconnects and replays a session the upstream has
-			// already refused for as long as the process lives.
-			// Conformance: docs/logsrvd-reference/ RELAY-049.
-			if errors.Is(err, ErrUpstreamRejected) {
-				return // parked by deliver
-			}
-			slog.Error("Failed during cache flush, will retry.", "log_id", s.logID, "error", err)
-			// Back off here too, not only on the connect branch. A flush that
-			// fails after the connect succeeded — upstream error or abort, a
-			// mid-replay EOF, an operation timeout, or the cache file failing to
-			// open — is just as permanent as a refused connect, and with the
-			// default reconnect_attempts of -1 this loop never ends. Falling
-			// straight through re-connected and re-sent the entire session as
-			// fast as the round trip allowed: hundreds of upstream connections
-			// and full replays per second, one slog.Error each, until the local
-			// disk filled. C never does this. A post-connect failure there is
-			// not even re-queued in the running process (logsrvd/logsrvd.c:
-			// 108-111 re-queues only from CONNECTING), and anything that is
-			// re-queued waits relay.retry_interval — 30s by default
-			// (logsrvd/logsrvd_queue.c:194-196, logsrvd/logsrvd_conf.c:1642).
-			// Conformance: docs/logsrvd-reference/ RELAY-044, RELAY-049.
-			if !s.waitBeforeRetry(attempt) {
-				return
-			}
-			continue
-		}
-		slog.Info("Cache flush successful. Relay session finished.", "log_id", s.logID)
-		return
-	}
-
-	if s.config.ReconnectAttempts != -1 {
-		slog.Error("Relay session has exhausted all reconnect attempts. The cached log remains on disk.", "log_id", s.logID, "attempts", s.config.ReconnectAttempts)
-	}
-}
-
-// deliver makes one delivery attempt over proc, which it closes, holding the
-// journal's lock for as long as the attempt lasts. A journal the upstream
-// refuses is parked before the lock is given up.
-func (s *Session) deliver(proc protocol.Processor) error {
-	if err := s.claim.relock(s.cacheFileName); err != nil {
-		_ = proc.Close() // nothing was sent over it
-		return err
-	}
-	defer s.claim.unlock()
-	err := flushAndClose(s.ctx, proc, s.cacheFileName, s.config)
-	if errors.Is(err, ErrUpstreamRejected) && s.ctx.Err() == nil {
-		deadLetter(s.cacheFileName, RejectedSuffix, err.Error())
-	}
-	return err
+	d := &delivery{ctx: s.ctx, config: s.config, logID: s.logID, cacheFileName: s.cacheFileName, claim: s.claim}
+	d.run()
 }
 
 // waitForWritePhase blocks until the session stops taking messages, seals the
@@ -549,34 +472,10 @@ func (s *Session) endWrite() {
 	s.writeDoneOnce.Do(func() { close(s.writeDone) })
 }
 
-func (s *Session) calculateBackoff(attempts int) time.Duration {
-	return logsrvclient.Backoff(attempts, s.config.MaxReconnectInterval)
-}
-
 // sleepWithContext sleeps for d or returns ctx.Err() if cancellation arrives
 // first. Used for jitter splays that must respect server shutdown.
 func sleepWithContext(ctx context.Context, d time.Duration) error {
 	return logsrvclient.Sleep(ctx, d)
-}
-
-// waitBeforeRetry sleeps for the backoff belonging to the attempt that just
-// failed, and reports whether the caller should try again. It returns false only
-// when the session context was cancelled during the wait (server shutdown), in
-// which case the caller must stop — the cache file stays on disk for startup
-// orphan recovery.
-//
-// Every failed flush attempt goes through here, whatever it failed at, so no
-// error path can re-loop without a delay. See the RELAY-044 note in run().
-func (s *Session) waitBeforeRetry(attempt int) bool {
-	backoff := s.calculateBackoff(attempt)
-	slog.Info("Waiting before next upstream attempt", "log_id", s.logID, "duration", backoff)
-	select {
-	case <-s.ctx.Done():
-		slog.Info("Relay session cancelled during backoff", "log_id", s.logID)
-		return false
-	case <-time.After(backoff):
-		return true
-	}
 }
 
 // extractIoDelay returns the stream name and delay for I/O buffer messages.
@@ -770,6 +669,7 @@ func (s *Session) journalFailed(err error) error {
 // itself.
 func (s *Session) seal() error {
 	s.completed = true
+	noteWaiting(s.cacheFileName)
 	err := s.journal.close()
 	s.endWrite()
 	if err != nil {
@@ -786,7 +686,8 @@ func (s *Session) seal() error {
 func (s *Session) Close() error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if !s.closed {
+	first := !s.closed
+	if first {
 		slog.Info("Client connection closed. Relay session writer will now complete.", "log_id", s.logID)
 		s.closed = true
 	}
@@ -795,6 +696,11 @@ func (s *Session) Close() error {
 	// can be restarted as soon as Close returns. A complete one stays owned
 	// until the runner has flushed it.
 	if !s.completed {
+		// Before the release, so that a restart cancels the grace period it
+		// finds running.
+		if first {
+			s.leaveForRestart()
+		}
 		s.claim.release()
 	}
 	s.endWrite()
@@ -802,6 +708,21 @@ func (s *Session) Close() error {
 		return fmt.Errorf("close relay session %s: %w", s.logID, err)
 	}
 	return nil
+}
+
+// leaveForRestart notes the journal of a session that ended without an
+// ExitMessage, and starts the grace period in which the client may resume it.
+// The caller holds s.mu.
+func (s *Session) leaveForRestart() {
+	// A failed journal is parked, not delivered.
+	if journalHasFailed(s.cacheFileName) {
+		return
+	}
+	noteWaiting(s.cacheFileName)
+	// At shutdown the journal is left to the next start.
+	if s.ctx.Err() == nil {
+		awaitRestart(s.parent, s.config, s.logID, s.cacheFileName)
+	}
 }
 
 // Wait blocks until the background cache writer/flusher exits. Production
@@ -877,6 +798,9 @@ func ScanOrphans(cfg *config.RelayConfig) ([]string, error) {
 	files, err := filepath.Glob(pattern)
 	if err != nil {
 		return nil, fmt.Errorf("failed to scan relay cache directory: %w", err)
+	}
+	if err := scanInventory(cfg.RelayCacheDirectory); err != nil {
+		return nil, fmt.Errorf("failed to count relay journals: %w", err)
 	}
 	return files, nil
 }
@@ -1027,6 +951,7 @@ func FlushOrphanedFile(ctx context.Context, filePath string, cfg *config.RelayCo
 func retireCacheFile(filePath string) {
 	err := os.Remove(filePath)
 	if err == nil {
+		forgetWaiting(filePath)
 		return
 	}
 	delivered := filePath + DeliveredSuffix
@@ -1039,6 +964,7 @@ func retireCacheFile(filePath string) {
 		)
 		return
 	}
+	forgetWaiting(filePath)
 	slog.Warn(
 		"Could not remove flushed cache file; renamed to sentinel to prevent re-flush",
 		"path", delivered,
@@ -1065,7 +991,8 @@ func deadLetter(filePath, suffix, reason string) {
 			"path", filePath, "reason", reason, "error", err)
 		return
 	}
-	slog.Error("Relay journal parked and will NOT be retried; the session did not reach the upstream",
+	noteParked(base, suffix)
+	slog.Warn("Relay journal parked and will NOT be retried; the session did not reach the upstream",
 		"path", target, "reason", reason)
 }
 

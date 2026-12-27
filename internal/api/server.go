@@ -22,6 +22,7 @@ import (
 	"strings"
 	"sudosrv/internal/config"
 	"sudosrv/internal/eventlog"
+	"sudosrv/internal/relay"
 	"sudosrv/internal/sessions"
 	"time"
 )
@@ -65,6 +66,7 @@ func NewServer(cfg config.APIConfig, registry *sessions.Registry) (*Server, erro
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /api/v1/sessions", s.authMW(s.handleList))
 	mux.HandleFunc("GET /api/v1/sessions/{id}", s.authMW(s.handleGet))
+	mux.HandleFunc("GET /api/v1/relay", s.authMW(s.handleRelay))
 
 	s.httpSrv = &http.Server{
 		Addr:    cfg.ListenAddress,
@@ -235,6 +237,27 @@ func (s *Server) handleGet(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, detail(info))
+}
+
+// relayStatus is the response of the relay endpoint: the journals in the relay
+// cache that no session is writing. A parked one needs an operator.
+type relayStatus struct {
+	Waiting    int64 `json:"journals_waiting"`
+	Rejected   int64 `json:"journals_rejected"`
+	Incomplete int64 `json:"journals_incomplete"`
+	Failed     int64 `json:"journals_failed"`
+}
+
+// handleRelay responds with the state of the relay cache. All counts are zero
+// on a server that does not relay.
+func (s *Server) handleRelay(w http.ResponseWriter, _ *http.Request) {
+	c := relay.CurrentJournalCounts()
+	writeJSON(w, http.StatusOK, relayStatus{
+		Waiting:    c.Waiting,
+		Rejected:   c.Rejected,
+		Incomplete: c.Incomplete,
+		Failed:     c.Failed,
+	})
 }
 
 // sessionSummary is the per-session record returned by the list endpoint. It

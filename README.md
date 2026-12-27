@@ -357,9 +357,14 @@ follow directly from that and are worth stating plainly:
   so real-time monitoring of a running command from the central host is not
   possible. Use the [management API](#management-api) against *this* server for
   a live view instead.
-- **A client that dies without sending `ExitMessage` leaves its journal in the
-  cache** until the daemon next starts, when orphan recovery picks it up. The
-  record is delivered late, not lost.
+- **A client that dies without sending `ExitMessage` delays its record.** Its
+  journal stays in the cache for a grace period, in which the client can still
+  resume the session with a `RestartMessage`. After that the running daemon
+  sends what the journal holds, and an I/O session is then parked as
+  `*.log.incomplete` (below). The grace period is five times
+  `max_reconnect_interval` and at least one minute: five minutes by default. A
+  restart that arrives later is refused. A daemon that shuts down during the
+  grace period sends the journal at its next start.
 
 A third consequence is the `ServerHello` handshake. Because the upstream is not
 dialled until the session ends, this server answers a client's `ClientHello`
@@ -459,6 +464,15 @@ compressed recording is complete and a relay's journal is on disk, and a relay
 stops the deliveries of those sessions, which resume at the next start. A peer
 that has stopped reading is given one second to take the last message. What the
 shutdown itself cuts off, such as a TLS handshake, is not counted as a failure.
+
+**Watch for parked journals.** Each one is the only copy of a session that the
+upstream does not have in full, and it takes an operator to deal with it. The
+daemon logs a `WARN` with the file and the reason when it parks one, and another
+at startup with the totals if the cache holds any. The
+[management API](#management-api) reports the counts at `GET /api/v1/relay`,
+with the number of journals still waiting to be delivered. A parked journal you
+remove leaves the counts; one you add or rename by hand is seen at the next
+start.
 
 A panic while a journal is being forwarded does not stop the server. It is
 logged at `ERROR` with its stack, that journal stays in the cache directory, and
@@ -695,8 +709,8 @@ restrict access to the event log and the management API accordingly.
 
 ## Management API
 
-An optional read-only HTTP+JSON API exposes currently active sessions for
-operational visibility. The API is **disabled by default** — set
+An optional read-only HTTP+JSON API exposes currently active sessions, and the
+state of the relay cache, for operational visibility. The API is **disabled by default** — set
 `api.listen_address` to enable it.
 
 ### Configuration
@@ -715,12 +729,13 @@ Bind to localhost unless TLS and a strong token are in place.
 
 ### Endpoints
 
-Both endpoints require an `Authorization: Bearer <token>` header.
+Every endpoint requires an `Authorization: Bearer <token>` header.
 
 | Method | Path | Description |
 |--------|------|-------------|
 | GET | `/api/v1/sessions` | Summary list of active sessions, newest first. |
 | GET | `/api/v1/sessions/{id}` | Full metadata for one session, looked up by `session_id` (UUID) or `server_log_id` (base64). URL-escape the segment when using `server_log_id` because it may contain `/`. |
+| GET | `/api/v1/relay` | Relay cache journals no session is writing: `journals_waiting` (still to be delivered), and `journals_rejected`, `journals_incomplete` and `journals_failed` (parked, see [relay mode](#a-note-on-relay-mode-store-and-forward-only)). All zero in local mode. |
 
 ### Example
 
