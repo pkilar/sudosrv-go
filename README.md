@@ -86,6 +86,10 @@ In local mode each rejected command is stored as a `log.json` in a new directory
 is written, so a failed write leaves no partial record. If it fails, the client is sent `error logging reject event`, the connection is
 closed and `message_errors` is incremented.
 
+In relay mode a rejected command, and an alert sent outside a session (such as for repeated wrong
+passwords), are journalled to `relay_cache_directory`, synced to disk and forwarded upstream. See
+[relay mode](#a-note-on-relay-mode-store-and-forward-only).
+
 ## Configuration
 
 Example `config.yaml`:
@@ -301,7 +305,11 @@ above. `server_timeout: 0` removes the bound. `sudo_logsrvd` has no such limit.
 
 Relay mode is **always store-and-forward**, and deliberately so. Every session is
 journalled to `relay_cache_directory` as it happens and forwarded upstream only
-after the client's `ExitMessage`. There is no streaming mode and no knob to
+after the client's `ExitMessage`. A rejected command, or an alert outside a
+session, is a whole record by itself: it is journalled, synced and forwarded at
+once, then retried, deleted or kept by the same rules as an event-only session
+(below). If it cannot be journalled, the client is sent `error logging reject
+event` or `error logging alert event`. There is no streaming mode and no knob to
 select one.
 
 `sudo_logsrvd` offers both: its default relay streams each message upstream as it
@@ -370,12 +378,12 @@ that cannot get that far is renamed and kept, and nothing retries or removes it:
   daemon is restarted, and repair the disk before restarting it.
 
 The upstream acknowledges nothing for an event-only session (one with I/O
-logging off). After sending one the relay half-closes the connection and waits
+logging off), a reject or an alert. After sending one the relay half-closes the connection and waits
 up to `response_timeout` for the upstream to close it, and only a clean close
 deletes the journal. A reset, a timeout or, over TLS, a close without
 `close_notify` keeps it for another attempt, so the upstream can receive such a
 session twice. A TLS terminator in front of the upstream that drops connections
-without `close_notify` makes every event-only journal stay and be resent.
+without `close_notify` makes every such journal stay and be resent.
 
 A panic while a journal is being forwarded does not stop the server. It is
 logged at `ERROR` with its stack, that journal stays in the cache directory, and
@@ -392,6 +400,10 @@ session is accepted, or the command is refused, the user is told why and the
 connection is closed; the event log gets an alert for it, not an accept. Use it
 where policy requires an auditable path to exist before privileged execution, and
 accept the consequence: while the upstream is down, sudo is down.
+
+The same check applies to a reject and to an alert outside a session. While the
+upstream is down the client is sent the same error and nothing is journalled, so
+the record stays in this server's event log and never reaches the upstream.
 
 This mirrors the choice `sudo_logsrvd` makes with `store_first` — its default
 relay streams upstream and refuses the command when the relay list is exhausted;

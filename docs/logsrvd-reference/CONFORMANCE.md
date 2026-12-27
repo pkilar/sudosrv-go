@@ -12,16 +12,16 @@
 | [Wire Protocol & Message State Machine](02-protocol.md) | 54 | 25 | 1 | 20 | 5 | 1 | 2 |
 | [Configuration Surface & Defaults](03-configuration.md) | 69 | 18 | 15 | 11 | 7 | 13 | 5 |
 | [Local I/O Log Storage Format](04-local-storage.md) | 51 | 27 | 1 | 12 | 9 | 2 | 0 |
-| [Relay Mode & Store-and-Forward](05-relay.md) | 54 | 26 | 8 | 8 | 6 | 1 | 5 |
+| [Relay Mode & Store-and-Forward](05-relay.md) | 54 | 25 | 9 | 8 | 6 | 1 | 5 |
 | [TLS, Authentication & Security Posture](06-tls-and-security.md) | 41 | 12 | 2 | 15 | 3 | 8 | 1 |
 | [Producer-Side Recording & Timing](07-producer.md) | 8 | 7 | 0 | 0 | 1 | 0 | 0 |
-| **Total** | **322** | **128** | **29** | **83** | **36** | **31** | **15** |
+| **Total** | **322** | **127** | **30** | **83** | **36** | **31** | **15** |
 
-Severity of the 179 requirements that are not `MATCH`/`NA`:
+Severity of the 180 requirements that are not `MATCH`/`NA`:
 
 | breaking | high | medium | low | informational |
 |--:|--:|--:|--:|--:|
-| 0 | 0 | 0 | 147 | 32 |
+| 0 | 0 | 0 | 147 | 33 |
 
 ## Priority findings
 
@@ -333,7 +333,7 @@ Spec: [`05-relay.md`](05-relay.md)
 | `RELAY-047` | Startup recovery scans only `outgoing/`, only UUID-named en… | DIVERGENT | low | `internal/relay/session.go:646-709; internal/server/server.g…` | A stray foo.log would be attempted and fail at parse. The substantive difference favours Go: sessions still open when the daemon died are recovered and their cached prefix delivered, wherea… |
 | `RELAY-048` | Startup fails if the outgoing directory cannot be opened | MATCH | none | `internal/relay/session.go:649-671; internal/server/server.g…` | — |
 | `RELAY-049` | An upstream that permanently rejects a journal causes indef… | INTENTIONAL | informational | `internal/relay/session.go (ErrUpstreamRejected, deadLetter,…` | This requirement documents a C behavior rather than a contract: a journal the upstream answers with an error stays in outgoing/ and is retried on every subsequent start, forever, with no po… |
-| `RELAY-050` | Reject-only and alert-only sessions are lost in `store_firs… | MATCH | none | `internal/connection/handler.go:370-384,614-618` | — |
+| `RELAY-050` | Reject-only and alert-only sessions are lost in `store_firs… | INTENTIONAL | informational | `internal/connection/handler.go (forwardRecord), internal/re…` | C's store_first relay journals a reject or pre-session alert and never delivers it. This relay syncs the journal and forwards the record, retiring and parking it like an event-only session.… |
 | `RELAY-051` | Shutdown does not drain relay connections | MATCH | none | `internal/server/server.go:278-340; internal/relay/session.g…` | — |
 | `RELAY-052` | `SIGHUP` does not disturb in-flight relay connections | MATCH | none | `internal/server/server.go:342-384,386-400; internal/connect…` | — |
 | `RELAY-053` | `SIGUSR1` dumps the outgoing queue | ABSENT | low | `internal/server/server.go:278-293 (signal.Notify covers onl…` | kill -USR1 is silent. Partial equivalent exists via the optional management API (GET /api/v1/sessions exposes state, phase and cache path) but it is off by default and lists no pending-flus… |

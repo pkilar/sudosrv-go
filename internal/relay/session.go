@@ -186,6 +186,39 @@ func (s *Session) IsDone() bool { return s.done.Load() }
 var ErrUpstreamUnreachable = errors.New("relay upstream is unreachable and require_upstream is set")
 
 func NewSession(ctx context.Context, sessionUUID uuid.UUID, acceptMsg *pb.AcceptMessage, cfg *config.RelayConfig, onDone func()) (*Session, error) {
+	// The AcceptMessage opens the journal, before the session is admitted: a
+	// journal that cannot take it refuses the command.
+	first := &pb.ClientMessage{Type: &pb.ClientMessage_AcceptMsg{AcceptMsg: acceptMsg}}
+	s, err := openSession(ctx, sessionUUID, first, cfg, onDone)
+	if err != nil {
+		return nil, err
+	}
+	// Only an I/O session's accept is replayed through HandleClientMessage (by
+	// handleAccept, to produce the log_id the client waits for). An event-only
+	// accept — expect_iobufs=false — is dispatched to handleEventOnlyAccept
+	// instead, which returns without that replay because sudo expects no log_id
+	// when I/O logging is off (C: logsrvd/logsrvd_journal.c:571 calls
+	// fmt_log_id_message only when msg->expect_iobufs). So consume the flag here:
+	// otherwise the FIRST sub-command accept of an event-only session would be
+	// mistaken for the session's own, answered with an unsolicited log_id, and
+	// returned before reaching the cache writer — i.e. never journalled. C
+	// journals every accept unconditionally (journal_accept), so a user running
+	// sudo with intercept/log_subcmds and I/O logging disabled would see the
+	// upstream audit trail silently lose the first intercepted command.
+	// Conformance: PROTO-015.
+	s.initialAcceptSeen.Store(!acceptMsg.GetExpectIobufs())
+	s.phase.Store(&phaseWriting)
+
+	s.wg.Go(s.run) // Start the single, durable goroutine for this session.
+
+	return s, nil
+}
+
+// openSession creates the journal of a new exchange, with first as its opening
+// record, and returns a session that owns it and has no goroutine yet. With
+// require_upstream set it refuses, before anything is created, when the
+// upstream cannot be reached.
+func openSession(ctx context.Context, sessionUUID uuid.UUID, first *pb.ClientMessage, cfg *config.RelayConfig, onDone func()) (*Session, error) {
 	// Fail-closed check, before anything is created on disk: if the operator
 	// requires an auditable path to exist, prove one does before letting the
 	// command run. Full connect (including TLS) rather than a bare TCP dial, so
@@ -215,13 +248,11 @@ func NewSession(ctx context.Context, sessionUUID uuid.UUID, acceptMsg *pb.Accept
 	// Relay has no local path, matching journal mode behavior (empty path).
 	logID := base64.StdEncoding.EncodeToString(sessionUUID[:])
 
-	// The AcceptMessage opens the journal, before the session is admitted: a
-	// journal that cannot take it refuses the command.
 	claim, err := claimJournal(cacheFileName, os.O_CREATE)
 	if err != nil {
 		return nil, err
 	}
-	j, err := startJournal(cacheFileName, acceptMsg)
+	j, err := startJournal(cacheFileName, first)
 	if err != nil {
 		claim.release()
 		return nil, err
@@ -239,24 +270,6 @@ func NewSession(ctx context.Context, sessionUUID uuid.UUID, acceptMsg *pb.Accept
 		cancel:        cancel,
 		onDone:        onDone,
 	}
-	// Only an I/O session's accept is replayed through HandleClientMessage (by
-	// handleAccept, to produce the log_id the client waits for). An event-only
-	// accept — expect_iobufs=false — is dispatched to handleEventOnlyAccept
-	// instead, which returns without that replay because sudo expects no log_id
-	// when I/O logging is off (C: logsrvd/logsrvd_journal.c:571 calls
-	// fmt_log_id_message only when msg->expect_iobufs). So consume the flag here:
-	// otherwise the FIRST sub-command accept of an event-only session would be
-	// mistaken for the session's own, answered with an unsolicited log_id, and
-	// returned before reaching the cache writer — i.e. never journalled. C
-	// journals every accept unconditionally (journal_accept), so a user running
-	// sudo with intercept/log_subcmds and I/O logging disabled would see the
-	// upstream audit trail silently lose the first intercepted command.
-	// Conformance: PROTO-015.
-	s.initialAcceptSeen.Store(!acceptMsg.GetExpectIobufs())
-	s.phase.Store(&phaseWriting)
-
-	s.wg.Go(s.run) // Start the single, durable goroutine for this session.
-
 	return s, nil
 }
 
@@ -689,13 +702,8 @@ func (s *Session) HandleClientMessage(msg *pb.ClientMessage) (*pb.ServerMessage,
 	// delay; without this the stock client stalls in CLOSING until
 	// log_server_timeout (default 30s).
 	if isExitMessage(msg) {
-		// The record is in the journal, so the session is complete and gets
-		// forwarded even if sealing fails; only the acknowledgement is withheld.
-		s.completed = true
-		err := s.journal.close()
-		s.endWrite()
-		if err != nil {
-			return nil, s.journalFailed(err)
+		if err := s.seal(); err != nil {
+			return nil, err
 		}
 		return commitPointMsg(s.cumulativeDelay), nil
 	}
@@ -719,6 +727,20 @@ func (s *Session) journalFailed(err error) error {
 	slog.Error("CRITICAL: relay journal failed; refusing further messages for this session",
 		"log_id", s.logID, "file", s.cacheFileName, "error", err)
 	return fmt.Errorf("relay journal failed: %w", err)
+}
+
+// seal marks the exchange complete and makes its journal durable. The record is
+// in the journal, so it gets forwarded even if this fails; an error only means
+// that nothing may be acknowledged. The caller holds s.mu, or has the session to
+// itself.
+func (s *Session) seal() error {
+	s.completed = true
+	err := s.journal.close()
+	s.endWrite()
+	if err != nil {
+		return s.journalFailed(err)
+	}
+	return nil
 }
 
 // Close is called by the connection handler when the client disconnects. It

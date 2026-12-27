@@ -16,6 +16,10 @@ import (
 // (logsrvd/logsrvd_local.c:308).
 var errRejectNotStored = errors.New("error logging reject event")
 
+// errAlertNotStored is the same for an alert the relay could not journal, with
+// sudo_logsrvd's text (logsrvd/logsrvd_local.c:659).
+var errAlertNotStored = errors.New("error logging alert event")
+
 // recordDirAttempts bounds the search for an unused record directory.
 const recordDirAttempts = 16
 

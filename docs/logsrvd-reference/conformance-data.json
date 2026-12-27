@@ -1878,10 +1878,10 @@
   },
   {
    "id": "RELAY-050",
-   "status": "MATCH",
-   "severity": "none",
-   "go_source": "internal/connection/handler.go:370-384,614-618",
-   "notes": ""
+   "status": "INTENTIONAL",
+   "severity": "informational",
+   "go_source": "internal/connection/handler.go (forwardRecord), internal/relay/record.go",
+   "notes": "C's store_first relay journals a reject or pre-session alert and never delivers it. This relay syncs the journal and forwards the record, retiring and parking it like an event-only session. With require_upstream set and the upstream down it refuses the record instead."
   },
   {
    "id": "RELAY-051",

@@ -37,7 +37,7 @@ type journal struct {
 	path      string
 	size      int64 // length of the file up to the end of its last whole record
 	dirSynced bool  // the directory entry has been made durable
-	complete  bool  // the ExitMessage has been appended
+	complete  bool  // nothing more is to come: see append
 	err       error // first failure
 	closeErr  error // result of the first close
 }
@@ -75,6 +75,7 @@ func (j *journal) append(msg *pb.ClientMessage) error {
 		return j.err
 	}
 
+	first := j.size == 0
 	n, err := j.file.Write(frame.Bytes())
 	if err == nil && n < frame.Len() {
 		err = io.ErrShortWrite
@@ -89,7 +90,7 @@ func (j *journal) append(msg *pb.ClientMessage) error {
 		return j.fail(err)
 	}
 	j.size += int64(n)
-	j.complete = j.complete || isExitMessage(msg)
+	j.complete = j.complete || isExitMessage(msg) || (first && isStandaloneRecord(msg))
 	return nil
 }
 
@@ -147,19 +148,30 @@ func (j *journal) close() error {
 	return err
 }
 
-// startJournal opens a new session's journal and writes its AcceptMessage.
-func startJournal(path string, acceptMsg *pb.AcceptMessage) (*journal, error) {
+// isStandaloneRecord reports whether msg, as the first record of a journal, is
+// the whole of it: a reject or an alert outside a session is followed by
+// nothing.
+func isStandaloneRecord(msg *pb.ClientMessage) bool {
+	switch msg.GetType().(type) {
+	case *pb.ClientMessage_RejectMsg, *pb.ClientMessage_AlertMsg:
+		return true
+	}
+	return false
+}
+
+// startJournal opens a new journal and writes its first record.
+func startJournal(path string, first *pb.ClientMessage) (*journal, error) {
 	j, err := openJournal(path, os.O_APPEND|os.O_WRONLY)
 	if err != nil {
 		return nil, err
 	}
-	// A second AcceptMessage in another session's journal would corrupt it.
+	// A second opening record in another session's journal would corrupt it.
 	if j.size != 0 {
 		return nil, errors.Join(fmt.Errorf("relay journal %s already holds a session", path), j.close())
 	}
-	if err := j.append(&pb.ClientMessage{Type: &pb.ClientMessage_AcceptMsg{AcceptMsg: acceptMsg}}); err != nil {
+	if err := j.append(first); err != nil {
 		j.discard()
-		return nil, fmt.Errorf("could not journal accept message: %w", err)
+		return nil, fmt.Errorf("could not journal %T: %w", first.GetType(), err)
 	}
 	return j, nil
 }

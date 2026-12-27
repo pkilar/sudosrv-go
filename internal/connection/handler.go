@@ -348,6 +348,8 @@ func (h *Handler) Handle() {
 				errText = stateMachineErrorText
 			} else if errors.Is(err, errRejectNotStored) {
 				errText = errRejectNotStored.Error()
+			} else if errors.Is(err, errAlertNotStored) {
+				errText = errAlertNotStored.Error()
 			}
 			errMsg := &pb.ServerMessage{Type: &pb.ServerMessage_Error{Error: errText}}
 			_ = h.writeServerMessage(errMsg)
@@ -593,6 +595,16 @@ func (h *Handler) dispatchMessage(clientMsg *pb.ClientMessage) (*pb.ServerMessag
 			slog.Info("Alert info", "key", info.GetKey(), "value", info.GetStrval())
 		}
 		h.emitEvent(eventlog.Alert, newEventInfo(event.AlertMsg.GetInfoMsgs()), event.AlertMsg.GetReason())
+		// In local mode the event log is the whole record, as in C. A relay
+		// has the upstream's event log to reach too.
+		if h.config.Server.Mode == "relay" {
+			resp, err := h.forwardRecord(clientMsg)
+			if err != nil {
+				return nil, fmt.Errorf("%w: %w", errAlertNotStored, err)
+			}
+			h.finished = true
+			return resp, nil
+		}
 		h.finished = true
 		return nil, nil // No response needed for alerts
 
@@ -903,18 +915,26 @@ func (h *Handler) setOrUpdateInfoMessage(acceptMsg *pb.AcceptMessage, key, value
 }
 
 // handleReject logs a rejected command event. In local mode, it persists a
-// log.json event record to disk. In relay mode, it only logs via slog.
+// log.json event record to disk. In relay mode, it journals the message and
+// forwards it upstream.
 //
 // A record that cannot be stored is an error: it is counted, the client is told
 // "error logging reject event" and the connection ends, as with sudo_logsrvd.
 func (h *Handler) handleReject(rejectMsg *pb.RejectMessage) (*pb.ServerMessage, error) {
 	// Emitted before the mode check: a refused command is an audit event in
-	// every mode, and only local mode writes the metadata-only log.json below.
+	// every mode, whether or not the record below can be stored.
 	h.emitEvent(eventlog.Reject, newEventInfo(rejectMsg.GetInfoMsgs()), rejectMsg.GetReason())
 
-	if h.config.Server.Mode != "local" {
-		slog.Info("Reject event in non-local mode, logging only", "reason", rejectMsg.GetReason())
-		return nil, nil
+	switch h.config.Server.Mode {
+	case "local":
+	case "relay":
+		resp, err := h.forwardRecord(&pb.ClientMessage{Type: &pb.ClientMessage_RejectMsg{RejectMsg: rejectMsg}})
+		if err != nil {
+			return nil, fmt.Errorf("%w: %w", errRejectNotStored, err)
+		}
+		return resp, nil
+	default:
+		return nil, fmt.Errorf("unknown server mode: %s", h.config.Server.Mode)
 	}
 
 	// Build the event record
@@ -951,6 +971,18 @@ func (h *Handler) handleReject(rejectMsg *pb.RejectMessage) (*pb.ServerMessage, 
 
 	slog.Info("Wrote reject event log", "path", logJSONPath, "reason", rejectMsg.GetReason())
 	return nil, nil
+}
+
+// forwardRecord journals a reject, or an alert outside a session, for the
+// upstream. The record is durable when it returns without an error. The
+// response is nil unless require_upstream refuses the record, as it would an
+// accept.
+func (h *Handler) forwardRecord(msg *pb.ClientMessage) (*pb.ServerMessage, error) {
+	_, err := relay.ForwardRecord(h.ctx, h.newRecordID(), msg, &h.config.Relay)
+	if errors.Is(err, relay.ErrUpstreamUnreachable) {
+		return h.refuseUnauditable(), nil
+	}
+	return nil, err
 }
 
 // handleRestart resumes an existing session from a RestartMessage.
