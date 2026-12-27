@@ -451,19 +451,20 @@ func (s *Server) reload() {
 	// the reload, matching C: a failed apply leaves the running configuration in
 	// place (logsrvd/logsrvd.c:1879-1890).
 	switch {
+	case newCfg.Server.ListenAddressTLS == "":
+		// No TLS listener is wanted, so there are no TLS files to read.
 	case s.tlsProvider != nil:
-		changed, err := s.tlsProvider.update(newCfg)
-		if err != nil {
+		// Rebuilt on every reload, whether or not the settings changed: the
+		// files behind unchanged paths may have been replaced.
+		if err := s.tlsProvider.update(newCfg); err != nil {
 			slog.Error("Config reload rejected: new TLS parameters could not be applied; keeping previous config",
 				"path", s.configPath, "error", err)
 			return
 		}
-		if changed {
-			slog.Info("Config reload: TLS parameters updated; the next handshake uses them",
-				"min_version", newCfg.Server.TLSMinVersion,
-				"check_peer", newCfg.Server.TLSCheckPeer)
-		}
-	case newCfg.Server.ListenAddressTLS != "":
+		slog.Info("Config reload: TLS files re-read; the next handshake uses them",
+			"min_version", newCfg.Server.TLSMinVersion,
+			"check_peer", newCfg.Server.TLSCheckPeer)
+	default:
 		// A TLS listener is being turned on for the first time, so there is no
 		// provider yet to update.
 		provider, err := newTLSConfigProvider(newCfg)

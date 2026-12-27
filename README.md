@@ -248,6 +248,23 @@ still presenting `host.crt` — if it were all-or-nothing, that config would sil
 presenting any certificate and every flush would fail at the upstream handshake while the
 local cache grew.
 
+### Reloading the configuration (SIGHUP)
+
+Every SIGHUP reads the configuration file again and, when a TLS listener is configured,
+the TLS certificate, key and CA bundle as well, whether or not their paths changed. So
+rotating the CA bundle is: replace the file, then reload. A CA removed from the bundle
+is refused from the next handshake on, including by clients trying to resume an earlier
+TLS session. Connections that are already open are not dropped, even if their
+certificate is no longer trusted; restart the daemon to close them.
+
+If any of those files cannot be read or parsed, the reload is rejected, the error is
+logged and the previous TLS settings stay in force. Replace a bundle atomically (write a
+new file, then rename it into place): a bundle cut short after its first certificate
+still parses.
+
+(A certificate and key renewed in place are also picked up without a signal, at the next
+handshake. The CA bundle is read at startup and on SIGHUP only.)
+
 ### A note on `idle_timeout`
 
 **It is off by default, and you should usually leave it off.**

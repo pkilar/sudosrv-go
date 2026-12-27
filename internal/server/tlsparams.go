@@ -10,30 +10,6 @@ import (
 	"sync/atomic"
 )
 
-// tlsParams is the set of [server] settings that shape the TLS listener's
-// handshake. It is comparable by ==, which is the whole point: reload decides
-// whether anything needs rebuilding by comparing two of these rather than by
-// inspecting a live tls.Config.
-type tlsParams struct {
-	certFile   string
-	keyFile    string
-	minVersion string
-	checkPeer  bool
-	caCertFile string
-	ciphers    string // the configured TLS 1.2 suite list, joined; see CONF-033
-}
-
-func tlsParamsFrom(cfg *config.Config) tlsParams {
-	return tlsParams{
-		certFile:   cfg.Server.TLSCertFile,
-		keyFile:    cfg.Server.TLSKeyFile,
-		minVersion: cfg.Server.TLSMinVersion,
-		checkPeer:  cfg.Server.TLSCheckPeer,
-		caCertFile: cfg.Server.TLSCACertFile,
-		ciphers:    cfg.Server.TLSCiphersKey(),
-	}
-}
-
 // tlsConfigProvider supplies the TLS listener's configuration per handshake and
 // lets SIGHUP swap it without touching the listening socket.
 //
@@ -52,13 +28,15 @@ func tlsParamsFrom(cfg *config.Config) tlsParams {
 // way, which is what ARCH-019 requires.
 //
 // Conformance: docs/logsrvd-reference/ ARCH-019, CONF-018, CONF-019.
+//
+// Every reload rebuilds the configuration from the files, as C does. Nothing
+// compares the old settings with the new ones to decide whether to read them
+// again: the certificate, key and CA bundle are routinely replaced under an
+// unchanged path, and a CA removed from the bundle must stop being trusted.
 type tlsConfigProvider struct {
 	// current is read on every handshake and replaced wholesale on reload, so
 	// a handshake in flight keeps the config it started with.
 	current atomic.Pointer[tls.Config]
-	// params is the fingerprint behind current. Only reload reads or writes it,
-	// and reload is single-goroutine (the signal loop in Wait).
-	params tlsParams
 }
 
 // newTLSConfigProvider builds the initial configuration. A failure here is a
@@ -71,7 +49,6 @@ func newTLSConfigProvider(cfg *config.Config) (*tlsConfigProvider, error) {
 		return nil, err
 	}
 	p.current.Store(tc)
-	p.params = tlsParamsFrom(cfg)
 	return p, nil
 }
 
@@ -91,22 +68,22 @@ func (p *tlsConfigProvider) listenerConfig() *tls.Config {
 	}
 }
 
-// update rebuilds the configuration if any TLS parameter changed. It reports
-// whether anything changed, and leaves the previous configuration in force if
-// the new one cannot be built -- the same "keep running on a bad apply" rule C
-// follows (logsrvd/logsrvd.c:1879-1890).
-func (p *tlsConfigProvider) update(cfg *config.Config) (bool, error) {
-	next := tlsParamsFrom(cfg)
-	if next == p.params {
-		return false, nil
-	}
+// update rebuilds the configuration from cfg and from the files it names, and
+// swaps it in for the next handshake. Established connections keep the one they
+// handshook with. The previous configuration stays in force if the new one
+// cannot be built -- the same "keep running on a bad apply" rule C follows
+// (logsrvd/logsrvd.c:1879-1890).
+//
+// Session tickets issued before the swap stay decryptable, but crypto/tls
+// checks a resumed client chain against the new ClientCAs, so removing a CA
+// also stops resumption under it.
+func (p *tlsConfigProvider) update(cfg *config.Config) error {
 	tc, err := buildTLSConfig(cfg)
 	if err != nil {
-		return false, err
+		return err
 	}
 	p.current.Store(tc)
-	p.params = next
-	return true, nil
+	return nil
 }
 
 // buildTLSConfig assembles the listener's TLS configuration from [server].
