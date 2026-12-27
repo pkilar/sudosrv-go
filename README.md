@@ -116,6 +116,9 @@ local_storage:
   #                              # (0600 -> file 0600, dir 0700; 0640 -> 0640/0750)
   # dir_permissions / file_permissions are deprecated overrides, kept so existing
   # configs keep loading. Setting either warns at startup.
+  # All three are octal, as in sudoers: 440, 0440 and 0o440 are the same mode.
+  # Anything else, or a value above 0777, is refused. So is a mode that lets the
+  # group write (sudo_logsrvd would accept it).
   # compress: false
   # password_filter: true
   # passprompt_regex:            # REPLACES the built-in prompt set when present

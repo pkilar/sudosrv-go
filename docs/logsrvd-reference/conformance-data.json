@@ -695,10 +695,10 @@
   },
   {
    "id": "CONF-055",
-   "status": "MATCH",
-   "severity": "none",
-   "go_source": "internal/config/config.go (DeriveIologModes, EffectiveFileMode, EffectiveDirMode)",
-   "notes": ""
+   "status": "INTENTIONAL",
+   "severity": "low",
+   "go_source": "internal/config/config.go (DeriveIologModes, ValidatePermissions), internal/config/mode.go (parseMode)",
+   "notes": "Parsing (octal, leading 0 optional, at most 0777) and derivation match C; 0o is also accepted. Stricter than C: a mode that leaves session files or directories group-writable is refused at load, as world access already was, so a sudo_logsrvd.conf with iolog_mode 0660 must drop to 0640."
   },
   {
    "id": "CONF-056",

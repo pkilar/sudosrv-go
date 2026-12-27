@@ -45,6 +45,10 @@ local_storage:
   #                             # 0640 -> file 0640, dir 0750.
   # dir_permissions / file_permissions are DEPRECATED overrides kept so existing
   # configs keep loading. Setting either pins that one mode and warns at startup.
+  # All three are read as octal, as sudoers reads them: 440, 0440 and 0o440 are
+  # the same mode. Text that is not octal, or above 0777, is refused at load. So
+  # is a mode that is world-readable, world-writable or group-writable; the last
+  # is stricter than sudo_logsrvd.
   #
   # passprompt_regex REPLACES the built-in multi-locale prompt set rather than
   # adding to it, matching sudo_logsrvd. Leave it unset to keep the built-ins.
