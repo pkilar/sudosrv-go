@@ -1160,6 +1160,14 @@ func flushRecords(ctx context.Context, proc protocol.Processor, journal io.ReadS
 			return fmt.Errorf("error reading message from cache during flush: %w", readErr)
 		}
 
+		// Released sudo_logsrvd refuses an ExitMessage with no run_time, which
+		// the C source now allows and sudo_sendlog sends for logs that predate
+		// JSON. A zero run_time says the same and every server takes it. Only
+		// what is sent is changed; the journal keeps the client's message.
+		if exit := msg.GetExitMsg(); exit != nil && exit.RunTime == nil {
+			exit.RunTime = &pb.TimeSpec{}
+		}
+
 		if err := withOperationTimeout(ctx, cfg, func(opCtx context.Context) error {
 			return proc.WriteClientMessageContext(opCtx, msg)
 		}); err != nil {

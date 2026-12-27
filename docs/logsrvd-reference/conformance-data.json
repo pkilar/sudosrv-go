@@ -1608,7 +1608,7 @@
    "status": "PARTIAL",
    "severity": "informational",
    "go_source": "internal/relay/session.go:1078-1091,1094-1120",
-   "notes": "None observable to a real sudo client or a real sudo_logsrvd upstream; only a byte-exact proxy test would see it. 'low' overstates a difference with no reachable outcome."
+   "notes": "None observable to a real sudo client or a real sudo_logsrvd upstream; only a byte-exact proxy test would see it. 'low' overstates a difference with no reachable outcome. One field is filled in on the way out: an ExitMessage with no run_time, which the C source now allows and sudo_sendlog sends for pre-JSON logs, is forwarded with run_time {0,0} because released sudo_logsrvd (1.9.17p2) refuses it without one. The journal keeps the message as the client sent it."
   },
   {
    "id": "RELAY-012",

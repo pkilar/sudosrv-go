@@ -312,6 +312,10 @@ once, then retried, deleted or kept by the same rules as an event-only session
 event` or `error logging alert event`. There is no streaming mode and no knob to
 select one.
 
+Records go upstream as the client sent them, with one addition: an `ExitMessage`
+with no `run_time` is sent with a zero one, which means the same and which
+released `sudo_logsrvd` requires. The journal keeps the client's message.
+
 `sudo_logsrvd` offers both: its default relay streams each message upstream as it
 arrives, and `store_first = true` switches it to journal-then-forward. This
 server implements C's `store_first` behaviour unconditionally. Two consequences
