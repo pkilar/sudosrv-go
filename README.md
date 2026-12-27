@@ -440,6 +440,10 @@ closed, and no part of the message is kept. These match `sudo_logsrvd`:
   characters from `A-Z`, `0-9`, `+` and `-`;
 - I/O, window size and suspend messages need a delay (I/O buffers also data),
   and are refused in a session that records no I/O;
+- a delay, `run_time` or `resume_point` needs seconds of 0 or more and
+  nanoseconds below one second, and a window size rows and columns from 0 to
+  65535 (`sudo_logsrvd` has no upper bound). A session's elapsed time stops at
+  the largest value it can hold instead of wrapping;
 - an empty message is refused.
 
 One check is this server's own: the accept that starts a session is refused if a

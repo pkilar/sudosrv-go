@@ -95,6 +95,10 @@ var suspendSignals = map[string]bool{
 
 // An ExitMessage's signal is a short name from the client's system, which C
 // restricts by length and alphabet (logsrvd/logsrvd.c, handle_exit).
+// windowSizeMax bounds the rows and columns of a ChangeWindowSize. C refuses
+// only negative ones; a terminal's size is a pair of 16-bit numbers.
+const windowSizeMax = 65535
+
 const (
 	exitSignalMax      = 10
 	exitSignalAlphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZ+-0123456789"
@@ -260,6 +264,7 @@ func validateRestart(m *pb.RestartMessage) error {
 	if m.GetLogId() == "" {
 		return errors.New("RestartMessage missing required log_id")
 	}
+	// The same rule as validTimeSpec, saying which part broke it.
 	rp := m.GetResumePoint()
 	switch {
 	case rp == nil:
@@ -279,6 +284,10 @@ func validateExit(m *pb.ExitMessage) error {
 	signal := m.GetSignal()
 	if len(signal) > exitSignalMax || strings.Trim(signal, exitSignalAlphabet) != "" {
 		return fmt.Errorf("invalid ExitMessage: signal %q", signal)
+	}
+	// run_time is optional: sudo_sendlog omits it for logs that predate it.
+	if rt := m.GetRunTime(); rt != nil && !validTimeSpec(rt) {
+		return fmt.Errorf("invalid ExitMessage: run_time [%d, %d]", rt.GetTvSec(), rt.GetTvNsec())
 	}
 	return nil
 }
@@ -311,6 +320,12 @@ func validateWinsize(m *pb.ChangeWindowSize, open SessionKind) error {
 	if m.GetDelay() == nil {
 		return errors.New("missing delay in ChangeWindowSize event")
 	}
+	// Both reach the timing file as they are; sudoreplay reads no negative
+	// number there and stops replaying at the line.
+	rows, cols := m.GetRows(), m.GetCols()
+	if !validTimeSpec(m.GetDelay()) || rows < 0 || rows > windowSizeMax || cols < 0 || cols > windowSizeMax {
+		return errors.New("invalid ChangeWindowSize")
+	}
 	return nil
 }
 
@@ -320,6 +335,9 @@ func validateSuspend(m *pb.CommandSuspend, open SessionKind) error {
 	}
 	if m.GetDelay() == nil {
 		return errors.New("missing delay in CommandSuspend event")
+	}
+	if !validTimeSpec(m.GetDelay()) {
+		return errors.New("invalid CommandSuspend")
 	}
 	if !suspendSignals[m.GetSignal()] {
 		return fmt.Errorf("invalid CommandSuspend signal: %q", m.GetSignal())

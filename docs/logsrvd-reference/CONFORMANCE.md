@@ -9,19 +9,19 @@
 | Subsystem | Reqs | MATCH | INTENTIONAL | PARTIAL | DIVERGENT | ABSENT | NA |
 |---|--:|--:|--:|--:|--:|--:|--:|
 | [Daemon Architecture & Connection Lifecycle](01-architecture.md) | 45 | 14 | 2 | 16 | 5 | 6 | 2 |
-| [Wire Protocol & Message State Machine](02-protocol.md) | 54 | 27 | 1 | 18 | 5 | 1 | 2 |
+| [Wire Protocol & Message State Machine](02-protocol.md) | 54 | 27 | 1 | 17 | 6 | 1 | 2 |
 | [Configuration Surface & Defaults](03-configuration.md) | 69 | 18 | 15 | 11 | 7 | 13 | 5 |
 | [Local I/O Log Storage Format](04-local-storage.md) | 51 | 27 | 1 | 12 | 9 | 2 | 0 |
 | [Relay Mode & Store-and-Forward](05-relay.md) | 54 | 25 | 9 | 8 | 6 | 1 | 5 |
 | [TLS, Authentication & Security Posture](06-tls-and-security.md) | 41 | 12 | 2 | 15 | 3 | 8 | 1 |
 | [Producer-Side Recording & Timing](07-producer.md) | 8 | 7 | 0 | 0 | 1 | 0 | 0 |
-| **Total** | **322** | **130** | **30** | **80** | **36** | **31** | **15** |
+| **Total** | **322** | **130** | **30** | **79** | **37** | **31** | **15** |
 
 Severity of the 177 requirements that are not `MATCH`/`NA`:
 
 | breaking | high | medium | low | informational |
 |--:|--:|--:|--:|--:|
-| 0 | 0 | 0 | 144 | 33 |
+| 0 | 0 | 0 | 143 | 34 |
 
 ## Priority findings
 
@@ -116,8 +116,8 @@ Spec: [`02-protocol.md`](02-protocol.md)
 | `PROTO-025` | `resume_point` must land exactly on a timing-record boundary | MATCH | none | `internal/storage/session.go (computeResumeOffsetsAt, NewRes…` | — |
 | `PROTO-026` | A successful restart seeds the connection's elapsed time fr… | MATCH | none | `internal/storage/session.go:1626-1641; internal/relay/sessi…` | — |
 | `PROTO-027` | IoBuffer is valid only in `RUNNING` with `log_io`, and must… | MATCH | none | `internal/storage/session.go writeIoEntry` | — |
-| `PROTO-028` | ChangeWindowSize is valid only in `RUNNING` with `log_io` a… | PARTIAL | low | `internal/storage/session.go:1248-1264; internal/relay/sessi…` | Same timing-file corruption vector as PROTO-027 via a winsize delay; a pre-Accept ChangeWindowSize is answered with an error but not disconnected. |
-| `PROTO-029` | CommandSuspend requires a valid delay and one of exactly fi… | PARTIAL | low | `internal/storage/session.go:119-125,1266-1287; internal/rel…` | Wrong error string on the wire, and the same unvalidated-delay corruption as PROTO-027 through the suspend record. |
+| `PROTO-028` | ChangeWindowSize is valid only in `RUNNING` with `log_io` a… | DIVERGENT | informational | `internal/protocol/validate.go (validateWinsize)` | Delay, sign and log_io are checked as in C. Rows or cols above 65535 are also refused; C accepts any non-negative value. |
+| `PROTO-029` | CommandSuspend requires a valid delay and one of exactly fi… | PARTIAL | low | `internal/protocol/validate.go (validateSuspend)` | Delay and signal are checked as in C; the wire error is "Internal Server Error" rather than "invalid CommandSuspend". |
 | `PROTO-030` | Elapsed time accumulates delays from IoBuffer, ChangeWindow… | MATCH | none | `internal/storage/session.go:1207,1255,1277; internal/relay/…` | — |
 | `PROTO-031` | `commit_point` is one global cumulative value per connectio… | MATCH | none | `internal/storage/session.go:60-66,1238-1246; internal/relay…` | — |
 | `PROTO-032` | `commit_point` carries elapsed time since command start, no… | MATCH | none | `internal/storage/session.go:1238-1246; internal/relay/sessi…` | — |

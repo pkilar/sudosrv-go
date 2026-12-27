@@ -67,7 +67,7 @@ func committingUpstream(t *testing.T) (addr string, received func() []byte) {
 			if err := writeProtoMessage(&records, msg); err != nil {
 				return
 			}
-			elapsed += durationFromTimeSpec(messageDelay(msg))
+			elapsed += protocol.DelayDuration(messageDelay(msg))
 			switch {
 			case msg.GetAcceptMsg() != nil:
 				err = proc.WriteServerMessage(&pb.ServerMessage{Type: &pb.ServerMessage_LogId{LogId: "x"}})

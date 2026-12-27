@@ -1613,7 +1613,7 @@ func (s *Session) writeIoEntry(streamName string, delay *pb.TimeSpec, data []byt
 	}
 
 	// Write timing info using integer format matching C sudo_logsrvd: "%d %lld.%09d %zu\n"
-	s.cumulativeDelay += durationFromTimeSpec(delay)
+	s.cumulativeDelay = protocol.AddDelay(s.cumulativeDelay, protocol.DelayDuration(delay))
 
 	timingRecord := fmt.Sprintf("%d %d.%09d %d\n",
 		streamInfo.marker,
@@ -1635,11 +1635,6 @@ func (s *Session) writeIoEntry(streamName string, delay *pb.TimeSpec, data []byt
 	return nil, nil
 }
 
-// durationFromTimeSpec converts a protobuf TimeSpec delay into a time.Duration.
-func durationFromTimeSpec(ts *pb.TimeSpec) time.Duration {
-	return time.Duration(ts.GetTvSec())*time.Second + time.Duration(ts.GetTvNsec())*time.Nanosecond
-}
-
 // commitPointMsg builds a ServerMessage carrying the session's cumulative
 // elapsed time. The client compares this value against its own global elapsed
 // time; integer second/nanosecond split matches C's commit_point encoding.
@@ -1658,7 +1653,7 @@ func (s *Session) handleWinsize(event *pb.ChangeWindowSize) (*pb.ServerMessage, 
 	// Advance the cumulative elapsed clock, matching C's update_elapsed_time on
 	// winsize events. The value is reported by the next periodic commit and by
 	// the final commit on Exit; winsize itself emits no commit point.
-	s.cumulativeDelay += durationFromTimeSpec(event.Delay)
+	s.cumulativeDelay = protocol.AddDelay(s.cumulativeDelay, protocol.DelayDuration(event.Delay))
 
 	timingRecord := fmt.Sprintf("%d %d.%09d %d %d\n", IO_EVENT_WINSIZE, event.Delay.TvSec, event.Delay.TvNsec, event.Rows, event.Cols)
 	slog.Debug("Writing winsize entry", "log_id", s.logID, "record", strings.TrimSpace(timingRecord))
@@ -1672,7 +1667,7 @@ func (s *Session) handleWinsize(event *pb.ChangeWindowSize) (*pb.ServerMessage, 
 func (s *Session) handleSuspend(event *pb.CommandSuspend) (*pb.ServerMessage, error) {
 	// Advance the cumulative elapsed clock, matching C's update_elapsed_time on
 	// suspend events, so the final commit on Exit includes suspend/resume gaps.
-	s.cumulativeDelay += durationFromTimeSpec(event.Delay)
+	s.cumulativeDelay = protocol.AddDelay(s.cumulativeDelay, protocol.DelayDuration(event.Delay))
 
 	// Sudo uses marker 7 for all suspend/resume events; signal name differentiates them
 	timingRecord := fmt.Sprintf("%d %d.%09d %s\n", IO_EVENT_SUSPEND, event.Delay.TvSec, event.Delay.TvNsec, event.Signal)
@@ -1753,7 +1748,7 @@ func parseTimingDelay(s string) (time.Duration, error) {
 	if err != nil {
 		return 0, fmt.Errorf("bad nanoseconds in delay %q: %w", s, err)
 	}
-	return time.Duration(sec)*time.Second + time.Duration(nsec)*time.Nanosecond, nil
+	return protocol.DelayDuration(&pb.TimeSpec{TvSec: sec, TvNsec: int32(nsec)}), nil
 }
 
 // errResumePointMisaligned marks a resume_point that does not land on a record
@@ -1810,7 +1805,7 @@ func computeResumeOffsetsAt(root *os.Root, name string, target time.Duration) (i
 		if err != nil {
 			return 0, nil, err
 		}
-		elapsed += delay
+		elapsed = protocol.AddDelay(elapsed, delay)
 		if stream, isIO := markerToStream[marker]; isIO {
 			if len(fields) < 3 {
 				return 0, nil, fmt.Errorf("I/O timing record missing byte count: %q", line)

@@ -373,7 +373,7 @@ func NewRestartSession(ctx context.Context, restartMsg *pb.RestartMessage, cfg *
 	s.initialAcceptSeen.Store(true)
 	// Restore the single elapsed clock from resume_point so the synthesized
 	// commit points continue from where the interrupted session left off.
-	s.cumulativeDelay = durationFromTimeSpec(resumePoint)
+	s.cumulativeDelay = protocol.DelayDuration(resumePoint)
 	s.phase.Store(&phaseWriting)
 
 	s.wg.Go(s.run)
@@ -615,11 +615,6 @@ func isExitMessage(msg *pb.ClientMessage) bool {
 	return ok
 }
 
-// durationFromTimeSpec converts a protobuf TimeSpec into a time.Duration.
-func durationFromTimeSpec(ts *pb.TimeSpec) time.Duration {
-	return time.Duration(ts.GetTvSec())*time.Second + time.Duration(ts.GetTvNsec())*time.Nanosecond
-}
-
 // commitPointMsg builds a commit_point ServerMessage carrying the cumulative
 // elapsed time d. Integer second/nanosecond split matches C's encoding and the
 // value the client compares against its own global elapsed time.
@@ -720,7 +715,7 @@ func (s *Session) HandleClientMessage(msg *pb.ClientMessage) (*pb.ServerMessage,
 	// because the client compares the final commit_point against its own global
 	// elapsed time.
 	if delay := messageDelay(msg); delay != nil {
-		s.cumulativeDelay += durationFromTimeSpec(delay)
+		s.cumulativeDelay = protocol.AddDelay(s.cumulativeDelay, protocol.DelayDuration(delay))
 	}
 
 	// Unconditional FINAL commit on Exit (matches C handle_exit). Exit carries no
@@ -1151,7 +1146,7 @@ func flushFile(ctx context.Context, proc protocol.Processor, filePath string, cf
 		if msg.GetExitMsg() != nil {
 			sentExit = true
 		}
-		elapsed += durationFromTimeSpec(messageDelay(msg))
+		elapsed = protocol.AddDelay(elapsed, protocol.DelayDuration(messageDelay(msg)))
 	}
 
 	switch {

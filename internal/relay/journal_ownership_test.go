@@ -338,7 +338,7 @@ func TestRestartResumePoint(t *testing.T) {
 			if err != nil {
 				t.Fatalf("exit: %v", err)
 			}
-			if got := durationFromTimeSpec(resp.GetCommitPoint()); got != durationFromTimeSpec(resumePoint) {
+			if got := protocol.DelayDuration(resp.GetCommitPoint()); got != protocol.DelayDuration(resumePoint) {
 				t.Errorf("commit point = %v, want %v", got, resumePoint)
 			}
 		})

@@ -1346,17 +1346,17 @@
   },
   {
    "id": "PROTO-028",
-   "status": "PARTIAL",
-   "severity": "low",
-   "go_source": "internal/storage/session.go:1248-1264; internal/relay/sessi…",
-   "notes": "Same timing-file corruption vector as PROTO-027 via a winsize delay; a pre-Accept ChangeWindowSize is answered with an error but not disconnected."
+   "status": "DIVERGENT",
+   "severity": "informational",
+   "go_source": "internal/protocol/validate.go (validateWinsize)",
+   "notes": "Delay, sign and log_io are checked as in C. Rows or cols above 65535 are also refused; C accepts any non-negative value."
   },
   {
    "id": "PROTO-029",
    "status": "PARTIAL",
    "severity": "low",
-   "go_source": "internal/storage/session.go:119-125,1266-1287; internal/rel…",
-   "notes": "Wrong error string on the wire, and the same unvalidated-delay corruption as PROTO-027 through the suspend record."
+   "go_source": "internal/protocol/validate.go (validateSuspend)",
+   "notes": "Delay and signal are checked as in C; the wire error is \"Internal Server Error\" rather than \"invalid CommandSuspend\"."
   },
   {
    "id": "PROTO-030",

@@ -10,6 +10,7 @@ import (
 	"io"
 	"log/slog"
 	"os"
+	"sudosrv/internal/protocol"
 	pb "sudosrv/pkg/sudosrv_proto"
 	"time"
 )
@@ -80,7 +81,7 @@ func checkResumable(journal io.Reader, resumePoint *pb.TimeSpec) (int64, error) 
 		if isExitMessage(msg) {
 			return 0, errors.New("cached session is complete and cannot be resumed")
 		}
-		elapsed += durationFromTimeSpec(messageDelay(msg))
+		elapsed = protocol.AddDelay(elapsed, protocol.DelayDuration(messageDelay(msg)))
 		records++
 		end = r.n
 	}
@@ -94,7 +95,7 @@ func checkResumable(journal io.Reader, resumePoint *pb.TimeSpec) (int64, error) 
 
 	// Seconds are compared first: converting a huge value to a Duration would
 	// overflow.
-	if resumePoint.GetTvSec() > int64(elapsed/time.Second) || durationFromTimeSpec(resumePoint) > elapsed {
+	if resumePoint.GetTvSec() > int64(elapsed/time.Second) || protocol.DelayDuration(resumePoint) > elapsed {
 		return 0, fmt.Errorf("resume_point %d.%09ds is beyond the %v the cached session holds",
 			resumePoint.GetTvSec(), resumePoint.GetTvNsec(), elapsed)
 	}

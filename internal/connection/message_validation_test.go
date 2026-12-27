@@ -322,7 +322,7 @@ func generatedMessages() []validationCase {
 		infoWith("submituser", strInfo("submituser", "..")),
 		validInfo(numInfo("rungid", -5)),
 	}
-	delays := []*pb.TimeSpec{nil, {}, {TvSec: 3, TvNsec: 4}}
+	delays := []*pb.TimeSpec{nil, {}, {TvSec: 3, TvNsec: 4}, {TvSec: -1}, {TvNsec: 1_000_000_000}}
 	signals := []string{"", "STOP", "KILL", "kill", "NOTASIGNALNAME"}
 
 	var cases []validationCase
@@ -350,7 +350,10 @@ func generatedMessages() []validationCase {
 		for _, delay := range delays {
 			add(ttyoutOf(delay, ""))
 			add(ttyoutOf(delay, "x"))
-			add(winsizeOf(delay, 24, 80))
+			for _, size := range []int32{-1, 0, 65535, 65536} {
+				add(winsizeOf(delay, size, 80))
+				add(winsizeOf(delay, 24, size))
+			}
 			for _, signal := range signals {
 				add(suspendOf(delay, signal))
 			}
@@ -358,6 +361,9 @@ func generatedMessages() []validationCase {
 		for _, signal := range signals {
 			add(exitOf(0, signal))
 			add(exitOf(-2, signal))
+		}
+		for _, runTime := range delays {
+			add(exitAfter(runTime))
 		}
 	}
 	return cases
