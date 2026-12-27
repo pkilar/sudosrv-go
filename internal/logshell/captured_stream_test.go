@@ -110,7 +110,7 @@ func (s *streamServer) exitMessage(t *testing.T) *pb.ExitMessage {
 func streamConfig(addr string) *Config {
 	cfg := DefaultConfig()
 	cfg.Server.LogServers = []string{addr}
-	cfg.LogStdin, cfg.LogStdout, cfg.LogStderr = true, true, true
+	cfg.LogStdin, cfg.LogStdout, cfg.LogStderr = new(true), new(true), new(true)
 	return cfg
 }
 

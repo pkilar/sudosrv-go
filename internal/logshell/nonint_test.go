@@ -67,7 +67,7 @@ func TestNonInteractiveDoesNotWaitForAnAcknowledgement(t *testing.T) {
 	srv := newMockServer(t)
 	cfg := testConfig(srv.addr)
 	// All stream toggles off: the shipped default, and the metadata-only path.
-	cfg.LogStdin, cfg.LogStdout, cfg.LogStderr = false, false, false
+	cfg.LogStdin, cfg.LogStdout, cfg.LogStderr = new(false), new(false), new(false)
 
 	_, wOut := pipes(t)
 	rIn := emptyStdin(t)
@@ -118,7 +118,7 @@ func TestNonInteractiveDoesNotWaitForAnAcknowledgement(t *testing.T) {
 func TestNonInteractiveRecordsTheCommandLine(t *testing.T) {
 	srv := newMockServer(t)
 	cfg := testConfig(srv.addr)
-	cfg.LogStdin, cfg.LogStdout, cfg.LogStderr = false, false, false
+	cfg.LogStdin, cfg.LogStdout, cfg.LogStderr = new(false), new(false), new(false)
 
 	_, wOut := pipes(t)
 	rIn := emptyStdin(t)
@@ -155,7 +155,7 @@ func TestNonInteractiveRecordsTheCommandLine(t *testing.T) {
 func TestNonInteractivePassesStreamsThroughUntouched(t *testing.T) {
 	srv := newMockServer(t)
 	cfg := testConfig(srv.addr)
-	cfg.LogStdin, cfg.LogStdout, cfg.LogStderr = false, false, false
+	cfg.LogStdin, cfg.LogStdout, cfg.LogStderr = new(false), new(false), new(false)
 
 	rOut, wOut := pipes(t)
 	rIn, wIn := pipes(t)
@@ -213,8 +213,8 @@ func TestNonInteractivePassesStreamsThroughUntouched(t *testing.T) {
 func TestNonInteractiveStreamTogglesPromoteToAnIOSession(t *testing.T) {
 	srv := newMockServer(t)
 	cfg := testConfig(srv.addr)
-	cfg.LogStdin, cfg.LogStderr = false, false
-	cfg.LogStdout = true
+	cfg.LogStdin, cfg.LogStderr = new(false), new(false)
+	cfg.LogStdout = new(true)
 
 	_, wOut := pipes(t)
 	rIn := emptyStdin(t)
@@ -243,7 +243,7 @@ func TestNonInteractiveStreamTogglesPromoteToAnIOSession(t *testing.T) {
 func TestNonInteractiveReportsExitStatus(t *testing.T) {
 	srv := newMockServer(t)
 	cfg := testConfig(srv.addr)
-	cfg.LogStdin, cfg.LogStdout, cfg.LogStderr = false, false, false
+	cfg.LogStdin, cfg.LogStdout, cfg.LogStderr = new(false), new(false), new(false)
 
 	_, wOut := pipes(t)
 	rIn := emptyStdin(t)

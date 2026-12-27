@@ -196,7 +196,7 @@ func SetWinSize(fd uintptr, s WinSize) error {
 // IsTerminal reports whether fd refers to a terminal.
 //
 // This is the gate that decides whether a session is recorded as an interactive
-// transcript or as a metadata-only record -- and it is deliberately NOT a test
+// transcript or stream by stream -- and it is deliberately NOT a test
 // for the presence of "-c". `ssh -t host /bin/bash` passes a command AND
 // allocates a pty; keying off "-c" would classify it as non-interactive and hand
 // the user a fully interactive, entirely unrecorded shell.

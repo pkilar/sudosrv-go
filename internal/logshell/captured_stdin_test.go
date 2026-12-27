@@ -154,7 +154,7 @@ func TestCapturedStdinReachesTheChildIntactWithEOF(t *testing.T) {
 		t.Run(kind, func(t *testing.T) {
 			srv := newStreamServer(t)
 			cfg := streamConfig(srv.addr)
-			cfg.LogStdout = false
+			cfg.LogStdout = new(false)
 			payload := binaryPayload()
 			in := open(t, payload)
 			copied := t.TempDir() + "/copied"
@@ -257,7 +257,7 @@ func TestWiringStreamsDoesNotConsumeInput(t *testing.T) {
 		closeAll(wired.child)
 		closeAll(wired.drains)
 		var err error
-		wired, err = spec.wireStreams(exec.Command("/bin/true"), &Recorder{}, true)
+		wired, err = spec.wireStreams(exec.Command("/bin/true"), &Recorder{}, spec.capturedStreams())
 		if err != nil {
 			t.Fatal(err)
 		}

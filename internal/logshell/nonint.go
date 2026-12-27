@@ -19,9 +19,9 @@ import (
 // They are *os.File rather than io.Reader/Writer for a reason that matters to
 // scp: when os/exec is handed an *os.File it passes the descriptor straight to
 // the child, but given any other Reader or Writer it inserts a pipe and a
-// copying goroutine. On the pass-through path -- which is the whole point of
-// recording non-interactive sessions as metadata only -- that copy would put a
-// userspace round trip in the middle of every file transfer on the host.
+// copying goroutine. On the pass-through path -- routed file transfers, and
+// streams the configuration leaves unrecorded -- that copy would put a
+// userspace round trip in the middle of every transfer on the host.
 type StdIO struct {
 	In, Out, Err *os.File
 }
@@ -55,6 +55,12 @@ type RunSpec struct {
 	// Config is required. RunNonInteractive dereferences it on entry, to decide
 	// whether any stream is being captured.
 	Config *Config
+
+	// Routed reports that a force_command route matched the client's command,
+	// so what runs is a program the configuration named for it -- an sftp
+	// server, rrsync, git-shell -- rather than a shell. Its streams are recorded
+	// only where the configuration says so explicitly. The zero value records.
+	Routed bool
 
 	// Invocation is argv[0] and the arguments handed through to the shell. Its
 	// zero value is legitimate -- that is a shell started with no arguments.
@@ -96,25 +102,40 @@ type RunSpec struct {
 	EnvShell string
 }
 
-// recordsAnyStream reports whether any of the non-tty streams is being captured.
-// When none is, the session is recorded as metadata only.
-func (c *Config) recordsAnyStream() bool {
-	return c.LogStdin || c.LogStdout || c.LogStderr
+// streamCapture says which of a session's non-tty streams are recorded.
+type streamCapture struct{ stdin, stdout, stderr bool }
+
+// any reports whether anything is captured. When nothing is, the session is
+// recorded as metadata only.
+func (s streamCapture) any() bool { return s.stdin || s.stdout || s.stderr }
+
+// capturedStreams applies the configuration to this session.
+func (spec RunSpec) capturedStreams() streamCapture {
+	record := func(setting *bool) bool {
+		if setting != nil {
+			return *setting
+		}
+		return !spec.Routed
+	}
+	cfg := spec.Config
+	return streamCapture{stdin: record(cfg.LogStdin), stdout: record(cfg.LogStdout), stderr: record(cfg.LogStderr)}
 }
 
-// RunNonInteractive runs the shell with no pseudo-terminal: `ssh host cmd`, scp,
-// rsync, git-over-ssh.
+// RunNonInteractive runs the shell with no pseudo-terminal: `ssh host cmd`,
+// `ssh -T host`, scp, rsync, git-over-ssh.
 //
-// By default this records the session as METADATA ONLY -- who ran what, when,
-// and how it exited -- and passes the three streams through untouched. A 10 GB
-// transfer therefore does not produce a 10 GB transcript, and scp stays
-// byte-exact and full speed.
+// A shell with no terminal is still a shell -- it reads commands from stdin or
+// from -c -- so by default stdin, stdout and stderr are all recorded. Each is
+// relayed through logsh byte for byte, with end-of-file passed on and the
+// producer held back when the consumer or the log server is slow.
 //
-// Setting any of log_stdin / log_stdout / log_stderr promotes the session to a
-// full I/O recording of those streams, at the cost of that pass-through.
+// A command matched by a force_command route (spec.Routed) is recorded as
+// METADATA ONLY -- who ran what, when, and how it exited -- with the streams
+// passed through untouched, so a 10 GB transfer does not produce a 10 GB
+// transcript. log_stdin / log_stdout / log_stderr override either default.
 func RunNonInteractive(ctx context.Context, spec RunSpec) (Outcome, error) {
 	return runPassthrough(ctx, spec,
-		Nesting{SudoUID: -1, SudoGID: -1}, spec.Config.recordsAnyStream())
+		Nesting{SudoUID: -1, SudoGID: -1}, spec.capturedStreams())
 }
 
 // RunMetadataOnly runs the shell with its streams passed straight through and
@@ -140,10 +161,10 @@ func RunMetadataOnly(ctx context.Context, spec RunSpec, nesting Nesting) (Outcom
 		spec.Config = &cfg
 		return runRecorded(ctx, spec, TerminalIO{In: spec.Std.In, Out: spec.Std.Out}, &nesting)
 	}
-	return runPassthrough(ctx, spec, nesting, false)
+	return runPassthrough(ctx, spec, nesting, streamCapture{})
 }
 
-func runPassthrough(ctx context.Context, spec RunSpec, nesting Nesting, captureStreams bool) (Outcome, error) {
+func runPassthrough(ctx context.Context, spec RunSpec, nesting Nesting, capture streamCapture) (Outcome, error) {
 	cleanupRenewal, renewalErr := spec.prepareRenewal()
 	if renewalErr != nil {
 		// Nothing has been started. Returned bare, the caller would read this as
@@ -170,7 +191,7 @@ func runPassthrough(ctx context.Context, spec RunSpec, nesting Nesting, captureS
 	meta.ApplyNesting(nesting)
 	meta.ApplyAuthInfo(spec.Info, spec.Config.StripCertRealms)
 
-	rec, err := StartEventRecorder(ctx, spec.Config, meta, captureStreams)
+	rec, err := StartEventRecorder(ctx, spec.Config, meta, capture.any())
 	if err != nil {
 		return Outcome{}, unavailable(err)
 	}
@@ -191,7 +212,7 @@ func runPassthrough(ctx context.Context, spec RunSpec, nesting Nesting, captureS
 		cmd = exec.Command(spec.ShellPath) // #nosec G204 -- see .golangci.yml; allowlisted by ResolveShell
 		cmd.Args = argv
 		cmd.Env = spec.childEnv(WithSessionEnv(PrepareEnv(os.Environ(), spec.EnvShell), spec.CmdLog.SessionID()))
-		pipes, wireErr = spec.wireStreams(cmd, rec, captureStreams)
+		pipes, wireErr = spec.wireStreams(cmd, rec, capture)
 		return cmd
 	}
 
@@ -240,14 +261,14 @@ type streamPipes struct {
 
 // wireStreams connects the child's three streams, teeing the ones being
 // recorded. Nothing is copied until the caller runs the returned copiers.
-func (spec RunSpec) wireStreams(cmd *exec.Cmd, rec *Recorder, capture bool) (streamPipes, error) {
+func (spec RunSpec) wireStreams(cmd *exec.Cmd, rec *Recorder, capture streamCapture) (streamPipes, error) {
 	var pipes streamPipes
 
 	// Pass-through is the default and the fast path: handing os/exec the real
 	// *os.File means the child inherits the descriptor with no copy at all.
 	cmd.Stdin, cmd.Stdout, cmd.Stderr = spec.Std.In, spec.Std.Out, spec.Std.Err
 
-	if capture && spec.Config.LogStdin {
+	if capture.stdin {
 		pr, pw, err := os.Pipe()
 		if err != nil {
 			return pipes, err
@@ -270,7 +291,7 @@ func (spec RunSpec) wireStreams(cmd *exec.Cmd, rec *Recorder, capture bool) (str
 			copyRecording(pw, input, func(b []byte) { _ = rec.Stream("stdin", b) })
 		})
 	}
-	if capture && spec.Config.LogStdout {
+	if capture.stdout {
 		pr, pw, err := os.Pipe()
 		if err != nil {
 			return pipes, err
@@ -278,19 +299,16 @@ func (spec RunSpec) wireStreams(cmd *exec.Cmd, rec *Recorder, capture bool) (str
 		pipes.drains = append(pipes.drains, pr)
 		cmd.Stdout = pw
 		pipes.child = append(pipes.child, pw)
-		output := spec.Std.Out
-		if !spec.ExpiryDeadline.IsZero() {
-			output, err = expiryFile(output, os.O_WRONLY, &pipes.drains)
-			if err != nil {
-				return pipes, err
-			}
+		output, err := sessionOutput(spec.Std.Out, !spec.ExpiryDeadline.IsZero(), &pipes.drains)
+		if err != nil {
+			return pipes, err
 		}
 		pipes.copiers = append(pipes.copiers, func() {
 			defer func() { _ = pr.Close() }()
 			copyRecording(output, pr, func(b []byte) { _ = rec.Stream("stdout", b) })
 		})
 	}
-	if capture && spec.Config.LogStderr {
+	if capture.stderr {
 		pr, pw, err := os.Pipe()
 		if err != nil {
 			return pipes, err
@@ -298,12 +316,9 @@ func (spec RunSpec) wireStreams(cmd *exec.Cmd, rec *Recorder, capture bool) (str
 		pipes.drains = append(pipes.drains, pr)
 		cmd.Stderr = pw
 		pipes.child = append(pipes.child, pw)
-		output := spec.Std.Err
-		if !spec.ExpiryDeadline.IsZero() {
-			output, err = expiryFile(output, os.O_WRONLY, &pipes.drains)
-			if err != nil {
-				return pipes, err
-			}
+		output, err := sessionOutput(spec.Std.Err, !spec.ExpiryDeadline.IsZero(), &pipes.drains)
+		if err != nil {
+			return pipes, err
 		}
 		pipes.copiers = append(pipes.copiers, func() {
 			defer func() { _ = pr.Close() }()

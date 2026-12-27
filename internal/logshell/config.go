@@ -56,9 +56,15 @@ type Config struct {
 	// The user-facing notice must say so; see doc/ for the wording.
 	LogTTYIn  bool `yaml:"log_ttyin"`
 	LogTTYOut bool `yaml:"log_ttyout"`
-	LogStdin  bool `yaml:"log_stdin"`
-	LogStdout bool `yaml:"log_stdout"`
-	LogStderr bool `yaml:"log_stderr"`
+
+	// LogStdin, LogStdout and LogStderr record the streams of a session with no
+	// terminal (`ssh -T host`, `ssh host bash`, `sh -s <script`). They are
+	// pointers because unset differs from both values: unset records the stream
+	// unless a force_command route matched the client's command, true records
+	// it for routed commands too, and false never records it.
+	LogStdin  *bool `yaml:"log_stdin"`
+	LogStdout *bool `yaml:"log_stdout"`
+	LogStderr *bool `yaml:"log_stderr"`
 
 	// IologFlush forces each buffer to the server as it is produced rather than
 	// batching. Matches sudo's iolog_flush.
@@ -206,9 +212,6 @@ func DefaultConfig() *Config {
 		RecordUsers: nil, // empty: record nobody until an operator opts an account in
 		LogTTYIn:    false,
 		LogTTYOut:   true,
-		LogStdin:    false,
-		LogStdout:   false,
-		LogStderr:   false,
 		IologFlush:  true,
 		Server: ServerConfig{
 			// A local sudosrv relay on loopback, plaintext: the recommended
@@ -708,6 +711,7 @@ func (c *Config) Warnings() []string {
 	if !c.LogTTYOut {
 		w = append(w, "log_ttyout is false: an interactive session records essentially nothing")
 	}
+	w = append(w, c.streamWarnings()...)
 	for name, shell := range c.Shells {
 		if st, err := os.Stat(shell); err != nil {
 			w = append(w, fmt.Sprintf("shells[%s]: %s is not present on this host", name, shell))
@@ -735,6 +739,69 @@ func (c *Config) Warnings() []string {
 		// here would be noise -- and noise is how warnings get ignored.
 	}
 	return w
+}
+
+// streamWarnings reports settings under which a shell with no terminal runs
+// with some of what passes through it unrecorded.
+func (c *Config) streamWarnings() []string {
+	var w []string
+	toggles := []struct {
+		key     string
+		setting *bool
+	}{
+		{"log_stdin", c.LogStdin},
+		{"log_stdout", c.LogStdout},
+		{"log_stderr", c.LogStderr},
+	}
+	var off []string
+	unset := false
+	for _, t := range toggles {
+		switch {
+		case t.setting == nil:
+			unset = true
+		case !*t.setting:
+			off = append(off, t.key)
+		}
+	}
+	if len(off) > 0 {
+		w = append(w, fmt.Sprintf("%s set to false: a session with no terminal, such as "+
+			"`ssh host bash` or `ssh -T host`, runs with that input or output unrecorded. "+
+			"Remove the setting to record it.", strings.Join(off, ", ")))
+	}
+	if !unset {
+		return w
+	}
+	for _, name := range slices.Sorted(maps.Keys(c.ForceCommand.Routes)) {
+		route := c.ForceCommand.Routes[name]
+		program := route.Command
+		if len(route.Exec) > 0 {
+			program = route.Exec[0]
+		}
+		if c.isShell(program) {
+			w = append(w, fmt.Sprintf("force_command.routes[%s] runs %s, a shell: the streams "+
+				"of a routed command are recorded only if log_stdin, log_stdout and log_stderr "+
+				"are true", name, program))
+		}
+	}
+	return w
+}
+
+// isShell reports whether program is a general-purpose shell, by the shells map
+// or by the usual names.
+func (c *Config) isShell(program string) bool {
+	if program == "" {
+		return false
+	}
+	for _, shell := range c.Shells {
+		if program == shell {
+			return true
+		}
+	}
+	switch filepath.Base(program) {
+	case "sh", "bash", "dash", "zsh", "ksh", "fish", "csh", "tcsh":
+		return true
+	}
+	return false
 }
 
 // ShouldRecord reports whether sessions for this account are recorded. An entry

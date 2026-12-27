@@ -160,6 +160,21 @@ unrecorded with a critical-priority syslog alert and a banner on the terminal.
 Ignored, and alerted about, if it is not root-owned or is writable by anyone
 else.
 .SH NOTES
+A session with no terminal, such as
+.B "ssh host bash"
+or
+.BR "ssh \-T host" ,
+has its standard input, output and error recorded unless
+.BR log_stdin ", " log_stdout " or " log_stderr
+is set to
+.BR false .
+A command matched by a
+.B force_command
+route is recorded as metadata only unless they are set to
+.BR true .
+Data piped to a command is recorded as sent; the server's password filter does
+not apply to these streams.
+.PP
 .B log_ttyin: false
 does not mean keystrokes are not recorded. Terminal echo puts nearly every
 keystroke into the ttyout stream regardless; the setting protects only the

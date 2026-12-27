@@ -44,6 +44,10 @@ type session struct {
 	// process ancestry and can be exercised with a chosen value.
 	Nesting logshell.Nesting
 
+	// Routed reports that a force_command route matched the client's command, so
+	// its streams are recorded only if the configuration says so explicitly.
+	Routed bool
+
 	// UID and Username identify the account. Both callers have already resolved
 	// these to reach their target, so they are passed rather than looked up a
 	// second time. Username is "" when it could not be resolved, which
@@ -100,6 +104,7 @@ func runSession(s session) int {
 		Invocation:     s.Invocation,
 		ShellPath:      s.Target.path,
 		Std:            logshell.StdStreams(),
+		Routed:         s.Routed,
 		Info:           s.Info,
 		EnvShell:       s.Target.envShell,
 		ExpiryDeadline: deadline,

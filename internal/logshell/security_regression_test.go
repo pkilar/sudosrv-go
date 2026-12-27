@@ -279,7 +279,7 @@ func TestRecordedChildInheritsOnlyStandardDescriptors(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			srv := newMockServer(t)
 			cfg := testConfig(srv.addr)
-			cfg.LogStdout = true // an I/O session, so the sink stays open
+			cfg.LogStdout = new(true) // an I/O session, so the sink stays open
 			script := fdProbe
 			spool := t.TempDir()
 			if tc.journal {

@@ -95,6 +95,10 @@ type Target struct {
 	Original string
 }
 
+// Routed reports whether a route matched, so the target runs what the
+// configuration named rather than the account's shell.
+func (t Target) Routed() bool { return t.Kind == RouteExec || t.Kind == RouteCommand }
+
 // NeedsShell reports whether the caller must resolve the account's shell to
 // complete this target.
 func (t Target) NeedsShell() bool { return t.Path == "" }

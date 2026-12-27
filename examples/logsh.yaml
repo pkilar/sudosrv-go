@@ -49,27 +49,32 @@ session_expiration_timezone: "UTC"
 log_ttyout: true # session output (on by default)
 log_ttyin: false # session input  (off by default)
 
-# Non-interactive (no PTY) sessions -- scp, rsync, git-over-ssh, `ssh host cmd`.
+# Sessions with no terminal -- `ssh -T host`, `ssh host bash`, `ssh host cmd`,
+# `sh -s <script`, scp, rsync, git-over-ssh.
 #
-# All off by default. Such a session is then recorded as a METADATA-ONLY record
-# — who ran what, when, how it exited — and the three streams are passed through
-# untouched, so a 10GB transfer stays byte-exact and full speed instead of
-# producing a 10GB transcript.
+# All three streams are RECORDED BY DEFAULT: a shell with no terminal is still a
+# shell, and what it reads and prints is all the record there is of it. Leave
+# these lines commented out for that. Every byte then passes through logsh on its
+# way, unchanged, and the log store grows by the size of whatever was moved,
+# file transfers included. Secrets piped to a command are recorded as sent: the
+# server's password filter does not look at these streams.
 #
-# Setting ANY of these promotes the session to a full I/O recording of the
-# streams you enable, and gives up that pass-through: every byte then takes a
-# detour through logsh. Turning on log_stdin or log_stdout will slow file
-# transfer down measurably and grow the log store by the size of the data moved.
+# A command matched by a force_command route (sftp-server, rrsync, git-shell) is
+# the exception: unset, it is recorded as METADATA ONLY -- who ran what, when,
+# how it exited -- with its streams passed straight through.
+#
+#   false   never record that stream
+#   true    record it for routed commands as well
+#
+# Note that interactive sessions are unaffected by these three -- a PTY session
+# is governed by log_ttyin/log_ttyout above.
 #
 # A captured stdin is relayed only while the command runs: the session ends when
 # the command does, whether or not the client has closed its input, and a
 # process left running in the background reads end-of-file from then on.
-#
-# Note that interactive sessions are unaffected by these three — a PTY session
-# is governed by log_ttyin/log_ttyout above.
-log_stdin: false
-log_stdout: false
-log_stderr: false
+# log_stdin: false
+# log_stdout: false
+# log_stderr: false
 
 # Push each buffer as it is produced rather than batching. Matches sudo's
 # iolog_flush.

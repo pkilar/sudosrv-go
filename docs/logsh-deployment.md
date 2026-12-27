@@ -37,9 +37,19 @@ client helper and SSH Unix-socket forwarding setup.
 ## What it does and does not record
 
 **Records:** interactive SSH sessions, local console logins, `su -`, `sudo -i` —
-anything that execs the shell named in the account's passwd entry. Non-interactive
-sessions (`ssh host cmd`, scp, rsync, git-over-ssh) are recorded as a
-metadata-only record naming the command.
+anything that execs the shell named in the account's passwd entry. Sessions
+without a terminal (`ssh -T host`, `ssh host bash`, `ssh host cmd`, scp, rsync,
+git-over-ssh) have their stdin, stdout and stderr recorded. As a login shell that
+includes every transferred byte, and sftp where sshd runs an external
+`sftp-server` through the shell; forced-command deployments can leave routed
+programs as [metadata only](logsh-forcecommand.md#7-what-gets-recorded), which
+also lists what capture costs.
+
+**A configuration from an earlier release may switch this off.** The example
+`logsh.yaml` used to set `log_stdin`, `log_stdout` and `log_stderr` to `false`, and
+an upgrade does not replace your file. Those lines keep their meaning, so a shell
+with no terminal stays unrecorded until you delete them. `logsh -validate` warns
+while they are there. Before deleting them, check the log store has room.
 
 **Does not record:**
 

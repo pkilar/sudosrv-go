@@ -119,7 +119,7 @@ func TestNonInteractiveExpiry(t *testing.T) {
 			srv := newMockServer(t)
 			spec := expiryRunSpec(t)
 			spec.Config = testConfig(srv.addr)
-			spec.Config.LogStdin, spec.Config.LogStdout, spec.Config.LogStderr = mode == "capture", mode == "capture", mode == "capture"
+			spec.Config.LogStdin, spec.Config.LogStdout, spec.Config.LogStderr = new(mode == "capture"), new(mode == "capture"), new(mode == "capture")
 			if mode == "traced" {
 				spec.Config.CommandLog.Enabled, spec.Config.CommandLog.Required = true, true
 				spec.CmdLog = &CommandLog{sessionID: "expiry-test", maxLen: DefaultCommandLogMaxLen, out: func(string) {}}
@@ -143,7 +143,7 @@ func TestCapturedStdinDoesNotDelayNormalExit(t *testing.T) {
 	srv := newMockServer(t)
 	spec := expiryRunSpec(t)
 	spec.Config = testConfig(srv.addr)
-	spec.Config.LogStdin, spec.Config.LogStdout = true, true
+	spec.Config.LogStdin, spec.Config.LogStdout = new(true), new(true)
 	spec.ExpiryDeadline = time.Now().Add(10 * time.Second)
 	spec.Std.In, _ = pipes(t)
 	output, err := os.CreateTemp(t.TempDir(), "output")
@@ -292,7 +292,7 @@ func TestExpiryKillsJobsAfterLeaderExit(t *testing.T) {
 			srv := newMockServer(t)
 			spec := expiryRunSpec(t)
 			spec.Config = testConfig(srv.addr)
-			spec.Config.LogStdout = true
+			spec.Config.LogStdout = new(true)
 			if name == "traced-capture" {
 				spec.Config.CommandLog.Enabled, spec.Config.CommandLog.Required = true, true
 				spec.CmdLog = &CommandLog{sessionID: "expiry-test", maxLen: DefaultCommandLogMaxLen, out: func(string) {}}
@@ -338,7 +338,7 @@ func TestExpiryInterruptsStalledClientOutput(t *testing.T) {
 					spec.Std.In = slave
 					out, err = RunRecorded(t.Context(), spec, TerminalIO{In: slave, Out: output})
 				} else {
-					spec.Config.LogStdout = true
+					spec.Config.LogStdout = new(true)
 					out, err = RunNonInteractive(t.Context(), spec)
 				}
 			}
