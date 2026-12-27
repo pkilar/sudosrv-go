@@ -70,6 +70,7 @@ type Session struct {
 	// the client's committed==elapsed equality for multi-stream sessions.
 	cumulativeDelay time.Duration
 	logMeta         map[string]any
+	events          eventSidecar    // alerts, sub-commands and restarts
 	passwordFilter  *PasswordFilter // Password filtering for security
 	lastCommitTime  time.Time       // Tracks when last commit point was sent
 	fileMux         sync.Mutex
@@ -546,6 +547,7 @@ func NewSession(sessionUUID uuid.UUID, acceptMsg *pb.AcceptMessage, cfg *config.
 		files:       make(map[string]*os.File),
 		gzipWriters: make(map[string]*gzip.Writer),
 		logMeta:     make(map[string]any),
+		events:      eventSidecar{root: root, perm: os.FileMode(cfg.EffectiveFileMode())},
 	}
 
 	// Initialize password filter if enabled
@@ -573,6 +575,7 @@ type EventSession struct {
 	// claim makes this the only writer of sessionDir until Close.
 	claim     *writerClaim
 	logMeta   map[string]any
+	events    eventSidecar
 	closeOnce sync.Once
 	// Live stats exposed to the management API. Same eventual-consistency
 	// contract as Session: each counter is an independent atomic and an API
@@ -624,6 +627,7 @@ func NewEventSession(sessionUUID uuid.UUID, acceptMsg *pb.AcceptMessage, cfg *co
 		root:       root,
 		claim:      claim,
 		logMeta:    make(map[string]any),
+		events:     eventSidecar{root: root, perm: os.FileMode(cfg.EffectiveFileMode())},
 	}
 	maps.Copy(event.logMeta, protocol.InfoMsgsToMap(acceptMsg.GetInfoMsgs()))
 	event.logMeta["event_type"] = "accept"
@@ -635,6 +639,9 @@ func NewEventSession(sessionUUID uuid.UUID, acceptMsg *pb.AcceptMessage, cfg *co
 	submitTime := time.Unix(acceptMsg.SubmitTime.TvSec, int64(acceptMsg.SubmitTime.TvNsec))
 	event.logMeta["submit_time"] = submitTime.UTC().Format(time.RFC3339Nano)
 
+	if err := removeStaleEvents(root); err != nil {
+		return nil, err
+	}
 	if err := writeSessionFileAt(root, fileUUID, []byte(sessionUUID.String()+"\n"), os.FileMode(cfg.EffectiveFileMode())); err != nil {
 		return nil, fmt.Errorf("failed to write event uuid file: %w", err)
 	}
@@ -673,40 +680,11 @@ func (s *EventSession) HandleClientMessage(msg *pb.ClientMessage) (*pb.ServerMes
 		s.finalize(event.ExitMsg)
 		return nil, nil
 	case *pb.ClientMessage_AlertMsg:
-		alert := map[string]any{"reason": event.AlertMsg.GetReason()}
-		if alertTime := event.AlertMsg.GetAlertTime(); alertTime != nil {
-			alert["alert_time"] = time.Unix(alertTime.TvSec, int64(alertTime.TvNsec)).UTC().Format(time.RFC3339Nano)
-		}
-		if info := protocol.InfoMsgsToMap(event.AlertMsg.GetInfoMsgs()); len(info) > 0 {
-			alert["info"] = info
-		}
-		alerts, _ := s.logMeta["alerts"].([]any)
-		alerts = append(alerts, alert)
-		s.logMeta["alerts"] = alerts
-		return nil, s.updateLogJSON()
+		return nil, s.events.append(eventAlert, alertRecord(event.AlertMsg))
 	case *pb.ClientMessage_AcceptMsg:
-		entry := map[string]any{"event_type": "accept"}
-		if st := event.AcceptMsg.GetSubmitTime(); st != nil {
-			entry["submit_time"] = time.Unix(st.TvSec, int64(st.TvNsec)).UTC().Format(time.RFC3339Nano)
-		}
-		mergePreservingExisting(entry, protocol.InfoMsgsToMap(event.AcceptMsg.GetInfoMsgs()))
-		subCmds, _ := s.logMeta["sub_commands"].([]any)
-		subCmds = append(subCmds, entry)
-		s.logMeta["sub_commands"] = subCmds
-		return nil, s.updateLogJSON()
+		return nil, s.events.append(eventSubCommandAccept, subCommandAcceptRecord(event.AcceptMsg))
 	case *pb.ClientMessage_RejectMsg:
-		entry := map[string]any{
-			"event_type": "reject",
-			"reason":     event.RejectMsg.GetReason(),
-		}
-		if st := event.RejectMsg.GetSubmitTime(); st != nil {
-			entry["submit_time"] = time.Unix(st.TvSec, int64(st.TvNsec)).UTC().Format(time.RFC3339Nano)
-		}
-		mergePreservingExisting(entry, protocol.InfoMsgsToMap(event.RejectMsg.GetInfoMsgs()))
-		subCmds, _ := s.logMeta["sub_commands"].([]any)
-		subCmds = append(subCmds, entry)
-		s.logMeta["sub_commands"] = subCmds
-		return nil, s.updateLogJSON()
+		return nil, s.events.append(eventSubCommandReject, subCommandRejectRecord(event.RejectMsg))
 	default:
 		return nil, fmt.Errorf("event-only session received unexpected message type %T", event)
 	}
@@ -715,6 +693,10 @@ func (s *EventSession) HandleClientMessage(msg *pb.ClientMessage) (*pb.ServerMes
 func (s *EventSession) Close() error {
 	var lastErr error
 	s.closeOnce.Do(func() {
+		if err := s.events.close(); err != nil {
+			slog.Error("Failed to close event sidecar", "log_id", s.logID, "error", err)
+			lastErr = err
+		}
 		if err := s.claim.release(); err != nil {
 			slog.Error("Failed to release event session directory", "log_id", s.logID, "error", err)
 			lastErr = err
@@ -1403,6 +1385,9 @@ func (s *Session) initialize(acceptMsg *pb.AcceptMessage) (retErr error) {
 	// s.root refuses to traverse a symlink at any component, which is what
 	// defends against a local attacker pre-planting a symlink inside a
 	// predictable sessionDir.
+	if err := removeStaleEvents(s.root); err != nil {
+		return err
+	}
 	if err := writeSessionFileAt(s.root, fileUUID, []byte(s.sessionUUID.String()+"\n"), os.FileMode(s.config.EffectiveFileMode())); err != nil {
 		return fmt.Errorf("failed to write uuid file: %w", err)
 	}
@@ -1689,77 +1674,33 @@ func (s *Session) handleSuspend(event *pb.CommandSuspend) (*pb.ServerMessage, er
 	return nil, nil // No commit point for suspend
 }
 
-// handleAlert records a security alert in the session's log.json metadata.
+// handleAlert records a security alert in the session's event sidecar.
 func (s *Session) handleAlert(alertMsg *pb.AlertMessage) (*pb.ServerMessage, error) {
-	alert := map[string]any{
-		"reason": alertMsg.GetReason(),
+	if err := s.events.append(eventAlert, alertRecord(alertMsg)); err != nil {
+		return nil, err
 	}
-	if alertTime := alertMsg.GetAlertTime(); alertTime != nil {
-		alert["alert_time"] = time.Unix(alertTime.TvSec, int64(alertTime.TvNsec)).UTC().Format(time.RFC3339Nano)
-	}
-
-	if info := protocol.InfoMsgsToMap(alertMsg.GetInfoMsgs()); len(info) > 0 {
-		alert["info"] = info
-	}
-
-	// Append to alerts array in metadata
-	alerts, _ := s.logMeta["alerts"].([]any)
-	alerts = append(alerts, alert)
-	s.logMeta["alerts"] = alerts
-
-	if err := s.updateLogJSON(); err != nil {
-		slog.Error("Failed to update log.json after alert", "log_id", s.logID, "error", err)
-	}
-
 	slog.Info("Recorded alert in session", "log_id", s.logID, "reason", alertMsg.GetReason())
 	return nil, nil // No commit point for alerts
 }
 
-// handleSubCommandAccept records a sub-command accept event in the session metadata.
-// Sub-commands share the parent session's iolog_path, matching C sudo_logsrvd behavior.
+// handleSubCommandAccept records a sub-command accept in the session's event
+// sidecar. Sub-commands share the parent session's iolog_path, matching C
+// sudo_logsrvd behavior.
 func (s *Session) handleSubCommandAccept(acceptMsg *pb.AcceptMessage) (*pb.ServerMessage, error) {
-	entry := map[string]any{
-		"event_type": "accept",
+	if err := s.events.append(eventSubCommandAccept, subCommandAcceptRecord(acceptMsg)); err != nil {
+		return nil, err
 	}
-	if st := acceptMsg.GetSubmitTime(); st != nil {
-		entry["submit_time"] = time.Unix(st.TvSec, int64(st.TvNsec)).UTC().Format(time.RFC3339Nano)
-	}
-
-	mergePreservingExisting(entry, protocol.InfoMsgsToMap(acceptMsg.GetInfoMsgs()))
-
-	subCmds, _ := s.logMeta["sub_commands"].([]any)
-	subCmds = append(subCmds, entry)
-	s.logMeta["sub_commands"] = subCmds
-
-	if err := s.updateLogJSON(); err != nil {
-		slog.Error("Failed to update log.json after sub-command accept", "log_id", s.logID, "error", err)
-	}
-
 	slog.Info("Recorded sub-command accept", "log_id", s.logID)
 	// Return the same log_id — sub-commands share iolog_path
 	return &pb.ServerMessage{Type: &pb.ServerMessage_LogId{LogId: s.logID}}, nil
 }
 
-// handleSubCommandReject records a sub-command reject event in the session metadata.
+// handleSubCommandReject records a sub-command reject in the session's event
+// sidecar.
 func (s *Session) handleSubCommandReject(rejectMsg *pb.RejectMessage) (*pb.ServerMessage, error) {
-	entry := map[string]any{
-		"event_type": "reject",
-		"reason":     rejectMsg.GetReason(),
+	if err := s.events.append(eventSubCommandReject, subCommandRejectRecord(rejectMsg)); err != nil {
+		return nil, err
 	}
-	if st := rejectMsg.GetSubmitTime(); st != nil {
-		entry["submit_time"] = time.Unix(st.TvSec, int64(st.TvNsec)).UTC().Format(time.RFC3339Nano)
-	}
-
-	mergePreservingExisting(entry, protocol.InfoMsgsToMap(rejectMsg.GetInfoMsgs()))
-
-	subCmds, _ := s.logMeta["sub_commands"].([]any)
-	subCmds = append(subCmds, entry)
-	s.logMeta["sub_commands"] = subCmds
-
-	if err := s.updateLogJSON(); err != nil {
-		slog.Error("Failed to update log.json after sub-command reject", "log_id", s.logID, "error", err)
-	}
-
 	slog.Info("Recorded sub-command reject", "log_id", s.logID, "reason", rejectMsg.GetReason())
 	return nil, nil // No response for sub-command rejects
 }
@@ -2107,6 +2048,7 @@ func NewRestartSession(restartMsg *pb.RestartMessage, cfg *config.LocalStorageCo
 		// session left off.
 		cumulativeDelay: resumeDur,
 		logMeta:         logMeta,
+		events:          eventSidecar{root: root, perm: os.FileMode(cfg.EffectiveFileMode())},
 		timingFile:      timingFile,
 		isInitialized:   true, // Already initialized from existing session
 	}
@@ -2120,17 +2062,14 @@ func NewRestartSession(restartMsg *pb.RestartMessage, cfg *config.LocalStorageCo
 		session.passwordFilter = filter
 	}
 
-	// Record restart event in log.json
-	restarts, _ := logMeta["restarts"].([]any)
-	restarts = append(restarts, map[string]any{
+	// Last, so that only a restart which is otherwise going ahead is recorded,
+	// and refused if it cannot be.
+	if err := session.events.append(eventRestart, map[string]any{
 		"time":              time.Now().UTC().Format(time.RFC3339Nano),
 		"resume_point_sec":  restartMsg.GetResumePoint().GetTvSec(),
 		"resume_point_nsec": restartMsg.GetResumePoint().GetTvNsec(),
-	})
-	session.logMeta["restarts"] = restarts
-
-	if err := session.updateLogJSON(); err != nil {
-		slog.Error("Failed to record restart event in log.json", "log_id", session.logID, "error", err)
+	}); err != nil {
+		return nil, fmt.Errorf("cannot restart %s: %w", restartMsg.GetLogId(), err)
 	}
 
 	slog.Info("Resumed session via RestartMessage", "log_id", session.logID, "session_dir", sessionDir)
@@ -2237,6 +2176,11 @@ func (s *Session) Close() error {
 				slog.Error("Failed to close timing file", "log_id", s.logID, "error", err)
 				lastErr = err
 			}
+		}
+
+		if err := s.events.close(); err != nil {
+			slog.Error("Failed to close event sidecar", "log_id", s.logID, "error", err)
+			lastErr = err
 		}
 
 		// Nil out to prevent use-after-close

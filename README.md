@@ -343,6 +343,23 @@ session is never placed inside one; if its three-byte prefix is already taken it
 goes to `<log_directory>/aa/bb/<session-uuid>/`. Scripts that expire or collect
 sessions by directory depth need to allow for both depths.
 
+### Alerts, Sub-commands and Restarts
+
+In local mode the alerts, sub-command accepts and rejects, and restarts of a
+session are kept in `events.jsonl` in its directory, not in `log.json`: sudo's
+parser accepts no list of objects there, so one such entry would stop
+`sudoreplay` from listing or replaying the session. The file is created on the
+first event, only ever appended to, and holds one JSON object per line. Every
+object has a `type` (`alert`, `sub_command_accept`, `sub_command_reject` or
+`restart`) and `received_at`, the server's clock in UTC; the other fields
+describe the event. An event that cannot be written fails the message, and a
+restart that cannot be recorded is refused.
+
+Anything that read the `alerts`, `sub_commands` or `restarts` keys of
+`log.json` has to read `events.jsonl` instead. Sessions recorded by earlier
+releases keep those keys as they are, including after a restart, and
+`sudoreplay` still cannot read them.
+
 ### One Writer per Session, and Restarts
 
 A session directory has exactly one writer at a time. The server holds an

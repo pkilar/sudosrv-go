@@ -607,26 +607,12 @@ func TestStorageSession(t *testing.T) {
 			t.Errorf("Expected nil response for AlertMsg, got %v", resp)
 		}
 
-		// Verify log.json contains the alert
-		sessDir := UUIDHierarchyPath(tmpDir, sessionUUID)
-		logJSONPath := filepath.Join(sessDir, "log.json")
-		data, err := os.ReadFile(logJSONPath)
-		if err != nil {
-			t.Fatalf("Failed to read log.json: %v", err)
+		// Verify the sidecar holds the alert
+		alerts := readEvents(t, UUIDHierarchyPath(tmpDir, sessionUUID), eventAlert)
+		if len(alerts) != 1 {
+			t.Fatalf("Expected 1 alert in events.jsonl, got %v", alerts)
 		}
-		var logMeta map[string]any
-		if err := json.Unmarshal(data, &logMeta); err != nil {
-			t.Fatalf("Failed to unmarshal log.json: %v", err)
-		}
-
-		alerts, ok := logMeta["alerts"].([]any)
-		if !ok || len(alerts) != 1 {
-			t.Fatalf("Expected 1 alert in log.json, got %v", logMeta["alerts"])
-		}
-		alert, ok := alerts[0].(map[string]any)
-		if !ok {
-			t.Fatalf("alert entry is %T, want map[string]any", alerts[0])
-		}
+		alert := alerts[0]
 		if alert["reason"] != "policy violation detected" {
 			t.Errorf("Expected alert reason 'policy violation detected', got '%v'", alert["reason"])
 		}
@@ -675,23 +661,12 @@ func TestStorageSession(t *testing.T) {
 			t.Errorf("Sub-command should return same log_id: expected %s, got %s", initialLogID, resp.GetLogId())
 		}
 
-		// Verify log.json
-		sessDir := UUIDHierarchyPath(tmpDir, sessionUUID)
-		data, err := os.ReadFile(filepath.Join(sessDir, "log.json"))
-		if err != nil {
-			t.Fatalf("Failed to read log.json: %v", err)
+		// Verify the sidecar
+		subCmds := readEvents(t, UUIDHierarchyPath(tmpDir, sessionUUID), eventSubCommandAccept)
+		if len(subCmds) != 1 {
+			t.Fatalf("Expected 1 sub_command, got %v", subCmds)
 		}
-		var logMeta map[string]any
-		json.Unmarshal(data, &logMeta)
-
-		subCmds, ok := logMeta["sub_commands"].([]any)
-		if !ok || len(subCmds) != 1 {
-			t.Fatalf("Expected 1 sub_command, got %v", logMeta["sub_commands"])
-		}
-		subCmd, ok := subCmds[0].(map[string]any)
-		if !ok {
-			t.Fatalf("sub_command 0: expected map[string]any, got %T", subCmds[0])
-		}
+		subCmd := subCmds[0]
 		if subCmd["event_type"] != "accept" {
 			t.Errorf("Expected event_type 'accept', got '%v'", subCmd["event_type"])
 		}
@@ -745,23 +720,12 @@ func TestStorageSession(t *testing.T) {
 			t.Errorf("Expected nil response for sub-command reject, got %v", resp)
 		}
 
-		// Verify log.json
-		sessDir := UUIDHierarchyPath(tmpDir, sessionUUID)
-		data, err := os.ReadFile(filepath.Join(sessDir, "log.json"))
-		if err != nil {
-			t.Fatalf("Failed to read log.json: %v", err)
+		// Verify the sidecar
+		subCmds := readEvents(t, UUIDHierarchyPath(tmpDir, sessionUUID), eventSubCommandReject)
+		if len(subCmds) != 1 {
+			t.Fatalf("Expected 1 sub_command, got %v", subCmds)
 		}
-		var logMeta map[string]any
-		json.Unmarshal(data, &logMeta)
-
-		subCmds, ok := logMeta["sub_commands"].([]any)
-		if !ok || len(subCmds) != 1 {
-			t.Fatalf("Expected 1 sub_command, got %v", logMeta["sub_commands"])
-		}
-		subCmd, ok := subCmds[0].(map[string]any)
-		if !ok {
-			t.Fatalf("sub_command 0: expected map[string]any, got %T", subCmds[0])
-		}
+		subCmd := subCmds[0]
 		if subCmd["event_type"] != "reject" {
 			t.Errorf("Expected event_type 'reject', got '%v'", subCmd["event_type"])
 		}
@@ -813,18 +777,15 @@ func TestStorageSession(t *testing.T) {
 			}
 		}
 
-		// Verify log.json has 3 sub-commands
-		sessDir := UUIDHierarchyPath(tmpDir, sessionUUID)
-		data, err := os.ReadFile(filepath.Join(sessDir, "log.json"))
-		if err != nil {
-			t.Fatalf("Failed to read log.json: %v", err)
-		}
-		var logMeta map[string]any
-		json.Unmarshal(data, &logMeta)
-
-		subCmds, ok := logMeta["sub_commands"].([]any)
-		if !ok || len(subCmds) != 3 {
+		// Verify the sidecar has 3 sub-commands, in order
+		subCmds := readEvents(t, UUIDHierarchyPath(tmpDir, sessionUUID), eventSubCommandAccept)
+		if len(subCmds) != 3 {
 			t.Fatalf("Expected 3 sub_commands, got %d", len(subCmds))
+		}
+		for i, subCmd := range subCmds {
+			if want := fmt.Sprintf("/bin/cmd%d", i); subCmd["command"] != want {
+				t.Errorf("sub_command %d: command = %v, want %q", i, subCmd["command"], want)
+			}
 		}
 	})
 }

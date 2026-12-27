@@ -956,8 +956,8 @@
    "id": "IOLOG-023",
    "status": "DIVERGENT",
    "severity": "low",
-   "go_source": "internal/storage/session.go:983-1029,1113-1118",
-   "notes": "sudoreplay still parses Go-written log.json. Go-only keys (server_log_id, submit_time, restarts, alerts, sub_commands) are unknown keys that eventlog_json_parse tolerates with a debug warni…"
+   "go_source": "internal/storage/session.go:1293-1440",
+   "notes": "sudoreplay parses Go-written log.json. Go-only keys (server_log_id, submit_time) are unknown scalars it ignores. Alerts, sub-commands and restarts go to events.jsonl: arrays of objects stop it."
   },
   {
    "id": "IOLOG-024",
@@ -968,10 +968,10 @@
   },
   {
    "id": "IOLOG-025",
-   "status": "DIVERGENT",
+   "status": "MATCH",
    "severity": "low",
-   "go_source": "internal/storage/session.go:1307,1331,1356",
-   "notes": "log.json's inode and mtime churn mid-session, so neither can be used as a completion signal, and an intercept-mode session pays a full rewrite of a growing sub_commands array per sub-comman…"
+   "go_source": "internal/storage/session.go:1433,2128",
+   "notes": "log.json is written at accept and again only for the exit; no I/O, window-size, suspend, alert or sub-command message rewrites it. Alerts and sub-commands are appended to events.jsonl."
   },
   {
    "id": "IOLOG-026",
@@ -1122,10 +1122,10 @@
   },
   {
    "id": "IOLOG-047",
-   "status": "PARTIAL",
+   "status": "MATCH",
    "severity": "low",
-   "go_source": "internal/storage/session.go:1600-1604,1652-1666,1673-1712",
-   "notes": "C leaves log.json byte-identical across a restart; Go does not. 'restarts' is an unknown key that eventlog_json_parse tolerates. Restart-path only."
+   "go_source": "internal/storage/session.go:2067",
+   "notes": "A restart leaves log and log.json as they were and records itself in events.jsonl, a file C does not have. The exit then finalizes log.json."
   },
   {
    "id": "IOLOG-048",

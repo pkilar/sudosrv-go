@@ -11,17 +11,17 @@
 | [Daemon Architecture & Connection Lifecycle](01-architecture.md) | 45 | 14 | 1 | 17 | 5 | 6 | 2 |
 | [Wire Protocol & Message State Machine](02-protocol.md) | 54 | 24 | 1 | 21 | 5 | 1 | 2 |
 | [Configuration Surface & Defaults](03-configuration.md) | 69 | 19 | 15 | 10 | 7 | 13 | 5 |
-| [Local I/O Log Storage Format](04-local-storage.md) | 51 | 25 | 1 | 13 | 10 | 2 | 0 |
+| [Local I/O Log Storage Format](04-local-storage.md) | 51 | 27 | 1 | 12 | 9 | 2 | 0 |
 | [Relay Mode & Store-and-Forward](05-relay.md) | 54 | 26 | 7 | 8 | 6 | 2 | 5 |
 | [TLS, Authentication & Security Posture](06-tls-and-security.md) | 41 | 12 | 2 | 15 | 3 | 8 | 1 |
 | [Producer-Side Recording & Timing](07-producer.md) | 8 | 7 | 0 | 0 | 1 | 0 | 0 |
-| **Total** | **322** | **127** | **27** | **84** | **37** | **32** | **15** |
+| **Total** | **322** | **129** | **27** | **83** | **36** | **32** | **15** |
 
-Severity of the 180 requirements that are not `MATCH`/`NA`:
+Severity of the 178 requirements that are not `MATCH`/`NA`:
 
 | breaking | high | medium | low | informational |
 |--:|--:|--:|--:|--:|
-| 0 | 0 | 0 | 150 | 30 |
+| 0 | 0 | 0 | 148 | 30 |
 
 ## Priority findings
 
@@ -248,9 +248,9 @@ Spec: [`04-local-storage.md`](04-local-storage.md)
 | `IOLOG-020` | The `uuid` file holds exactly 36 bytes with no terminator | DIVERGENT | low | `internal/storage/session.go:1035 (and :446 for event sessio…` | Downgraded from medium: the ONLY reader of the uuid file in the whole reference tree is verify_iolog_uuid, which runs only on the restart path - and the production client never restarts (lo… |
 | `IOLOG-021` | The legacy `log` file has a fixed three-line colon-delimite… | MATCH | none | `internal/storage/session.go` | — |
 | `IOLOG-022` | `log.json` is pretty-printed with 4-space indent and wrappe… | DIVERGENT | low | `internal/storage/session.go:1113-1152` | Cosmetic. I verified the byte-level compatibility that matters: Go's output still ends in exactly "\n}\n", which is what C's store_exit_info_json lseek(fd,-3,SEEK_END) (logsrvd_local.c:348)… |
-| `IOLOG-023` | `log.json` field set and order are fixed | DIVERGENT | low | `internal/storage/session.go:983-1029,1113-1118` | sudoreplay still parses Go-written log.json. Go-only keys (server_log_id, submit_time, restarts, alerts, sub_commands) are unknown keys that eventlog_json_parse tolerates with a debug warni… |
+| `IOLOG-023` | `log.json` field set and order are fixed | DIVERGENT | low | `internal/storage/session.go:1293-1440` | sudoreplay parses Go-written log.json. Go-only keys (server_log_id, submit_time) are unknown scalars it ignores. Alerts, sub-commands and restarts go to events.jsonl: arrays of objects stop… |
 | `IOLOG-024` | The `timestamp` object holds the client's submit time in se… | MATCH | none | `internal/storage/session.go:1016-1029` | — |
-| `IOLOG-025` | `log.json` is written once at accept time and not updated d… | DIVERGENT | low | `internal/storage/session.go:1307,1331,1356` | log.json's inode and mtime churn mid-session, so neither can be used as a completion signal, and an intercept-mode session pays a full rewrite of a growing sub_commands array per sub-comman… |
+| `IOLOG-025` | `log.json` is written once at accept time and not updated d… | MATCH | none | `internal/storage/session.go:1433,2128` | — |
 | `IOLOG-026` | Exit info is appended to `log.json` by overwriting its fina… | DIVERGENT | low | `internal/storage/session.go:1673-1700,1113-1152` | Resulting JSON is semantically equivalent and still ends "\n}\n". Differences: a log.json deleted mid-session is recreated from memory (C no-ops), a zero run_time is emitted, and a signalle… |
 | `IOLOG-027` | Completion is marked by clearing the write bits on `timing` | PARTIAL | low | `internal/storage/session.go:1710` | timing is the one file whose final mode ignores configuration: file_permissions 0600 still yields 0440. Group-readable where C would be 0400. Same class as IOLOG-015 - a looser default, not… |
 | `IOLOG-028` | I/O timing records are `"%d %lld.%09d %zu\n"` | MATCH | none | `internal/storage/session.go:1209-1213` | — |
@@ -272,7 +272,7 @@ Spec: [`04-local-storage.md`](04-local-storage.md)
 | `IOLOG-044` | A completed log cannot be restarted | MATCH | none | `internal/storage/session.go:1561-1567` | — |
 | `IOLOG-045` | Uncompressed resume seeks; it does not truncate; the resume… | MATCH | none | `internal/storage/session.go (computeResumeOffsetsAt, openFo…` | — |
 | `IOLOG-046` | Compressed logs are resumed by rewriting prefixes through a… | INTENTIONAL | low | `internal/storage/session.go:1569-1572` | A sendlog- or relay-originated RestartMessage against a compressed tree gets 'Internal Server Error' and a dropped connection. Unreachable from the production client. |
-| `IOLOG-047` | Restart does not rewrite `log`/`log.json`, but does finaliz… | PARTIAL | low | `internal/storage/session.go:1600-1604,1652-1666,1673-1712` | C leaves log.json byte-identical across a restart; Go does not. 'restarts' is an unknown key that eventlog_json_parse tolerates. Restart-path only. |
+| `IOLOG-047` | Restart does not rewrite `log`/`log.json`, but does finaliz… | MATCH | none | `internal/storage/session.go:2067` | — |
 | `IOLOG-048` | An aborted session leaves its files in place, writable and… | MATCH | none | `internal/storage/session.go:1720-1765; internal/connection/…` | — |
 | `IOLOG-049` | Re-used session directories are truncated per-file, not cle… | MATCH | none | `internal/storage/session.go` | — |
 | `IOLOG-050` | Sub-commands in a session reuse the parent's `iolog_path` a… | PARTIAL | low | `internal/storage/session.go:1317-1362` | The essential property holds - no second session directory, parent's log_id reused, nothing on disk relocated. An auditor must subtract timestamps by hand to place the sub-command in the re… |
