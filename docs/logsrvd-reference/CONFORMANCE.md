@@ -10,18 +10,18 @@
 |---|--:|--:|--:|--:|--:|--:|--:|
 | [Daemon Architecture & Connection Lifecycle](01-architecture.md) | 45 | 14 | 2 | 16 | 5 | 6 | 2 |
 | [Wire Protocol & Message State Machine](02-protocol.md) | 54 | 27 | 1 | 17 | 6 | 1 | 2 |
-| [Configuration Surface & Defaults](03-configuration.md) | 69 | 17 | 16 | 10 | 8 | 13 | 5 |
+| [Configuration Surface & Defaults](03-configuration.md) | 69 | 16 | 17 | 10 | 8 | 13 | 5 |
 | [Local I/O Log Storage Format](04-local-storage.md) | 51 | 27 | 1 | 12 | 9 | 2 | 0 |
 | [Relay Mode & Store-and-Forward](05-relay.md) | 54 | 25 | 9 | 8 | 6 | 1 | 5 |
 | [TLS, Authentication & Security Posture](06-tls-and-security.md) | 41 | 12 | 2 | 15 | 3 | 8 | 1 |
 | [Producer-Side Recording & Timing](07-producer.md) | 8 | 7 | 0 | 0 | 1 | 0 | 0 |
-| **Total** | **322** | **129** | **31** | **78** | **38** | **31** | **15** |
+| **Total** | **322** | **128** | **32** | **78** | **38** | **31** | **15** |
 
-Severity of the 178 requirements that are not `MATCH`/`NA`:
+Severity of the 179 requirements that are not `MATCH`/`NA`:
 
 | breaking | high | medium | low | informational |
 |--:|--:|--:|--:|--:|
-| 0 | 0 | 0 | 143 | 35 |
+| 0 | 0 | 0 | 143 | 36 |
 
 ## Priority findings
 
@@ -210,7 +210,7 @@ Spec: [`03-configuration.md`](03-configuration.md)
 | `CONF-058` | `[eventlog] log_type` | DIVERGENT | informational | `internal/eventlog/, internal/connection/handler.go (emitEve…` | Sub-command accepts and rejects and alerts inside a session are logged, with the session's TSID and, for I/O sessions, C's @offset. The exit of a resumed session is identified from the stor… |
 | `CONF-059` | `[eventlog] log_format` | INTENTIONAL | low | `internal/eventlog/eventlog.go (SudoLine, JSONLine)` | log_format accepts sudo (the default, matching C's field order and octal control-character escaping, with COMMAND rendered as new_logline does: path, then argv[1:], quoted and blank-escaped… |
 | `CONF-060` | `[eventlog] log_exit` | MATCH | none | `internal/eventlog/eventlog.go (Logger.Log logExit gate); in…` | — |
-| `CONF-061` | `[syslog] maxlen` | MATCH | none | `internal/eventlog/sink.go (splitSyslogLine); internal/confi…` | — |
+| `CONF-061` | `[syslog] maxlen` | INTENTIONAL | informational | `internal/eventlog/sink.go (splitSyslogLine); internal/confi…` | Lines are broken at the last space that fits and messages after a record's first carry C's "(command continued)" marker. Deliberately different in two details: no character and no escape se… |
 | `CONF-062` | `[syslog] facility` and `[syslog] server_facility` | INTENTIONAL | informational | `internal/eventlog/sink.go (facilities table); internal/conf…` | facility is implemented with C's table and case-sensitive matching, defaulting to authpriv. Deliberately absent: server_facility, the separate facility for the daemon's OWN warnings. Those… |
 | `CONF-063` | `[syslog] accept_priority`, `reject_priority`, `alert_prior… | MATCH | none | `internal/eventlog/sink.go (priorities table, -1 for none);…` | — |
 | `CONF-064` | `[logfile] path` | INTENTIONAL | informational | `internal/config/config.go (LogFileConfig); internal/eventlo…` | logfile.path is implemented, opened O_WRONLY\|O_APPEND\|O_CREAT\|O_NOFOLLOW as C does and flock'd per write. Deliberately different for time_format: this takes a Go reference-time layout ra… |

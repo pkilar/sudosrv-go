@@ -110,7 +110,8 @@ local_storage:
 #  reject_priority: "alert"
 #  alert_priority: "alert"  # also reports commands the server refused to record
 #  maxlen: 960              # sudo-format lines longer than this are split, each further
-#                           # message marked "(command continued)"; json is not split
+#                           # message marked "(command continued)"; json is not split.
+#                           # Too small for the user name and marker: sent unsplit.
 #logfile:
 #  path: "/var/log/sudo.log"
 #  time_format: "Jan _2 15:04:05"   # Go layout, NOT strftime ("%h %e %T" in sudo)

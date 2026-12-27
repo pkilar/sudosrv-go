@@ -737,10 +737,10 @@
   },
   {
    "id": "CONF-061",
-   "status": "MATCH",
-   "severity": "none",
+   "status": "INTENTIONAL",
+   "severity": "informational",
    "go_source": "internal/eventlog/sink.go (splitSyslogLine); internal/config/config.go (SyslogConfig.MaxLen)",
-   "notes": "Messages after a record's first carry C's \"(command continued)\" marker."
+   "notes": "Lines are broken at the last space that fits and messages after a record's first carry C's \"(command continued)\" marker. Deliberately different in two details: no character and no escape sequence (#ooo, \\\\, \\') is divided, where C cuts at the byte; and the space at a break stays at the end of its message instead of being dropped, so the messages without their prefixes join up to the line."
   },
   {
    "id": "CONF-062",

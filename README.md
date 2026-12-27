@@ -131,9 +131,12 @@ local_storage:
 # the stored session. If they cannot be read, the line says "incomplete record".
 # Lines carry the command with its arguments. The json format also carries the
 # run and submit environments, which may hold secrets: restrict who reads it.
-# Over syslog, long sudo-format lines are split and each further message is
-# marked "(command continued)"; a json record is sent as one message, so raise
-# your syslog daemon's maximum message size to keep large ones whole.
+# Over syslog, long sudo-format lines are split between characters, after a
+# space where one fits, and each further message is marked "(command
+# continued)"; removing each message's prefix and joining them gives the line
+# (short of the space at a break if the syslog daemon trims trailing spaces).
+# A json record is sent as one message, so raise your syslog daemon's maximum
+# message size to keep large ones whole.
 # Reloading the configuration loses no event: it waits for the ones being
 # written. A syslog daemon that has stopped reading is given 10 seconds per
 # event, after which the daemon's own log reports the event as not delivered.

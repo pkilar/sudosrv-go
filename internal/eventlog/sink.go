@@ -12,6 +12,7 @@ import (
 	"sync"
 	"syscall"
 	"time"
+	"unicode/utf8"
 )
 
 // sink is a destination for formatted event lines. breakable says whether a
@@ -247,36 +248,74 @@ func syslogPrefix(submitUser string) string {
 	return fmt.Sprintf("%8s : ", submitUser)
 }
 
-// splitSyslogLine reproduces do_syslog_sudo's line breaking: the record is
-// emitted as "%8s : %s" of submituser and the line, and anything longer than
-// maxlen is broken at the last space that fits, with the remainder emitted as
-// further messages marked "(command continued)".
+// splitSyslogLine breaks a record as do_syslog_sudo does: it is emitted as
+// "%8s : %s" of submituser and the line, and anything longer than maxlen is
+// broken at the last space that fits, with the remainder emitted as further
+// messages marked "(command continued)".
 //
-// C's budget subtracts the format overhead and the user name from maxlen
-// (lib/eventlog/eventlog.c do_syslog_sudo), which is what keeps the ASSEMBLED
-// message within the limit rather than just its tail.
+// Unlike C, no character and no escape sequence is divided, and the space at a
+// break stays at the end of its message instead of being dropped, so that the
+// messages without their prefixes join up to exactly the line.
+//
+// The budget subtracts the prefix, marker included, from maxlen, which is what
+// keeps the assembled message within the limit rather than just its tail. A
+// maxlen too small to hold the prefix and the next character cannot be
+// honoured: the rest of the record is then sent as one message.
 func splitSyslogLine(submitUser, line string, maxLen int) []string {
 	prefix := syslogPrefix(submitUser)
 	var out []string
 	for len(line) > 0 {
-		budget := maxLen - len(prefix)
-		// A pathological maxlen/user combination leaves no room at all: emit
-		// the rest whole rather than loop.
-		if budget < 1 || len(line) <= budget {
-			out = append(out, prefix+line)
-			break
-		}
-		cut := strings.LastIndex(line[:budget], " ")
-		if cut <= 0 {
-			cut = budget
+		cut := len(line)
+		if budget := maxLen - len(prefix); len(line) > budget {
+			if fits := cutPoint(line, budget); fits > 0 {
+				cut = fits
+			}
 		}
 		out = append(out, prefix+line[:cut])
-		line = strings.TrimLeft(line[cut:], " ")
+		line = line[cut:]
 		if len(out) == 1 {
 			prefix += continuationMarker
 		}
 	}
 	return out
+}
+
+// cutPoint returns how many bytes of line the next message takes when it has
+// room for budget of them. It ends after a space where one fits, and otherwise
+// after the last whole unit that does. Zero means not even the first fits.
+func cutPoint(line string, budget int) int {
+	end, afterSpace := 0, 0
+	for end < len(line) {
+		size := unitLen(line[end:])
+		if end+size > budget {
+			break
+		}
+		if line[end] == ' ' {
+			afterSpace = end + size
+		}
+		end += size
+	}
+	// A leading space alone is not worth a message.
+	if afterSpace > 1 {
+		return afterSpace
+	}
+	return end
+}
+
+// unitLen is the length of what starts s and must stay in one message: a
+// character, an escaped byte ("#033") or an escaped backslash or quote.
+func unitLen(s string) int {
+	isOctal := func(c byte) bool { return c >= '0' && c <= '7' }
+	switch {
+	case len(s) >= 4 && s[0] == '#' && isOctal(s[1]) && isOctal(s[2]) && isOctal(s[3]):
+		return 4
+	// Only these two: a backslash before anything else is a literal one, and
+	// taking the next byte with it could divide the escape that byte begins.
+	case len(s) >= 2 && s[0] == '\\' && (s[1] == '\\' || s[1] == '\''):
+		return 2
+	}
+	_, size := utf8.DecodeRuneInString(s)
+	return size
 }
 
 // fileSink appends to a plain log file.

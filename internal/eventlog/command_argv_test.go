@@ -306,8 +306,7 @@ func TestSyslogSplitsAJSONRecordItCannotSendWhole(t *testing.T) {
 		message = strings.TrimPrefix(message, "   alice : ")
 		rejoined.WriteString(strings.TrimPrefix(message, "(command continued) "))
 	}
-	// The one space lost at a break, if any, is not part of the value.
-	if strings.Count(rejoined.String(), "v") < 600_000 {
-		t.Fatalf("record lost: %d message(s), %d of 600000 value bytes", len(got), strings.Count(rejoined.String(), "v"))
+	if rejoined.String() != line {
+		t.Fatalf("record altered: %d message(s) join up to %d bytes, want %d", len(got), rejoined.Len(), len(line))
 	}
 }
