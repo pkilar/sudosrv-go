@@ -1516,8 +1516,8 @@
    "id": "PROTO-052",
    "status": "PARTIAL",
    "severity": "low",
-   "go_source": "internal/protocol/infomsg.go:19-39; internal/storage/sessio…",
-   "notes": "An InfoMessage carrying an int64 list vanishes from log.json where C would record it; forward-compatibility gap only, plus a Debug-level skip where C warns \"protocol error: NULL value found…"
+   "go_source": "internal/protocol/infomsg.go; internal/storage/session.go",
+   "notes": "int64 lists (rungids, submitgids) are written to log.json and events.jsonl as arrays of numbers, except under a key sudo reads as another type, which C ignores too. The json event log still leaves them out where C includes them. A NULL value is skipped at Debug level where C warns."
   },
   {
    "id": "PROTO-053",

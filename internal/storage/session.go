@@ -1110,7 +1110,11 @@ func readLogJSONAt(root *os.Root, name string) (_ map[string]any, retErr error) 
 	defer func() { retErr = errors.Join(retErr, f.Close()) }()
 
 	logMeta := make(map[string]any)
-	if err := json.NewDecoder(f).Decode(&logMeta); err != nil {
+	decoder := json.NewDecoder(f)
+	// The resumed session writes these back: a number must not pass through a
+	// float64, which rounds anything past 2^53.
+	decoder.UseNumber()
+	if err := decoder.Decode(&logMeta); err != nil {
 		return nil, fmt.Errorf("failed to read existing log.json: %w", err)
 	}
 	return logMeta, nil
@@ -1387,6 +1391,15 @@ func (s *Session) initialize(acceptMsg *pb.AcceptMessage) (retErr error) {
 		key := info.GetKey()
 		var value string
 		switch v := info.Value.(type) {
+		case *pb.InfoMessage_Numlistval:
+			if !protocol.TakesNumberList(key) {
+				slog.Warn("InfoMessage number list not recorded: the key holds another type",
+					"log_id", s.logID, "key", eventlog.EscapeInvalidUTF8(key))
+				continue
+			}
+			list := protocol.NumberList(v.Numlistval)
+			value = fmt.Sprint(list)
+			s.logMeta[key] = list
 		case *pb.InfoMessage_Strval:
 			value = v.Strval
 			s.logMeta[key] = v.Strval
@@ -1754,8 +1767,8 @@ func (s *Session) handleSubCommandReject(rejectMsg *pb.RejectMessage) (*pb.Serve
 }
 
 // OpeningAccept returns what the AcceptMessage that opened the session said,
-// as far as log.json keeps it: the string and list info values and the submit
-// time. A resumed session's accept arrived on an earlier connection, and this
+// as far as it identifies anything and log.json keeps it: the string and string
+// list info values and the submit time. A resumed session's accept arrived on an earlier connection, and this
 // is what its later events are identified by. The accept is returned with an
 // error when it is only partly readable.
 func (s *Session) OpeningAccept() (*pb.AcceptMessage, error) {
@@ -1774,6 +1787,9 @@ func (s *Session) OpeningAccept() (*pb.AcceptMessage, error) {
 				if text, ok := item.(string); ok {
 					list = append(list, text)
 				}
+			}
+			if len(list) < len(v) {
+				continue // a list of numbers identifies nothing
 			}
 			info.Value = &pb.InfoMessage_Strlistval{Strlistval: &pb.InfoMessage_StringList{Strings: list}}
 		default:

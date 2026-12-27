@@ -581,6 +581,15 @@ Anything that read the `alerts`, `sub_commands` or `restarts` keys of
 releases keep those keys as they are, including after a restart, and
 `sudoreplay` still cannot read them.
 
+### Lists in Session Records
+
+The lists a client sends about a command are written to `log.json` and
+`events.jsonl` as JSON arrays, the number lists `rungids` and `submitgids`
+included. A list of numbers under a key `sudoreplay` reads as something else,
+such as `command` or `runuid`, is left out with a warning in the daemon's log,
+since it would stop `sudoreplay` from reading the session. The `json` event log
+does not carry the number lists.
+
 ### Strings That Are Not UTF-8
 
 User names, commands, arguments, paths, environment entries and reasons are
