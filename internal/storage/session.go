@@ -1712,6 +1712,47 @@ func (s *Session) handleSubCommandReject(rejectMsg *pb.RejectMessage) (*pb.Serve
 	return nil, nil // No response for sub-command rejects
 }
 
+// OpeningAccept returns what the AcceptMessage that opened the session said,
+// as far as log.json keeps it: the string and list info values and the submit
+// time. A resumed session's accept arrived on an earlier connection, and this
+// is what its later events are identified by. The accept is returned with an
+// error when it is only partly readable.
+func (s *Session) OpeningAccept() (*pb.AcceptMessage, error) {
+	s.fileMux.Lock()
+	defer s.fileMux.Unlock()
+
+	accept := &pb.AcceptMessage{ExpectIobufs: true}
+	for key, value := range s.logMeta {
+		info := &pb.InfoMessage{Key: key}
+		switch v := value.(type) {
+		case string:
+			info.Value = &pb.InfoMessage_Strval{Strval: v}
+		case []any: // a list, as decoded from log.json
+			list := make([]string, 0, len(v))
+			for _, item := range v {
+				if text, ok := item.(string); ok {
+					list = append(list, text)
+				}
+			}
+			info.Value = &pb.InfoMessage_Strlistval{Strlistval: &pb.InfoMessage_StringList{Strings: list}}
+		default:
+			continue // numbers and objects identify nothing
+		}
+		accept.InfoMsgs = append(accept.InfoMsgs, info)
+	}
+
+	submitted, ok := s.logMeta["submit_time"].(string)
+	if !ok {
+		return accept, errors.New("log.json holds no submit_time")
+	}
+	at, err := time.Parse(time.RFC3339Nano, submitted)
+	if err != nil {
+		return accept, fmt.Errorf("log.json submit_time: %w", err)
+	}
+	accept.SubmitTime = &pb.TimeSpec{TvSec: at.Unix(), TvNsec: int32(at.Nanosecond())}
+	return accept, nil
+}
+
 // DecodeLogID decodes a log ID back into the UUID and relative path components.
 // The log ID format is: base64(16-byte UUID + relative_path).
 func DecodeLogID(logID string) (uuid.UUID, string, error) {

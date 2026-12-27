@@ -103,6 +103,28 @@ func checkResumable(journal io.Reader, resumePoint *pb.TimeSpec) (int64, error) 
 }
 
 // truncatable is the part of *os.File dropTornTail uses.
+// OpeningAccept returns the AcceptMessage at the head of the session's
+// journal. A resumed session's accept arrived on an earlier connection, and
+// this is what its later events are identified by.
+func (s *Session) OpeningAccept() (*pb.AcceptMessage, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	f, err := os.Open(s.cacheFileName)
+	if err != nil {
+		return nil, fmt.Errorf("open cached session: %w", err)
+	}
+	defer func() { _ = f.Close() }() // opened only to read
+	msg, err := readProtoMessage(bufio.NewReader(f))
+	if err != nil {
+		return nil, fmt.Errorf("read cached session: %w", err)
+	}
+	accept := msg.GetAcceptMsg()
+	if accept == nil {
+		return nil, errors.New("cached session does not begin with an AcceptMessage")
+	}
+	return accept, nil
+}
+
 type truncatable interface {
 	Name() string
 	Stat() (os.FileInfo, error)

@@ -124,8 +124,8 @@ local_storage:
 # sudo's event log: one audit line per command. Defaults to syslog/authpriv,
 # as sudo_logsrvd does. Set log_type: "none" to turn it off.
 # Sub-command accepts, rejects and alerts inside a session are logged too.
-# The exit of a resumed (restarted) session records the session ID and the
-# outcome, but no user or command.
+# After a restart the exit is logged with the user, host and command, taken from
+# the stored session. If they cannot be read, the line says "incomplete record".
 # Lines carry the command with its arguments. The json format also carries the
 # run and submit environments, which may hold secrets: restrict who reads it.
 # Over syslog, long sudo-format lines are split and each further message is

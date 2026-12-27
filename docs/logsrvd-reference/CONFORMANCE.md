@@ -10,18 +10,18 @@
 |---|--:|--:|--:|--:|--:|--:|--:|
 | [Daemon Architecture & Connection Lifecycle](01-architecture.md) | 45 | 14 | 2 | 16 | 5 | 6 | 2 |
 | [Wire Protocol & Message State Machine](02-protocol.md) | 54 | 27 | 1 | 17 | 6 | 1 | 2 |
-| [Configuration Surface & Defaults](03-configuration.md) | 69 | 18 | 15 | 11 | 7 | 13 | 5 |
+| [Configuration Surface & Defaults](03-configuration.md) | 69 | 18 | 15 | 10 | 8 | 13 | 5 |
 | [Local I/O Log Storage Format](04-local-storage.md) | 51 | 27 | 1 | 12 | 9 | 2 | 0 |
 | [Relay Mode & Store-and-Forward](05-relay.md) | 54 | 25 | 9 | 8 | 6 | 1 | 5 |
 | [TLS, Authentication & Security Posture](06-tls-and-security.md) | 41 | 12 | 2 | 15 | 3 | 8 | 1 |
 | [Producer-Side Recording & Timing](07-producer.md) | 8 | 7 | 0 | 0 | 1 | 0 | 0 |
-| **Total** | **322** | **130** | **30** | **79** | **37** | **31** | **15** |
+| **Total** | **322** | **130** | **30** | **78** | **38** | **31** | **15** |
 
 Severity of the 177 requirements that are not `MATCH`/`NA`:
 
 | breaking | high | medium | low | informational |
 |--:|--:|--:|--:|--:|
-| 0 | 0 | 0 | 143 | 34 |
+| 0 | 0 | 0 | 142 | 35 |
 
 ## Priority findings
 
@@ -207,7 +207,7 @@ Spec: [`03-configuration.md`](03-configuration.md)
 | `CONF-055` | `[iolog] iolog_mode` and the derived directory mode | MATCH | none | `internal/config/config.go (DeriveIologModes, EffectiveFileM…` | — |
 | `CONF-056` | `[iolog] log_passwords` | MATCH | none | `internal/config/config.go:174; internal/storage/session.go:…` | — |
 | `CONF-057` | `[iolog] passprompt_regex` | INTENTIONAL | informational | `internal/config/config.go (ValidatePassPromptRegex), intern…` | Configurable now, with C's semantics: the first configured pattern replaces the default set rather than adding to it, patterns over 1024 bytes are rejected, and any compile failure aborts t… |
-| `CONF-058` | `[eventlog] log_type` | PARTIAL | low | `internal/eventlog/, internal/connection/handler.go (emitEve…` | Sub-command accepts and rejects and alerts inside a session are logged, with the session's TSID and, for I/O sessions, C's @offset. Unlike C, an in-session alert carries the TSID. The exit… |
+| `CONF-058` | `[eventlog] log_type` | DIVERGENT | informational | `internal/eventlog/, internal/connection/handler.go (emitEve…` | Sub-command accepts and rejects and alerts inside a session are logged, with the session's TSID and, for I/O sessions, C's @offset. The exit of a resumed session is identified from the stor… |
 | `CONF-059` | `[eventlog] log_format` | INTENTIONAL | low | `internal/eventlog/eventlog.go (SudoLine, JSONLine)` | log_format accepts sudo (the default, matching C's field order and octal control-character escaping, with COMMAND rendered as new_logline does: path, then argv[1:], quoted and blank-escaped… |
 | `CONF-060` | `[eventlog] log_exit` | MATCH | none | `internal/eventlog/eventlog.go (Logger.Log logExit gate); in…` | — |
 | `CONF-061` | `[syslog] maxlen` | MATCH | none | `internal/eventlog/sink.go (splitSyslogLine); internal/confi…` | — |

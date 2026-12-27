@@ -637,10 +637,38 @@ func (h *Handler) emitSubCommandEvent(t eventlog.EventType, msgs []*pb.InfoMessa
 	eventlog.Global.Log(e)
 }
 
+// resumedSession is a session that can say what the accept that opened it
+// carried.
+type resumedSession interface {
+	OpeningAccept() (*pb.AcceptMessage, error)
+}
+
+// incompleteEventReason marks an event written without the identity of the
+// command, so that it cannot pass for the record of an anonymous one.
+const incompleteEventReason = "incomplete record: the session's accept could not be read"
+
+// recallAccept restores, on the connection that resumes a session, what its
+// events are identified and placed by.
+func (h *Handler) recallAccept() {
+	var accept *pb.AcceptMessage
+	err := errors.New("session keeps no record of its accept")
+	if s, ok := h.session.(resumedSession); ok {
+		accept, err = s.OpeningAccept()
+	}
+	h.acceptInfo = newEventInfo(accept.GetInfoMsgs())
+	h.ioStart = accept.GetSubmitTime()
+	if err == nil && !h.acceptInfo.identifies() {
+		err = errors.New("the stored accept does not name the user, host and command")
+	}
+	if err != nil {
+		h.acceptInfo.incomplete = true
+		slog.Warn("Events of this resumed session will be incomplete", "log_id", h.logID, "error", err)
+	}
+}
+
 // emitExitEvent records a command's completion. The ExitMessage identifies
 // nothing by itself, so the command is recovered from the accept that opened
-// this connection. A resumed session's accept arrived on an earlier one: its
-// record carries the log ID and the outcome alone.
+// the session.
 func (h *Handler) emitExitEvent(exitMsg *pb.ExitMessage) {
 	info := h.acceptInfo
 	if info == nil {
@@ -648,6 +676,9 @@ func (h *Handler) emitExitEvent(exitMsg *pb.ExitMessage) {
 	}
 	e := info.event(eventlog.Exit)
 	e.TSID = h.logID
+	if info.incomplete {
+		e.Reason = incompleteEventReason
+	}
 	e.ExitValue = fmt.Sprintf("%d", exitMsg.GetExitValue())
 	e.Signal = exitMsg.GetSignal()
 	eventlog.Global.Log(e)
@@ -955,6 +986,7 @@ func (h *Handler) handleRestart(restartMsg *pb.RestartMessage) (*pb.ServerMessag
 		}
 		h.session = session
 		h.logID = restartMsg.GetLogId()
+		h.recallAccept()
 		h.registerRestartSession(restartMsg, "local")
 		metrics.Global.IncrementSessions()
 		metrics.Global.IncrementLocalSessions()
@@ -973,6 +1005,7 @@ func (h *Handler) handleRestart(restartMsg *pb.RestartMessage) (*pb.ServerMessag
 		}
 		h.session = session
 		h.logID = restartMsg.GetLogId()
+		h.recallAccept()
 		h.registerRestartSession(restartMsg, "relay")
 		metrics.Global.IncrementSessions()
 		metrics.Global.IncrementRelaySessions()

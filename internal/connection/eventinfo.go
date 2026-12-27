@@ -13,6 +13,9 @@ import (
 type eventInfo struct {
 	strings map[string]string
 	lists   map[string][]string
+	// incomplete is set when a resumed session's accept could not be read in
+	// full.
+	incomplete bool
 }
 
 // newEventInfo reads an info list as C's evlog_new does: an entry of the wrong
@@ -30,6 +33,16 @@ func newEventInfo(msgs []*pb.InfoMessage) *eventInfo {
 		}
 	}
 	return info
+}
+
+// identifies reports whether the fields name who ran what, and where.
+func (i *eventInfo) identifies() bool {
+	for _, key := range []string{"submituser", "submithost", "runuser", "command"} {
+		if i.strings[key] == "" {
+			return false
+		}
+	}
+	return true
 }
 
 // event builds the record of type t that these fields describe.

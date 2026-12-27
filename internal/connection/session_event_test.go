@@ -294,8 +294,8 @@ func TestInvalidSubCommandIsLoggedOnlyAsRefused(t *testing.T) {
 	}
 }
 
-// TestExitAfterRestartIsLogged: the accept arrived on an earlier connection, so
-// the record carries the session ID and the outcome.
+// TestExitAfterRestartIsLogged: the accept arrived on an earlier connection and
+// the record still names its command.
 func TestExitAfterRestartIsLogged(t *testing.T) {
 	bothModes(t, func(t *testing.T, cfg *config.Config) {
 		first := startHandler(t, cfg, nil)
@@ -321,11 +321,13 @@ func TestExitAfterRestartIsLogged(t *testing.T) {
 		if len(events) != 2 {
 			t.Fatalf("got events %+v, want a sub-command accept and an exit", events)
 		}
-		if e := events[0]; e.Event != "accept" || e.Command != "/bin/sub" || e.TSID != logID || e.IologOffset != nil {
-			t.Errorf("sub-command after restart = %+v", e)
+		if e := events[0]; e.Event != "accept" || e.Command != "/bin/sub" || e.TSID != logID ||
+			e.IologOffset == nil || e.IologOffset.Seconds != 3 {
+			t.Errorf("sub-command after restart = %+v, want offset 3s", e)
 		}
-		if e := events[1]; e.Event != "exit" || e.ExitValue != "9" || e.TSID != logID {
-			t.Errorf("exit after restart = %+v, want exit_value 9 with TSID %s", e, logID)
+		if e := events[1]; e.Event != "exit" || e.ExitValue != "9" || e.TSID != logID ||
+			e.Command != "/bin/bash" || e.SubmitUser == "" || e.Reason != "" {
+			t.Errorf("exit after restart = %+v, want exit_value 9 of /bin/bash with TSID %s", e, logID)
 		}
 	})
 }
