@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"runtime/debug"
 	"sudosrv/internal/api"
 	"sudosrv/internal/config"
 	"sudosrv/internal/connection"
@@ -291,11 +292,39 @@ func (s *Server) acceptLoop(listener net.Listener) {
 				}
 				metrics.Global.DecrementActiveConnections()
 			}()
+			// Deferred after the accounting above so it runs first, once the
+			// handler's own deferred cleanup has unwound.
+			defer recoverConnection(conn)
 			slog.Debug("Starting connection handler", "remote_addr", conn.RemoteAddr())
 			handler := connection.NewHandlerWithContext(s.ctx, conn, s.config.Load(), s.registry)
 			handler.Handle()
 			slog.Debug("Connection handler finished", "remote_addr", conn.RemoteAddr())
 		})
+	}
+}
+
+// recoverConnection contains a panic raised while serving one connection, so
+// that it cannot take down the daemon and every other in-flight session with
+// it. It logs the panic with its stack, counts it and closes that connection.
+// It must be deferred directly, or recover returns nil.
+func recoverConnection(conn net.Conn) {
+	r := recover()
+	if r == nil {
+		return
+	}
+	metrics.Global.IncrementConnectionPanics()
+	slog.Error("Recovered from panic in connection handler; closing the connection",
+		"panic", r,
+		"remote_addr", conn.RemoteAddr(),
+		"connection_panics", metrics.Global.GetConnectionPanics(),
+		"stack", string(debug.Stack()))
+	// Bound the close: a TLS peer that stopped reading must not be able to hold
+	// it on the closing alert.
+	if err := conn.SetDeadline(time.Now().Add(time.Second)); err != nil {
+		slog.Debug("Failed to set close deadline after panic", "error", err, "remote_addr", conn.RemoteAddr())
+	}
+	if err := conn.Close(); err != nil && !errors.Is(err, net.ErrClosed) {
+		slog.Warn("Failed to close connection after panic", "error", err, "remote_addr", conn.RemoteAddr())
 	}
 }
 
@@ -518,6 +547,7 @@ func (s *Server) logMetricsPeriodically() {
 				"relay_sessions", metrics.Global.GetRelaySessions(),
 				"messages_processed", metrics.Global.GetMessagesProcessed(),
 				"message_errors", metrics.Global.GetMessageErrors(),
+				"connection_panics", metrics.Global.GetConnectionPanics(),
 			)
 		}
 	}

@@ -144,11 +144,13 @@ func NewHandlerWithContext(ctx context.Context, conn net.Conn, cfg *config.Confi
 	}
 
 	// Initialize factories to point to the real session creation functions.
+	// Each passes its result through asSessionHandler: a constructor's nil
+	// pointer must never reach a SessionHandler.
 	h.sessionFactories.newLocalStorageSession = func(sessionUUID uuid.UUID, acceptMsg *pb.AcceptMessage, localCfg *config.LocalStorageConfig) (SessionHandler, error) {
-		return storage.NewSession(sessionUUID, acceptMsg, localCfg)
+		return asSessionHandler(storage.NewSession(sessionUUID, acceptMsg, localCfg))
 	}
 	h.sessionFactories.newLocalEventSession = func(sessionUUID uuid.UUID, acceptMsg *pb.AcceptMessage, localCfg *config.LocalStorageConfig) (SessionHandler, error) {
-		return storage.NewEventSession(sessionUUID, acceptMsg, localCfg)
+		return asSessionHandler(storage.NewEventSession(sessionUUID, acceptMsg, localCfg))
 	}
 	h.sessionFactories.newRelaySession = func(sessionUUID uuid.UUID, acceptMsg *pb.AcceptMessage, relayCfg *config.RelayConfig) (SessionHandler, error) {
 		// onDone is invoked from the relay's background runner goroutine
@@ -165,10 +167,10 @@ func NewHandlerWithContext(ctx context.Context, conn net.Conn, cfg *config.Confi
 			h.registry.Deregister(sid)
 			metrics.Global.DecrementActiveSessions()
 		}
-		return relay.NewSession(h.ctx, sessionUUID, acceptMsg, relayCfg, onDone)
+		return asSessionHandler(relay.NewSession(h.ctx, sessionUUID, acceptMsg, relayCfg, onDone))
 	}
 	h.sessionFactories.newLocalRestartSession = func(restartMsg *pb.RestartMessage, localCfg *config.LocalStorageConfig) (SessionHandler, error) {
-		return storage.NewRestartSession(restartMsg, localCfg)
+		return asSessionHandler(storage.NewRestartSession(restartMsg, localCfg))
 	}
 	h.sessionFactories.newRelayRestartSession = func(restartMsg *pb.RestartMessage, relayCfg *config.RelayConfig) (SessionHandler, error) {
 		// Like newRelaySession, the relay restart session self-deregisters when
@@ -181,9 +183,20 @@ func NewHandlerWithContext(ctx context.Context, conn net.Conn, cfg *config.Confi
 			}
 			metrics.Global.DecrementActiveSessions()
 		}
-		return relay.NewRestartSession(h.ctx, restartMsg, relayCfg, onDone)
+		return asSessionHandler(relay.NewRestartSession(h.ctx, restartMsg, relayCfg, onDone))
 	}
 	return h
+}
+
+// asSessionHandler converts a session constructor's result to the interface.
+// Returning the constructor's values directly would box a nil *storage.Session
+// or *relay.Session into a non-nil SessionHandler on failure, which passes every
+// `h.session != nil` check and panics on first use.
+func asSessionHandler[S SessionHandler](session S, err error) (SessionHandler, error) {
+	if err != nil {
+		return nil, err
+	}
+	return session, nil
 }
 
 // Handle runs the message processing loop for the connection.
@@ -1010,7 +1023,6 @@ func (h *Handler) handleAccept(acceptMsg *pb.AcceptMessage) (*pb.ServerMessage, 
 	// Retained so the ExitMessage, which carries no identifying fields of its
 	// own, can be logged against the command it belongs to.
 	h.acceptInfo = infoMap
-	var err error
 
 	if !acceptMsg.ExpectIobufs {
 		resp, evErr := h.handleEventOnlyAccept(sessionUUID, acceptMsg)
@@ -1023,10 +1035,11 @@ func (h *Handler) handleAccept(acceptMsg *pb.AcceptMessage) (*pb.ServerMessage, 
 	// Initialize the correct session handler based on server mode
 	switch h.config.Server.Mode {
 	case "local":
-		h.session, err = h.sessionFactories.newLocalStorageSession(sessionUUID, acceptMsg, &h.config.LocalStorage)
+		session, err := h.sessionFactories.newLocalStorageSession(sessionUUID, acceptMsg, &h.config.LocalStorage)
 		if err != nil {
 			return nil, fmt.Errorf("failed to create local storage session: %w", err)
 		}
+		h.session = session
 		h.refreshLogIDFromSession()
 		h.registerSession(sessionUUID, "local", acceptMsg)
 		metrics.Global.IncrementSessions()
@@ -1035,7 +1048,7 @@ func (h *Handler) handleAccept(acceptMsg *pb.AcceptMessage) (*pb.ServerMessage, 
 			"total_sessions", metrics.Global.GetTotalSessions(), "local_sessions", metrics.Global.GetLocalSessions())
 
 	case "relay":
-		h.session, err = h.sessionFactories.newRelaySession(sessionUUID, acceptMsg, &h.config.Relay)
+		session, err := h.sessionFactories.newRelaySession(sessionUUID, acceptMsg, &h.config.Relay)
 		if err != nil {
 			// A fail-closed refusal is a policy outcome, not a server fault, so
 			// tell the client specifically why its command is being denied
@@ -1050,6 +1063,7 @@ func (h *Handler) handleAccept(acceptMsg *pb.AcceptMessage) (*pb.ServerMessage, 
 			}
 			return nil, fmt.Errorf("failed to create relay session: %w", err)
 		}
+		h.session = session
 		h.refreshLogIDFromSession()
 		h.registerSession(sessionUUID, "relay", acceptMsg)
 		metrics.Global.IncrementSessions()
@@ -1075,13 +1089,13 @@ func (h *Handler) handleAccept(acceptMsg *pb.AcceptMessage) (*pb.ServerMessage, 
 func (h *Handler) handleEventOnlyAccept(sessionUUID uuid.UUID, acceptMsg *pb.AcceptMessage) (*pb.ServerMessage, error) {
 	slog.Info("Handling event-only log (no I/O buffers expected)", "remote_addr", h.conn.RemoteAddr())
 
-	var err error
 	switch h.config.Server.Mode {
 	case "local":
-		h.session, err = h.sessionFactories.newLocalEventSession(sessionUUID, acceptMsg, &h.config.LocalStorage)
+		session, err := h.sessionFactories.newLocalEventSession(sessionUUID, acceptMsg, &h.config.LocalStorage)
 		if err != nil {
 			return nil, fmt.Errorf("failed to create local event-only session: %w", err)
 		}
+		h.session = session
 		h.refreshLogIDFromSession()
 		h.registerSession(sessionUUID, "local", acceptMsg)
 		metrics.Global.IncrementSessions()
@@ -1089,7 +1103,7 @@ func (h *Handler) handleEventOnlyAccept(sessionUUID uuid.UUID, acceptMsg *pb.Acc
 		slog.Info("Started local event-only session", "log_id", h.logID,
 			"total_sessions", metrics.Global.GetTotalSessions(), "local_sessions", metrics.Global.GetLocalSessions())
 	case "relay":
-		h.session, err = h.sessionFactories.newRelaySession(sessionUUID, acceptMsg, &h.config.Relay)
+		session, err := h.sessionFactories.newRelaySession(sessionUUID, acceptMsg, &h.config.Relay)
 		if err != nil {
 			// Same fail-closed refusal as the I/O path in handleAccept: an
 			// event-only session is still a privileged command, so tell the
@@ -1104,6 +1118,7 @@ func (h *Handler) handleEventOnlyAccept(sessionUUID uuid.UUID, acceptMsg *pb.Acc
 			}
 			return nil, fmt.Errorf("failed to create relay event-only session: %w", err)
 		}
+		h.session = session
 		h.refreshLogIDFromSession()
 		h.registerSession(sessionUUID, "relay", acceptMsg)
 		metrics.Global.IncrementSessions()

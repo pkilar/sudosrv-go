@@ -77,6 +77,10 @@ make run CONFIG=/etc/sudosrv/config.yaml
 
 **Exit codes**: `0` success, `1` general failure, `2` configuration error, `3` server error
 
+A panic while serving a client drops only that connection; the server keeps running. It is logged at ERROR
+with its stack and the peer address, and counted as `connection_panics` in the periodic "Server metrics"
+line. Any non-zero count is a bug worth reporting.
+
 ## Configuration
 
 Example `config.yaml`:
