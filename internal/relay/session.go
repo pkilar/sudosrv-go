@@ -58,6 +58,10 @@ const (
 	// rather than retried so a session that cannot complete does not replay
 	// itself upstream on every restart. Conformance: RELAY-042.
 	IncompleteSuffix = ".incomplete"
+	// FailedSuffix marks the journal of an unfinished session on which a write
+	// or sync failed here. What it holds may not all be on disk, so it is
+	// neither resumed nor delivered, only kept.
+	FailedSuffix = ".failed"
 	// commitPointInterval matches C sudo_logsrvd's ACK_FREQUENCY (10 seconds).
 	commitPointInterval = 10 * time.Second
 )
@@ -269,9 +273,10 @@ func NewSession(ctx context.Context, sessionUUID uuid.UUID, acceptMsg *pb.Accept
 //
 // The restart is refused while anything owns the journal (the original session,
 // a flush, orphan recovery, or another daemon), when there is no journal (it was
-// delivered or parked, or the log_id is unknown; one is never created), when the
-// journal is event-only or already holds the ExitMessage, and when resume_point
-// is malformed or beyond the elapsed time the journal holds.
+// delivered or parked, or the log_id is unknown; one is never created), when a
+// write or sync of the journal has failed, when the journal is event-only or
+// already holds the ExitMessage, and when resume_point is malformed or beyond
+// the elapsed time the journal holds.
 //
 // A record torn by a crash at the end of the journal is cut off before anything
 // is appended, and the client's resume_point decides what it sends again.
@@ -295,6 +300,13 @@ func NewRestartSession(ctx context.Context, restartMsg *pb.RestartMessage, cfg *
 
 	cacheFileName := filepath.Join(cfg.RelayCacheDirectory, fmt.Sprintf("%s.log", sessionUUID.String()))
 	claim, err := claimJournal(cacheFileName, 0)
+	// Asked after the claim: an owner marks a journal before it gives it up.
+	if journalHasFailed(cacheFileName) {
+		if err == nil {
+			claim.release()
+		}
+		return nil, fmt.Errorf("relay restart: log_id %s: %w", restartMsg.GetLogId(), errJournalFailed)
+	}
 	if errors.Is(err, fs.ErrNotExist) {
 		return nil, fmt.Errorf("relay restart: no cached session for log_id %s (cannot resume): %w", restartMsg.GetLogId(), err)
 	}

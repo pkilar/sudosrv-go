@@ -66,6 +66,7 @@ func logrotateCoversCache(pattern, dir string) (string, bool) {
 		uuid + ".log" + DeliveredSuffix,
 		uuid + ".log" + RejectedSuffix,
 		uuid + ".log" + IncompleteSuffix,
+		uuid + ".log" + FailedSuffix,
 	} {
 		full := filepath.Join(dir, name)
 		if ok, err := filepath.Match(pattern, full); err == nil && ok {

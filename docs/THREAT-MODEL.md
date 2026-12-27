@@ -212,7 +212,7 @@ later change in this series closes the rest, or the row says what remains.
 
 | ID | STRIDE | Threat | Actor | Sev | Status | Where |
 |---|---|---|---|---|---|---|
-| RLY-1 | R,T | `commit_point` (including the final one) is returned as soon as a message is queued in memory; a journal write failure does not latch, so later messages are still acknowledged; nothing is fsynced before any commit | A8 | **Critical** | Partly fixed | `internal/relay/session.go:403-459, 620-661` |
+| RLY-1 | R,T | `commit_point` (including the final one) is returned as soon as a message is queued in memory; a journal write failure does not latch, so later messages are still acknowledged; nothing is fsynced before any commit | A8 | **Critical** | Fixed | `internal/relay/session.go:403-459, 620-661` |
 | RLY-2 | R | Shutdown cancels the journal writer without draining: up to 1000 acknowledged messages (possibly the `ExitMessage`) are dropped, and the process does not wait for writers | A8 | **High** | Fixed | `relay/session.go:439-458`; `server.go:360-377` |
 | RLY-3 | T,R | `RestartMessage` opens a second writer on a live or flushing journal (only `os.Stat`, then an `O_APPEND` open with `O_CREATE`): one session retires the file while the other keeps writing to the unlinked inode | holder of `log_id` | **High** | Partly fixed | `relay/session.go:259-298, 406` |
 | RLY-4 | R | The relay neither journals nor forwards `RejectMessage` or a pre-session `AlertMessage`: the central server never learns of denied commands | none | **High** | Open · PoC | `handler.go:507-519, 819-822` |

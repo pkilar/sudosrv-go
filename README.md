@@ -342,6 +342,7 @@ journal
 - still has an owner: the old connection, which the server keeps until it
   notices it is gone, a flush in progress, or another daemon;
 - does not exist (it was delivered or parked, or the `log_id` is unknown);
+- has had a failed write or fsync;
 - is event-only, so there was never I/O to resume;
 - already holds the `ExitMessage`, or cannot be parsed;
 - is asked to resume at a `resume_point` that is missing, malformed, or beyond
@@ -357,6 +358,11 @@ that cannot get that far is renamed and kept, and nothing retries or removes it:
 - `*.log.incomplete`: an I/O session with no `ExitMessage`, or a journal ending
   in a torn record. The whole records in it were sent upstream.
 - `*.log.rejected`: the upstream answered with an error or abort.
+- `*.log.failed`: a write or fsync of the journal of an unfinished session
+  failed on the relay (a full or failing disk). Acknowledged records may not be
+  on disk, so the session cannot be resumed and nothing of it is sent upstream.
+  If even the rename fails, an `ERROR` says so: restarts are refused until the
+  daemon is restarted, and repair the disk before restarting it.
 
 The upstream acknowledges nothing for an event-only session (one with I/O
 logging off). After sending one the relay half-closes the connection and waits

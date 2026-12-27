@@ -91,10 +91,18 @@ func checkResumable(journal io.Reader, resumePoint *pb.TimeSpec) (int64, error) 
 	return end, nil
 }
 
+// truncatable is the part of *os.File dropTornTail uses.
+type truncatable interface {
+	Name() string
+	Stat() (os.FileInfo, error)
+	Truncate(size int64) error
+	Sync() error
+}
+
 // dropTornTail cuts a journal back to end, the length of its whole records.
 // Anything appended behind a torn record would be read as that record's
 // payload, so the journal could never be parsed or delivered again.
-func dropTornTail(journal *os.File, end int64, logID string) error {
+func dropTornTail(journal truncatable, end int64, logID string) error {
 	info, err := journal.Stat()
 	if err != nil {
 		return fmt.Errorf("stat cached session: %w", err)
@@ -106,7 +114,9 @@ func dropTornTail(journal *os.File, end int64, logID string) error {
 		return fmt.Errorf("drop torn record from cached session: %w", err)
 	}
 	if err := journal.Sync(); err != nil {
-		return fmt.Errorf("fsync truncated cached session: %w", err)
+		err = fmt.Errorf("fsync truncated cached session: %w", err)
+		markJournalFailed(journal.Name(), false, err)
+		return err
 	}
 	slog.Warn("Dropped a torn record from the end of a relay journal",
 		"log_id", logID, "file", journal.Name(), "bytes_dropped", info.Size()-end)

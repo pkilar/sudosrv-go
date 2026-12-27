@@ -39,7 +39,7 @@ type journalClaim struct {
 // does not exist yields fs.ErrNotExist. A journal with an owner yields
 // errJournalInUse. It never blocks.
 func claimJournal(path string, flag int) (*journalClaim, error) {
-	key := strings.TrimSuffix(filepath.Clean(path), FlushingSuffix)
+	key := journalKey(path)
 	if _, owned := ownedJournals.LoadOrStore(key, struct{}{}); owned {
 		return nil, fmt.Errorf("%w: %s", errJournalInUse, path)
 	}
@@ -60,6 +60,12 @@ func claimJournal(path string, flag int) (*journalClaim, error) {
 		ownedJournals.Delete(c.key)
 	})
 	return c, nil
+}
+
+// journalKey identifies a journal within this process: its path without
+// FlushingSuffix.
+func journalKey(path string) string {
+	return strings.TrimSuffix(filepath.Clean(path), FlushingSuffix)
 }
 
 func lockJournal(path string, flag int) (*os.File, error) {

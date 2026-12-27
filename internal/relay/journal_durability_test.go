@@ -239,7 +239,7 @@ func TestRelayNoCommitPointAfterJournalFailure(t *testing.T) {
 
 				var size int64
 				if !fault.closeFile {
-					size = fileSize(t, s.cacheFileName)
+					size = fileSize(t, journalOnDisk(s))
 				}
 				later := append(everyKind(), ioAccept())
 				for _, msg := range later {
@@ -251,11 +251,11 @@ func TestRelayNoCommitPointAfterJournalFailure(t *testing.T) {
 				if fault.closeFile {
 					return
 				}
-				if got := fileSize(t, s.cacheFileName); got != size {
+				if got := fileSize(t, journalOnDisk(s)); got != size {
 					t.Errorf("journal grew from %d to %d bytes after the failure", size, got)
 				}
 				if !fault.torn {
-					got := wholeRecords(t, s.cacheFileName)
+					got := wholeRecords(t, journalOnDisk(s))
 					if len(got) < 2 || got[1].GetAlertMsg().GetReason() != "before" {
 						t.Errorf("record acknowledged before the failure is missing: %v", got)
 					}

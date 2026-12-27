@@ -30,11 +30,14 @@ type journalFile interface {
 // The first append or sync failure is latched in err and returned by every
 // later append and sync, so nothing can be stored after a hole in the record or
 // reported durable after a failed fsync (which the kernel reports only once).
+// A failed write, sync or close also marks the file itself, so the failure
+// outlives this object; see markJournalFailed.
 type journal struct {
 	file      journalFile // nil once closed
 	path      string
 	size      int64 // length of the file up to the end of its last whole record
 	dirSynced bool  // the directory entry has been made durable
+	complete  bool  // the ExitMessage has been appended
 	err       error // first failure
 	closeErr  error // result of the first close
 }
@@ -73,16 +76,28 @@ func (j *journal) append(msg *pb.ClientMessage) error {
 		err = io.ErrShortWrite
 	}
 	if err != nil {
-		j.err = fmt.Errorf("append to relay journal %s: %w", j.path, err)
+		err = fmt.Errorf("append to relay journal %s: %w", j.path, err)
 		// Cut a partial record off again, so the file still ends on a record
 		// boundary. The error stays latched whether or not this works.
 		if truncErr := j.file.Truncate(j.size); truncErr != nil {
-			j.err = errors.Join(j.err, fmt.Errorf("truncate partial record: %w", truncErr))
+			err = errors.Join(err, fmt.Errorf("truncate partial record: %w", truncErr))
 		}
-		return j.err
+		return j.fail(err)
 	}
 	j.size += int64(n)
+	j.complete = j.complete || isExitMessage(msg)
 	return nil
+}
+
+// fail latches err, the failure of a write, sync or close, and marks the
+// journal before the caller can report it. A journal without a single whole
+// record belongs to a session that was never admitted and is left to discard.
+func (j *journal) fail(err error) error {
+	j.err = err
+	if j.size > 0 {
+		markJournalFailed(j.path, j.complete, err)
+	}
+	return err
 }
 
 // sync makes every appended record durable: the file contents and, the first
@@ -95,13 +110,11 @@ func (j *journal) sync() error {
 		return errJournalClosed
 	}
 	if err := j.file.Sync(); err != nil {
-		j.err = fmt.Errorf("fsync relay journal %s: %w", j.path, err)
-		return j.err
+		return j.fail(fmt.Errorf("fsync relay journal %s: %w", j.path, err))
 	}
 	if !j.dirSynced {
 		if err := syncDir(filepath.Dir(j.path)); err != nil {
-			j.err = fmt.Errorf("fsync relay cache directory: %w", err)
-			return j.err
+			return j.fail(fmt.Errorf("fsync relay cache directory: %w", err))
 		}
 		j.dirSynced = true
 	}
@@ -119,10 +132,11 @@ func (j *journal) close() error {
 	if j.err == nil {
 		err = j.sync()
 	} else if syncErr := j.file.Sync(); syncErr != nil {
-		err = fmt.Errorf("fsync failed relay journal %s: %w", j.path, syncErr)
+		err = j.fail(fmt.Errorf("fsync failed relay journal %s: %w", j.path, syncErr))
 	}
 	if closeErr := j.file.Close(); closeErr != nil {
-		err = errors.Join(err, fmt.Errorf("close relay journal %s: %w", j.path, closeErr))
+		// The close may be what reports a lost write.
+		err = j.fail(errors.Join(err, fmt.Errorf("close relay journal %s: %w", j.path, closeErr)))
 	}
 	j.file = nil
 	j.closeErr = err
