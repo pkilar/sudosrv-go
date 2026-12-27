@@ -872,7 +872,7 @@ func ParseLogLevel(levelStr string) (slog.Level, error) {
 /*
 server:
   mode: "local"  # or "relay"
-  listen_address: "0.0.0.0:30343"
+  listen_address: "127.0.0.1:30343"  # plaintext, unauthenticated: loopback only
   listen_address_tls: "0.0.0.0:30344"
   tls_cert_file: "server.crt"
   tls_key_file: "server.key"

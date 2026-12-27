@@ -1,6 +1,8 @@
 server:
   mode: "local"
-  listen_address: "0.0.0.0:30343"
+  # The plaintext listener has neither encryption nor authentication: keep it on
+  # loopback. A listener that faces the network should be the TLS one.
+  listen_address: "127.0.0.1:30343"
 #  listen_address_tls: "0.0.0.0:30344"
 #  tls_cert_file: "server.crt" # Required if listen_address_tls is set
 #  tls_key_file: "server.key"  # Required if listen_address_tls is set

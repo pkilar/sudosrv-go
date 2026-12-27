@@ -92,8 +92,8 @@ Example `config.yaml`:
 ```yaml
 server:
   mode: "local"                    # "local" or "relay"
-  listen_address: "0.0.0.0:30343"
-  # listen_address_tls: "0.0.0.0:30344"
+  listen_address: "127.0.0.1:30343" # plaintext, unauthenticated: keep on loopback
+  # listen_address_tls: "0.0.0.0:30344" # what a network-facing listener should be
   # tls_cert_file: "server.crt"
   # tls_key_file: "server.key"
   # tls_check_peer: false         # require + verify client certificates (mutual TLS)
@@ -147,6 +147,32 @@ local_storage:
 #   # tls_cert_file: "api.crt"
 #   # tls_key_file:  "api.key"
 ```
+
+### Listening on the network
+
+The plaintext listener (`listen_address`) has neither encryption nor authentication:
+whoever can reach it can submit session logs. The packaged configuration and the
+examples therefore bind it to loopback. To accept logs from other hosts, use the TLS
+listener with client certificate checking:
+
+```yaml
+server:
+  listen_address_tls: "0.0.0.0:30344"
+  tls_cert_file: "/etc/sudosrv/server.crt"
+  tls_key_file: "/etc/sudosrv/server.key"
+  tls_check_peer: true
+  tls_cacert_file: "/etc/sudosrv/ca.pem"
+```
+
+The packaged file carries the same lines, commented out.
+
+**Upgrading a package.** Earlier packages shipped `listen_address: "0.0.0.0:30343"`.
+The deb, rpm and Arch packages replace a configuration file that was never edited, so
+such an install listens on loopback only after the upgrade and remote sudo clients can
+no longer connect. By default sudo refuses to run a command when it cannot reach its
+log server, so change the configuration **before** upgrading: move the clients to TLS,
+or edit `/etc/sudosrv/config.yaml` (a comment recording the decision is enough) so
+that the package keeps your file. A file you have edited is never replaced.
 
 ### Configuration is parsed strictly
 
