@@ -191,7 +191,7 @@ func runPassthrough(ctx context.Context, spec RunSpec, nesting Nesting, captureS
 		cmd = exec.Command(spec.ShellPath) // #nosec G204 -- see .golangci.yml; allowlisted by ResolveShell
 		cmd.Args = argv
 		cmd.Env = spec.childEnv(WithSessionEnv(PrepareEnv(os.Environ(), spec.EnvShell), spec.CmdLog.SessionID()))
-		pipes, wireErr = spec.wireStreams(cmd, rec, &wg, captureStreams)
+		pipes, wireErr = spec.wireStreams(cmd, rec, captureStreams)
 		return cmd
 	}
 
@@ -206,14 +206,20 @@ func runPassthrough(ctx context.Context, spec RunSpec, nesting Nesting, captureS
 	// Drop the parent's copies of the child's pipe ends, or the copying
 	// goroutines never see EOF and the wait below never returns.
 	closeAll(pipes.child)
+	// Only now that a child exists. A start that has to be retried (exec
+	// tracing refused, then run plainly) rebuilds the pipes, and a copier left
+	// over from the abandoned attempt would take input away from the real one.
+	for _, copier := range pipes.copiers {
+		wg.Go(copier)
+	}
 
 	stopSignals := forwardSignals(cmd)
 	defer stopSignals()
 
 	outcome := child.Wait()
-	if !spec.ExpiryDeadline.IsZero() {
-		closeAll(pipes.stdin)
-	}
+	// The session is over when the child is, whether or not the client ever
+	// closes its end of stdin.
+	closeAll(pipes.stdin)
 	wg.Wait()
 	stopExpiry()
 	spec.CmdLog.End(outcome)
@@ -224,16 +230,17 @@ func runPassthrough(ctx context.Context, spec RunSpec, nesting Nesting, captureS
 	return outcome, nil
 }
 
-// wireStreams connects the child's three streams, teeing the ones being
-// recorded. It returns the parent-side descriptors that must be closed after
-// the child starts.
+// streamPipes is what relaying the captured streams of one child takes.
 type streamPipes struct {
-	child  []*os.File // parent's copies of child ends, closed after start
-	drains []*os.File // owned relay descriptors, interrupted at expiry
-	stdin  []*os.File // input relay, stopped when the child exits normally
+	child   []*os.File // parent's copies of child ends, closed after start
+	drains  []*os.File // owned relay descriptors, interrupted at expiry
+	stdin   []*os.File // input relay, stopped when the child exits
+	copiers []func()   // one per captured stream, run once the child has started
 }
 
-func (spec RunSpec) wireStreams(cmd *exec.Cmd, rec *Recorder, wg *sync.WaitGroup, capture bool) (streamPipes, error) {
+// wireStreams connects the child's three streams, teeing the ones being
+// recorded. Nothing is copied until the caller runs the returned copiers.
+func (spec RunSpec) wireStreams(cmd *exec.Cmd, rec *Recorder, capture bool) (streamPipes, error) {
 	var pipes streamPipes
 
 	// Pass-through is the default and the fast path: handing os/exec the real
@@ -248,18 +255,17 @@ func (spec RunSpec) wireStreams(cmd *exec.Cmd, rec *Recorder, wg *sync.WaitGroup
 		pipes.child = append(pipes.child, pr)
 		pipes.drains = append(pipes.drains, pw)
 		pipes.stdin = append(pipes.stdin, pw)
-		input := spec.Std.In
-		if !spec.ExpiryDeadline.IsZero() {
-			input, err = expiryFile(input, os.O_RDONLY, &pipes.drains)
-			if err != nil {
-				return pipes, err
-			}
-			if input != spec.Std.In {
-				pipes.stdin = append(pipes.stdin, input)
-			}
-		}
 		cmd.Stdin = pr
-		wg.Go(func() {
+		stopR, stopW, err := os.Pipe()
+		if err != nil {
+			return pipes, err
+		}
+		// Closing stopW is what wakes a reader waiting on a silent client. It
+		// must be closed first: closing stopR waits for that reader to return.
+		pipes.drains = append(pipes.drains, stopW, stopR)
+		pipes.stdin = append(pipes.stdin, stopW)
+		input := stoppableReader{src: spec.Std.In, stop: stopR}
+		pipes.copiers = append(pipes.copiers, func() {
 			defer func() { _ = pw.Close() }()
 			copyRecording(pw, input, func(b []byte) { _ = rec.Stream("stdin", b) })
 		})
@@ -279,7 +285,7 @@ func (spec RunSpec) wireStreams(cmd *exec.Cmd, rec *Recorder, wg *sync.WaitGroup
 				return pipes, err
 			}
 		}
-		wg.Go(func() {
+		pipes.copiers = append(pipes.copiers, func() {
 			defer func() { _ = pr.Close() }()
 			copyRecording(output, pr, func(b []byte) { _ = rec.Stream("stdout", b) })
 		})
@@ -299,7 +305,7 @@ func (spec RunSpec) wireStreams(cmd *exec.Cmd, rec *Recorder, wg *sync.WaitGroup
 				return pipes, err
 			}
 		}
-		wg.Go(func() {
+		pipes.copiers = append(pipes.copiers, func() {
 			defer func() { _ = pr.Close() }()
 			copyRecording(output, pr, func(b []byte) { _ = rec.Stream("stderr", b) })
 		})
@@ -314,15 +320,19 @@ func closeAll(fs []*os.File) {
 }
 
 // copyRecording copies src to dst, handing each chunk to record on the way.
+//
+// Recording comes first. The write can fail after delivering part of the chunk
+// -- the reader went away, or the session ended and interrupted it -- and what
+// was delivered must not be missing from the record.
 func copyRecording(dst io.Writer, src io.Reader, record func([]byte)) {
 	buf := make([]byte, relayBufSize)
 	for {
 		n, err := src.Read(buf)
 		if n > 0 {
+			record(buf[:n])
 			if _, werr := dst.Write(buf[:n]); werr != nil {
 				return
 			}
-			record(buf[:n])
 		}
 		if err != nil {
 			return

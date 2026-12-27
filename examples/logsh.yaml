@@ -61,6 +61,10 @@ log_ttyin: false # session input  (off by default)
 # detour through logsh. Turning on log_stdin or log_stdout will slow file
 # transfer down measurably and grow the log store by the size of the data moved.
 #
+# A captured stdin is relayed only while the command runs: the session ends when
+# the command does, whether or not the client has closed its input, and a
+# process left running in the background reads end-of-file from then on.
+#
 # Note that interactive sessions are unaffected by these three — a PTY session
 # is governed by log_ttyin/log_ttyout above.
 log_stdin: false
