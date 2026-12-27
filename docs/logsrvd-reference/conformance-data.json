@@ -240,10 +240,10 @@
   },
   {
    "id": "ARCH-035",
-   "status": "PARTIAL",
-   "severity": "low",
-   "go_source": "internal/storage/session.go:941-953, internal/connection/ha…",
-   "notes": "A non-stock client can place arbitrary UTF-8 in the audit record's signal field where sudo_logsrvd would have replied 'invalid ExitMessage' and closed. JSON-encoded, so no structural corrup…"
+   "status": "MATCH",
+   "severity": "none",
+   "go_source": "internal/protocol/validate.go (validateExit)",
+   "notes": "A negative exit_value or a signal longer than 10 characters or outside C's alphabet is refused."
   },
   {
    "id": "ARCH-036",
@@ -1283,10 +1283,10 @@
   },
   {
    "id": "PROTO-019",
-   "status": "PARTIAL",
-   "severity": "low",
-   "go_source": "internal/connection/handler.go:382-385,614-667",
-   "notes": "A content-free RejectMessage is persisted as a log.json audit record instead of being refused; audit noise only, and no shipped client sends one."
+   "status": "MATCH",
+   "severity": "none",
+   "go_source": "internal/protocol/validate.go (validateReject)",
+   "notes": "A RejectMessage without submit_time, a reason or the four required info values is refused before anything is stored or relayed."
   },
   {
    "id": "PROTO-020",
@@ -1432,15 +1432,15 @@
    "id": "PROTO-040",
    "status": "PARTIAL",
    "severity": "low",
-   "go_source": "internal/connection/handler.go:390-393; internal/storage/se…",
-   "notes": "An arbitrary client-supplied signal string lands JSON-encoded in log.json where C would refuse the message; a pre-Accept Exit gets a silent close instead of \"state machine error\"."
+   "go_source": "internal/connection/handler.go; internal/protocol/validate.go (validateExit)",
+   "notes": "A pre-Accept Exit gets a silent close instead of \"state machine error\"."
   },
   {
    "id": "PROTO-041",
-   "status": "PARTIAL",
-   "severity": "low",
-   "go_source": "internal/connection/handler.go:370-380; internal/storage/se…",
-   "notes": "A content-free AlertMessage is recorded as an audit entry instead of drawing \"invalid AlertMessage\" and a close. Audit noise only."
+   "status": "MATCH",
+   "severity": "none",
+   "go_source": "internal/protocol/validate.go (validateAlert)",
+   "notes": "An AlertMessage without alert_time or a reason is refused, as is one whose info messages lack the required values."
   },
   {
    "id": "PROTO-042",

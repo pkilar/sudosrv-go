@@ -7,6 +7,7 @@ import (
 	"unicode/utf8"
 
 	"sudosrv/internal/eventlog"
+	"sudosrv/internal/protocol"
 	pb "sudosrv/pkg/sudosrv_proto"
 )
 
@@ -37,7 +38,7 @@ func (h *Handler) recordRefusal(acceptMsg *pb.AcceptMessage, inSession bool, cau
 func refusedInfo(acceptMsg *pb.AcceptMessage) *eventInfo {
 	info := newEventInfo(acceptMsg.GetInfoMsgs())
 	for key, value := range info.strings {
-		if maxLen, bounded := evlogStringLimits[key]; bounded {
+		if maxLen, bounded := protocol.InfoStringLimit(key); bounded {
 			info.strings[key] = cutToBound(value, maxLen)
 		}
 	}

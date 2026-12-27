@@ -122,22 +122,13 @@ var preCreateStreams = map[string]bool{
 	"stdout": true, "stderr": true, "ttyout": true,
 }
 
-// validSuspendSignals is the set of signal names allowed in CommandSuspend messages,
-// matching the C sudo_logsrvd validation (signals sent without "SIG" prefix).
-var validSuspendSignals = map[string]bool{
-	"STOP": true,
-	"TSTP": true,
-	"CONT": true,
-	"TTIN": true,
-	"TTOU": true,
+// validateAccept checks the accept that opens a session here.
+func validateAccept(acceptMsg *pb.AcceptMessage) error {
+	return protocol.ValidateClientMessage(&pb.ClientMessage{
+		Type: &pb.ClientMessage_AcceptMsg{AcceptMsg: acceptMsg},
+	}, protocol.NoSession)
 }
 
-// seqMutexMap holds per-directory mutexes for sequence file access to reduce
-// contention. Entries are never removed because the set of distinct log
-// directories is expected to be small and stable (typically one per
-// iolog_dir template). If the deployment creates directories dynamically
-// at a high rate, this map will grow unboundedly; in that scenario consider
-// adding an eviction policy.
 var seqMutexMap = make(map[string]*sync.Mutex)
 var seqMutexMapLock sync.RWMutex
 
@@ -520,6 +511,10 @@ func generateLogID(sessionUUID uuid.UUID, relativePath string) string {
 
 // NewSession creates a new local storage session handler.
 func NewSession(sessionUUID uuid.UUID, acceptMsg *pb.AcceptMessage, cfg *config.LocalStorageConfig) (_ *Session, retErr error) {
+	// Nothing is created for a message that may not be stored.
+	if err := validateAccept(acceptMsg); err != nil {
+		return nil, err
+	}
 	// The directory is created before log_id is derived: an mkdtemp template
 	// (and the legacy-layout fallback of createUUIDSessionDir) makes the
 	// created path differ from the one buildSessionPath produced, and log_id
@@ -608,6 +603,9 @@ var _ sessions.MetadataProvider = (*EventSession)(nil)
 // NewEventSession creates a local metadata-only session for an accepted command
 // where ExpectIobufs is false.
 func NewEventSession(sessionUUID uuid.UUID, acceptMsg *pb.AcceptMessage, cfg *config.LocalStorageConfig) (_ *EventSession, retErr error) {
+	if err := validateAccept(acceptMsg); err != nil {
+		return nil, err
+	}
 	// Create the directory before deriving log_id; see NewSession for why the
 	// order matters when iolog_file is an mkdtemp template.
 	sessionDir, err := makeSessionDir(sessionUUID, cfg, acceptMsg)
@@ -650,9 +648,6 @@ func NewEventSession(sessionUUID uuid.UUID, acceptMsg *pb.AcceptMessage, cfg *co
 	event.logMeta["event_type"] = "accept"
 	event.logMeta["server_log_id"] = logID
 	event.logMeta["expect_iobufs"] = false
-	if acceptMsg.SubmitTime == nil {
-		return nil, fmt.Errorf("AcceptMessage missing required submit_time")
-	}
 	submitTime := time.Unix(acceptMsg.SubmitTime.TvSec, int64(acceptMsg.SubmitTime.TvNsec))
 	event.logMeta["submit_time"] = submitTime.UTC().Format(time.RFC3339Nano)
 
@@ -692,6 +687,9 @@ func (s *EventSession) HandleClientMessage(msg *pb.ClientMessage) (*pb.ServerMes
 	s.bytesReceived.Add(int64(proto.Size(msg)))
 	now := time.Now()
 	s.lastActivity.Store(&now)
+	if err := protocol.ValidateClientMessage(msg, protocol.EventSession); err != nil {
+		return nil, err
+	}
 	switch event := msg.Type.(type) {
 	case *pb.ClientMessage_ExitMsg:
 		s.finalize(event.ExitMsg)
@@ -1259,6 +1257,14 @@ func (s *Session) HandleClientMessage(msg *pb.ClientMessage) (*pb.ServerMessage,
 	s.fileMux.Lock()
 	defer s.fileMux.Unlock()
 
+	open := protocol.IOSession
+	if !s.isInitialized {
+		open = protocol.NoSession
+	}
+	if err := protocol.ValidateClientMessage(msg, open); err != nil {
+		return nil, err
+	}
+
 	if !s.isInitialized {
 		acceptMsg := msg.GetAcceptMsg()
 		if acceptMsg == nil {
@@ -1380,9 +1386,6 @@ func (s *Session) initialize(acceptMsg *pb.AcceptMessage) (retErr error) {
 	}
 
 	s.logMeta["server_log_id"] = s.logID // Add our own server-side log ID for reference
-	if acceptMsg.SubmitTime == nil {
-		return fmt.Errorf("AcceptMessage missing required submit_time")
-	}
 	submitTime := time.Unix(acceptMsg.SubmitTime.TvSec, int64(acceptMsg.SubmitTime.TvNsec))
 	s.logMeta["submit_time"] = submitTime.UTC().Format(time.RFC3339Nano)
 	// `timestamp` is the session's START time and must be recorded HERE, at
@@ -1549,10 +1552,6 @@ func (s *Session) updateLogJSON() (err error) {
 
 // writeIoEntry writes I/O data and a corresponding timing entry.
 func (s *Session) writeIoEntry(streamName string, delay *pb.TimeSpec, data []byte) (*pb.ServerMessage, error) {
-	if delay == nil {
-		return nil, fmt.Errorf("missing delay in %s I/O buffer", streamName)
-	}
-
 	streamInfo, ok := streamMap[streamName]
 	if !ok {
 		return nil, fmt.Errorf("unknown stream name: %s", streamName)
@@ -1656,9 +1655,6 @@ func (s *Session) commitPointMsg() *pb.ServerMessage {
 }
 
 func (s *Session) handleWinsize(event *pb.ChangeWindowSize) (*pb.ServerMessage, error) {
-	if event.Delay == nil {
-		return nil, fmt.Errorf("missing delay in ChangeWindowSize event")
-	}
 	// Advance the cumulative elapsed clock, matching C's update_elapsed_time on
 	// winsize events. The value is reported by the next periodic commit and by
 	// the final commit on Exit; winsize itself emits no commit point.
@@ -1674,14 +1670,6 @@ func (s *Session) handleWinsize(event *pb.ChangeWindowSize) (*pb.ServerMessage, 
 }
 
 func (s *Session) handleSuspend(event *pb.CommandSuspend) (*pb.ServerMessage, error) {
-	if event.Delay == nil {
-		return nil, fmt.Errorf("missing delay in CommandSuspend event")
-	}
-	// Validate signal against allowed set, matching C sudo_logsrvd behavior.
-	if !validSuspendSignals[event.Signal] {
-		return nil, fmt.Errorf("invalid CommandSuspend signal: %q", event.Signal)
-	}
-
 	// Advance the cumulative elapsed clock, matching C's update_elapsed_time on
 	// suspend events, so the final commit on Exit includes suspend/resume gaps.
 	s.cumulativeDelay += durationFromTimeSpec(event.Delay)
@@ -1897,6 +1885,11 @@ func NewRestartSession(restartMsg *pb.RestartMessage, cfg *config.LocalStorageCo
 	if err != nil {
 		return nil, fmt.Errorf("invalid log_id in RestartMessage: %w", err)
 	}
+	if err := protocol.ValidateClientMessage(&pb.ClientMessage{
+		Type: &pb.ClientMessage_RestartMsg{RestartMsg: restartMsg},
+	}, protocol.NoSession); err != nil {
+		return nil, fmt.Errorf("invalid RestartMessage: %w", err)
+	}
 	resumeDur, err := resumeDuration(restartMsg.GetResumePoint())
 	if err != nil {
 		return nil, fmt.Errorf("invalid RestartMessage: %w", err)
@@ -2108,16 +2101,9 @@ func timingFinalised(info fs.FileInfo) bool {
 	return info.Mode().Perm()&0200 == 0
 }
 
-// resumeDuration checks a RestartMessage's resume_point the way C does
-// (valid_timespec in logsrvd/logsrvd.c) and returns it as a duration.
+// resumeDuration returns a validated resume_point as a duration.
 func resumeDuration(ts *pb.TimeSpec) (time.Duration, error) {
-	if ts == nil {
-		return 0, errors.New("missing resume_point")
-	}
 	sec, nsec := ts.GetTvSec(), ts.GetTvNsec()
-	if sec < 0 || nsec < 0 || nsec >= int32(time.Second) {
-		return 0, fmt.Errorf("malformed resume_point [%d, %d]", sec, nsec)
-	}
 	// Past this the conversion would wrap, and no stored session is that long.
 	if sec >= int64(math.MaxInt64/time.Second) {
 		return 0, fmt.Errorf("%w: %d seconds is beyond the end of any session", errResumePointMisaligned, sec)

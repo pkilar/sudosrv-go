@@ -8,20 +8,20 @@
 
 | Subsystem | Reqs | MATCH | INTENTIONAL | PARTIAL | DIVERGENT | ABSENT | NA |
 |---|--:|--:|--:|--:|--:|--:|--:|
-| [Daemon Architecture & Connection Lifecycle](01-architecture.md) | 45 | 13 | 2 | 17 | 5 | 6 | 2 |
-| [Wire Protocol & Message State Machine](02-protocol.md) | 54 | 25 | 1 | 20 | 5 | 1 | 2 |
+| [Daemon Architecture & Connection Lifecycle](01-architecture.md) | 45 | 14 | 2 | 16 | 5 | 6 | 2 |
+| [Wire Protocol & Message State Machine](02-protocol.md) | 54 | 27 | 1 | 18 | 5 | 1 | 2 |
 | [Configuration Surface & Defaults](03-configuration.md) | 69 | 18 | 15 | 11 | 7 | 13 | 5 |
 | [Local I/O Log Storage Format](04-local-storage.md) | 51 | 27 | 1 | 12 | 9 | 2 | 0 |
 | [Relay Mode & Store-and-Forward](05-relay.md) | 54 | 25 | 9 | 8 | 6 | 1 | 5 |
 | [TLS, Authentication & Security Posture](06-tls-and-security.md) | 41 | 12 | 2 | 15 | 3 | 8 | 1 |
 | [Producer-Side Recording & Timing](07-producer.md) | 8 | 7 | 0 | 0 | 1 | 0 | 0 |
-| **Total** | **322** | **127** | **30** | **83** | **36** | **31** | **15** |
+| **Total** | **322** | **130** | **30** | **80** | **36** | **31** | **15** |
 
-Severity of the 180 requirements that are not `MATCH`/`NA`:
+Severity of the 177 requirements that are not `MATCH`/`NA`:
 
 | breaking | high | medium | low | informational |
 |--:|--:|--:|--:|--:|
-| 0 | 0 | 0 | 147 | 33 |
+| 0 | 0 | 0 | 144 | 33 |
 
 ## Priority findings
 
@@ -71,7 +71,7 @@ Spec: [`01-architecture.md`](01-architecture.md)
 | `ARCH-032` | Write event lifetime and drain-triggered close | PARTIAL | low | `internal/connection/handler.go:314-327, internal/connection…` | Nothing distinguishes the two for a client in a normal session. The SHUTDOWN gap is graded under ARCH-039. |
 | `ARCH-033` | TLS read/write cross-dispatch | NA | none | `—` | crypto/tls resolves WANT_READ/WANT_WRITE inversion inside a single blocking Read or Write over the netpoller; there is no application-visible half-handshake to re-dispatch, no temporary_wri… |
 | `ARCH-034` | Periodic commit timer: 10 s, one-shot, re-armed by I/O | PARTIAL | low | `internal/storage/session.go:1219-1224, internal/storage/ses…` | Restart accuracy only: after an abrupt disconnect during a quiet period the client resumes from a slightly older commit point and re-sends a little more I/O. No shipped client blocks on int… |
-| `ARCH-035` | `ExitMessage` handling: final commit point, or immediate fi… | PARTIAL | low | `internal/storage/session.go:941-953, internal/connection/ha…` | A non-stock client can place arbitrary UTF-8 in the audit record's signal field where sudo_logsrvd would have replied 'invalid ExitMessage' and closed. JSON-encoded, so no structural corrup… |
+| `ARCH-035` | `ExitMessage` handling: final commit point, or immediate fi… | MATCH | none | `internal/protocol/validate.go (validateExit)` | — |
 | `ARCH-036` | State admissibility per message type | PARTIAL | low | `internal/connection/handler.go:351-401, internal/storage/se…` | No effect on any conforming client and no data-integrity impact; an out-of-order ClientHello/Restart mid-session is dropped rather than answered with an error and a close. |
 | `ARCH-037` | State transitions on Accept/Reject/Restart | PARTIAL | low | `internal/connection/handler.go:713-784, internal/connection…` | After a denied command the socket lingers until the client closes it — which the stock client does. Only a non-stock peer leaks a slot, and now that idle_timeout defaults to off it leaks in… |
 | `ARCH-038` | Error reporting shuts down reads and closes after the error… | PARTIAL | low | `internal/connection/handler.go:261-270, internal/connection…` | sudo shows the user 'Internal Server Error' for every server-side failure, so client-side diagnosis requires correlating with the server's own log. |
@@ -107,7 +107,7 @@ Spec: [`02-protocol.md`](02-protocol.md)
 | `PROTO-016` | A `log_id` is sent after the first Accept with `expect_iobu… | PARTIAL | low | `internal/storage/session.go:918-921,1337; internal/connecti…` | Extra log_id messages a strict protocol validator would flag; the shipped client ignores them (handle_log_id stores only the first). |
 | `PROTO-017` | Local-mode `log_id` is base64(16-byte UUID ‖ iolog path rel… | MATCH | none | `internal/storage/session.go:315-340,350-351` | — |
 | `PROTO-018` | Store-and-forward mode emits a `log_id` of base64(UUID) wit… | MATCH | none | `internal/relay/session.go:156-158` | — |
-| `PROTO-019` | RejectMessage requires `submit_time`, a non-empty `reason`,… | PARTIAL | low | `internal/connection/handler.go:382-385,614-667` | A content-free RejectMessage is persisted as a log.json audit record instead of being refused; audit noise only, and no shipped client sends one. |
+| `PROTO-019` | RejectMessage requires `submit_time`, a non-empty `reason`,… | MATCH | none | `internal/protocol/validate.go (validateReject)` | — |
 | `PROTO-020` | An event-only Accept (`expect_iobufs = false`) never produc… | DIVERGENT | informational | `internal/relay/session.go:581-586; internal/connection/hand…` | none observable — the extra message is written into a socket the client has stopped reading and is discarded when the client closes. |
 | `PROTO-021` | RestartMessage is valid only in `INITIAL` and requires a no… | PARTIAL | low | `internal/storage/session.go (resumeDuration), internal/rela…` | Local mode refuses a missing or malformed resume_point as C does. Relay mode still treats resume_point as advisory and does not validate it. |
 | `PROTO-022` | A failed restart sends an `error` and closes; a successful… | DIVERGENT | low | `internal/connection/handler.go:673-676,691-694; internal/co…` | Diagnosability only, and only for sudo_sendlog -R since production sudo never sends RestartMessage: every handleRestart failure path returns an error and the caller sends one generic 'Inter… |
@@ -128,8 +128,8 @@ Spec: [`02-protocol.md`](02-protocol.md)
 | `PROTO-037` | The client requires the final commit point to equal its own… | MATCH | none | `internal/storage/session.go:1238-1246,944-952; internal/rel…` | — |
 | `PROTO-038` | `sudo_sendlog` accepts a matching commit point in any state… | MATCH | none | `internal/storage/session.go:944-952; internal/relay/session…` | — |
 | `PROTO-039` | After an ExitMessage the server stops reading from the clie… | MATCH | none | `internal/connection/handler.go:281-300` | — |
-| `PROTO-040` | ExitMessage is valid only in `RUNNING`; `run_time` is optio… | PARTIAL | low | `internal/connection/handler.go:390-393; internal/storage/se…` | An arbitrary client-supplied signal string lands JSON-encoded in log.json where C would refuse the message; a pre-Accept Exit gets a silent close instead of "state machine error". |
-| `PROTO-041` | AlertMessage has no state restriction | PARTIAL | low | `internal/connection/handler.go:370-380; internal/storage/se…` | A content-free AlertMessage is recorded as an audit entry instead of drawing "invalid AlertMessage" and a close. Audit noise only. |
+| `PROTO-040` | ExitMessage is valid only in `RUNNING`; `run_time` is optio… | PARTIAL | low | `internal/connection/handler.go; internal/protocol/validate.…` | A pre-Accept Exit gets a silent close instead of "state machine error". |
+| `PROTO-041` | AlertMessage has no state restriction | MATCH | none | `internal/protocol/validate.go (validateAlert)` | — |
 | `PROTO-042` | An out-of-order message produces `"state machine error"` an… | MATCH | none | `internal/connection/handler.go` | — |
 | `PROTO-043` | Errors are sent at most once, and reads stop the moment one… | PARTIAL | low | `internal/connection/handler.go:261-270,395-400` | Repeated error messages on a still-usable connection instead of exactly one followed by a close; rate-limited to 100 msg/s by waitForRateToken. Same root cause as PROTO-042. |
 | `PROTO-044` | `sudo_logsrvd` never sends an `abort` message | MATCH | none | `internal/connection/handler.go:267,399,762-764` | — |

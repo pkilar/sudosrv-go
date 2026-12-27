@@ -172,6 +172,15 @@ func outputMsg(data string) *pb.ClientMessage {
 	}}}
 }
 
+// identified returns the info values every sub-command record has to carry,
+// followed by info, whose entries win where a key repeats.
+func identified(info ...*pb.InfoMessage) []*pb.InfoMessage {
+	return append([]*pb.InfoMessage{
+		strInfoMsg("submituser", "alice"), strInfoMsg("submithost", "host"),
+		strInfoMsg("runuser", "root"), strInfoMsg("command", "/bin/sh"),
+	}, info...)
+}
+
 func alertClientMsg(reason string, info ...*pb.InfoMessage) *pb.ClientMessage {
 	return &pb.ClientMessage{Type: &pb.ClientMessage_AlertMsg{AlertMsg: &pb.AlertMessage{
 		AlertTime: &pb.TimeSpec{TvSec: 1700000000}, Reason: reason, InfoMsgs: info,
@@ -180,13 +189,13 @@ func alertClientMsg(reason string, info ...*pb.InfoMessage) *pb.ClientMessage {
 
 func subAcceptMsg(info ...*pb.InfoMessage) *pb.ClientMessage {
 	return &pb.ClientMessage{Type: &pb.ClientMessage_AcceptMsg{AcceptMsg: &pb.AcceptMessage{
-		SubmitTime: &pb.TimeSpec{TvSec: 1700000001}, InfoMsgs: info,
+		SubmitTime: &pb.TimeSpec{TvSec: 1700000001}, InfoMsgs: identified(info...),
 	}}}
 }
 
 func subRejectMsg(reason string, info ...*pb.InfoMessage) *pb.ClientMessage {
 	return &pb.ClientMessage{Type: &pb.ClientMessage_RejectMsg{RejectMsg: &pb.RejectMessage{
-		SubmitTime: &pb.TimeSpec{TvSec: 1700000002}, Reason: reason, InfoMsgs: info,
+		SubmitTime: &pb.TimeSpec{TvSec: 1700000002}, Reason: reason, InfoMsgs: identified(info...),
 	}}}
 }
 
@@ -207,7 +216,7 @@ func TestSessionWithEventsStaysReadableBySudoreplay(t *testing.T) {
 		restart bool
 	}{
 		"alert":                  {events: []*pb.ClientMessage{alertClientMsg("r")}},
-		"alert with info":        {events: []*pb.ClientMessage{alertClientMsg("r", strInfoMsg("command", "/x"), list)}},
+		"alert with info":        {events: []*pb.ClientMessage{alertClientMsg("r", identified(strInfoMsg("command", "/x"), list)...)}},
 		"sub-command accept":     {events: []*pb.ClientMessage{subAcceptMsg(strInfoMsg("command", "/bin/ls"))}},
 		"sub-command reject":     {events: []*pb.ClientMessage{subRejectMsg("no", list)}},
 		"restart":                {restart: true},
@@ -255,7 +264,7 @@ func TestEventSidecarRecordsEventsInOrder(t *testing.T) {
 		strInfoMsg("received_at", "1970-01-01T00:00:00Z"),
 		strInfoMsg("command", "/bin/a\n{\"type\":\"restart\"}"),
 	}
-	send(t, s, alertClientMsg("line one\nline two", forged...))
+	send(t, s, alertClientMsg("line one\nline two", identified(forged...)...))
 	send(t, s, subAcceptMsg(forged...))
 	send(t, s, subRejectMsg("denied", forged...))
 	s = restartAfter(t, cfg, s)
@@ -708,7 +717,7 @@ func TestEventCostDoesNotGrowWithTheNumberOfEvents(t *testing.T) {
 
 	for name, event := range map[string]*pb.ClientMessage{
 		"alert":       msg,
-		"sub-command": subAcceptMsg(strInfoMsg("command", strings.Repeat("A", size))),
+		"sub-command": subAcceptMsg(strInfoMsg("note", strings.Repeat("A", size))),
 	} {
 		t.Run(name, func(t *testing.T) {
 			s := startSession(t, eventTestConfig(t), createTestAcceptMessage())

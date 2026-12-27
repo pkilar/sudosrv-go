@@ -14,21 +14,6 @@ import (
 	"time"
 )
 
-// checkResumePoint refuses a resume_point that is not a well-formed TimeSpec,
-// as C's handle_restart does with valid_timespec.
-func checkResumePoint(rp *pb.TimeSpec) error {
-	switch {
-	case rp == nil:
-		return errors.New("resume_point is missing")
-	case rp.GetTvSec() < 0:
-		return fmt.Errorf("resume_point has negative seconds %d", rp.GetTvSec())
-	case rp.GetTvNsec() < 0 || rp.GetTvNsec() >= int32(time.Second):
-		return fmt.Errorf("resume_point has nanoseconds %d out of range", rp.GetTvNsec())
-	}
-	return nil
-}
-
-// byteCounter counts what has been read from r.
 type byteCounter struct {
 	r io.Reader
 	n int64

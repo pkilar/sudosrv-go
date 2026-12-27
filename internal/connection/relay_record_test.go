@@ -128,6 +128,7 @@ func standaloneRecords() map[string]struct {
 	info := []*pb.InfoMessage{
 		strInfo("submituser", "mallory"),
 		strInfo("submithost", "web1"),
+		strInfo("runuser", "root"),
 		strInfo("command", "/bin/sh"),
 		listInfo("runargv", "sh", "-c", "id\n"),
 	}
@@ -154,7 +155,8 @@ func standaloneRecords() map[string]struct {
 		},
 		"alert without details": {
 			msg: &pb.ClientMessage{Type: &pb.ClientMessage_AlertMsg{AlertMsg: &pb.AlertMessage{
-				Reason: "policy plugin failed",
+				AlertTime: &pb.TimeSpec{TvSec: 1700000002},
+				Reason:    "policy plugin failed",
 			}}},
 			storeFail: "error logging alert event",
 		},

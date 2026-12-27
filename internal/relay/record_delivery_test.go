@@ -23,7 +23,7 @@ func rejectRecord() *pb.ClientMessage {
 	return &pb.ClientMessage{Type: &pb.ClientMessage_RejectMsg{RejectMsg: &pb.RejectMessage{
 		SubmitTime: &pb.TimeSpec{TvSec: 1700000000, TvNsec: 7},
 		Reason:     "user NOT in sudoers",
-		InfoMsgs:   []*pb.InfoMessage{{Key: "submituser", Value: &pb.InfoMessage_Strval{Strval: "mallory"}}},
+		InfoMsgs:   identified(&pb.InfoMessage{Key: "submituser", Value: &pb.InfoMessage_Strval{Strval: "mallory"}}),
 	}}}
 }
 

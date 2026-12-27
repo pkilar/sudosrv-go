@@ -442,6 +442,8 @@ func TestPreSessionRejectEventLogging(t *testing.T) {
 				InfoMsgs: []*pb.InfoMessage{
 					{Key: "command", Value: &pb.InfoMessage_Strval{Strval: "/usr/sbin/reboot"}},
 					{Key: "submituser", Value: &pb.InfoMessage_Strval{Strval: "eviluser"}},
+					{Key: "submithost", Value: &pb.InfoMessage_Strval{Strval: "evilhost"}},
+					{Key: "runuser", Value: &pb.InfoMessage_Strval{Strval: "root"}},
 					{Key: "event_type", Value: &pb.InfoMessage_Strval{Strval: "accept"}},
 					{Key: "reason", Value: &pb.InfoMessage_Strval{Strval: "attacker override"}},
 					{Key: "submit_time", Value: &pb.InfoMessage_Strval{Strval: "attacker time"}},
@@ -782,6 +784,7 @@ func TestSubCommandRoutingToActiveSession(t *testing.T) {
 		Type: &pb.ClientMessage_AcceptMsg{
 			AcceptMsg: &pb.AcceptMessage{
 				SubmitTime: &pb.TimeSpec{TvSec: 1700000000, TvNsec: 0},
+				InfoMsgs:   eventTestAccept("/bin/sh").InfoMsgs,
 			},
 		},
 	}
@@ -792,7 +795,9 @@ func TestSubCommandRoutingToActiveSession(t *testing.T) {
 	subRejectMsg := &pb.ClientMessage{
 		Type: &pb.ClientMessage_RejectMsg{
 			RejectMsg: &pb.RejectMessage{
-				Reason: "denied",
+				SubmitTime: &pb.TimeSpec{TvSec: 1700000000},
+				Reason:     "denied",
+				InfoMsgs:   eventTestAccept("/bin/sh").InfoMsgs,
 			},
 		},
 	}
@@ -803,7 +808,8 @@ func TestSubCommandRoutingToActiveSession(t *testing.T) {
 	alertMsg := &pb.ClientMessage{
 		Type: &pb.ClientMessage_AlertMsg{
 			AlertMsg: &pb.AlertMessage{
-				Reason: "test alert",
+				AlertTime: &pb.TimeSpec{TvSec: 1700000000},
+				Reason:    "test alert",
 			},
 		},
 	}
@@ -1847,12 +1853,12 @@ func TestValidateEvlogInfo(t *testing.T) {
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			err := validateEvlogInfo("AcceptMessage", []*pb.InfoMessage{tc.info})
+			err := protocol.ValidateInfoBounds("AcceptMessage", []*pb.InfoMessage{tc.info})
 			if tc.wantErr && err == nil {
-				t.Errorf("validateEvlogInfo(%q) = nil, want an error", tc.info.GetKey())
+				t.Errorf("ValidateInfoBounds(%q) = nil, want an error", tc.info.GetKey())
 			}
 			if !tc.wantErr && err != nil {
-				t.Errorf("validateEvlogInfo(%q) = %v, want nil", tc.info.GetKey(), err)
+				t.Errorf("ValidateInfoBounds(%q) = %v, want nil", tc.info.GetKey(), err)
 			}
 		})
 	}

@@ -31,6 +31,9 @@ func rejectFor(reason string) *pb.ClientMessage {
 		Reason:     reason,
 		InfoMsgs: []*pb.InfoMessage{
 			{Key: "submituser", Value: &pb.InfoMessage_Strval{Strval: "mallory"}},
+			{Key: "submithost", Value: &pb.InfoMessage_Strval{Strval: "web01"}},
+			{Key: "runuser", Value: &pb.InfoMessage_Strval{Strval: "root"}},
+			{Key: "command", Value: &pb.InfoMessage_Strval{Strval: "/bin/sh"}},
 		},
 	}}}
 }

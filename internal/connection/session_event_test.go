@@ -12,6 +12,7 @@ import (
 
 	"sudosrv/internal/config"
 	"sudosrv/internal/eventlog"
+	"sudosrv/internal/protocol"
 	pb "sudosrv/pkg/sudosrv_proto"
 
 	"uuid"
@@ -287,9 +288,9 @@ func TestInvalidSubCommandIsLoggedOnlyAsRefused(t *testing.T) {
 	}
 	events := decodeEvents(t, read())
 	if len(events) != 2 || events[0].Event != "accept" || events[1].Event != "alert" ||
-		len(events[1].SubmitUser) != evlogLoginNameMax {
+		len(events[1].SubmitUser) != protocol.LoginNameMax {
 		t.Errorf("got events %+v, want the initial accept and an alert with submituser cut to %d bytes",
-			events, evlogLoginNameMax)
+			events, protocol.LoginNameMax)
 	}
 }
 

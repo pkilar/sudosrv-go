@@ -34,6 +34,9 @@ type Handler struct {
 	logID     string
 	sessionID string // registry key; matches sessionUUID.String() for new sessions
 	session   SessionHandler
+	// eventOnly says the session records no I/O (expect_iobufs=false), which
+	// decides what may still be sent in it.
+	eventOnly bool
 	// acceptInfo is what the accepted command's info_msgs said, kept so the ExitMessage --
 	// which carries only a run time and an exit value -- can be logged against
 	// the command it belongs to. Written once at accept, read on exit, both from
@@ -440,51 +443,6 @@ func (h *Handler) handshakeTLS() error {
 	return tlsConn.HandshakeContext(ctx)
 }
 
-// validTimeSpec reports whether ts is a delay the protocol permits: present,
-// non-negative and with nanoseconds normalised into [0, 1e9).
-//
-// Mirrors C's valid_timespec() macro (logsrvd/logsrvd.h:49-50).
-func validTimeSpec(ts *pb.TimeSpec) bool {
-	return ts != nil && ts.GetTvSec() >= 0 && ts.GetTvNsec() >= 0 && ts.GetTvNsec() < 1000000000
-}
-
-// validateIoBuffer rejects an IoBuffer whose delay is not a normalised
-// non-negative timespec or whose data is empty. Non-IoBuffer messages pass
-// through untouched.
-//
-// C sudo_logsrvd does this in handle_iobuf before handing the buffer to either
-// the local or the relay store, and drops the connection with "invalid IoBuffer"
-// (logsrvd/logsrvd.c:756-760). Without the check the delay reaches the timing
-// file verbatim: a negative tv_nsec is formatted as "0.-00000005", which
-// iolog_parse_delay cannot parse (lib/iolog/iolog_timing.c:216-232 scans digits
-// only), so sudoreplay reports "invalid timing file line" and stops there —
-// every record written afterwards is on disk but permanently unreplayable. In
-// relay mode the poisoned record is cached and then rejected by the upstream
-// server on every flush attempt, so the cache file is retried forever.
-//
-// Conformance: docs/logsrvd-reference/ PROTO-027.
-func validateIoBuffer(msg *pb.ClientMessage) error {
-	var buf *pb.IoBuffer
-	switch event := msg.Type.(type) {
-	case *pb.ClientMessage_TtyinBuf:
-		buf = event.TtyinBuf
-	case *pb.ClientMessage_TtyoutBuf:
-		buf = event.TtyoutBuf
-	case *pb.ClientMessage_StdinBuf:
-		buf = event.StdinBuf
-	case *pb.ClientMessage_StdoutBuf:
-		buf = event.StdoutBuf
-	case *pb.ClientMessage_StderrBuf:
-		buf = event.StderrBuf
-	default:
-		return nil
-	}
-	if buf == nil || len(buf.GetData()) == 0 || !validTimeSpec(buf.GetDelay()) {
-		return fmt.Errorf("invalid IoBuffer")
-	}
-	return nil
-}
-
 // stateMachineErrorText is the error string C sudo_logsrvd puts on the wire for
 // every state-guard failure (logsrvd/logsrvd.c:525, :562, :595, :667, :746,
 // :794, :830, :875).
@@ -538,19 +496,6 @@ func (h *Handler) dispatchMessage(clientMsg *pb.ClientMessage) (*pb.ServerMessag
 		}
 	}
 
-	// Field bounds first, before the active-session branch below can hand a
-	// message straight to the store or the relay cache. Accept, Reject and
-	// Alert all arrive DURING a session as well as before one: C says so in
-	// handle_accept ("We can get an AcceptMessage for a sub-command during a
-	// session", logsrvd/logsrvd.c:514-545), which gates only on EXITED/FINISHED
-	// and then calls cms->accept unconditionally, so every sub-command accept
-	// still reaches evlog_new and its bounds. Validating inside handleAccept /
-	// handleReject instead would cover only the pre-session messages and leave
-	// the mid-session ones unchecked.
-	if err := validateMessageEvlogInfo(clientMsg); err != nil {
-		return nil, err
-	}
-
 	// If a session (relay or local) is active, pass the message to it.
 	if h.session != nil {
 		// ClientHello and RestartMessage are valid only in INITIAL, so with a
@@ -564,19 +509,34 @@ func (h *Handler) dispatchMessage(clientMsg *pb.ClientMessage) (*pb.ServerMessag
 				detail: fmt.Sprintf("%T received during an active session", clientMsg.Type),
 			}
 		}
-		if err := validateIoBuffer(clientMsg); err != nil {
+		// Before the event log or the store sees it. Accept, Reject and Alert
+		// all arrive DURING a session as well as before one (logsrvd/logsrvd.c,
+		// handle_accept).
+		open := protocol.IOSession
+		if h.eventOnly {
+			open = protocol.EventSession
+		}
+		if err := protocol.ValidateClientMessage(clientMsg, open); err != nil {
 			return nil, err
 		}
 		h.emitSessionEvent(clientMsg)
 		return h.session.HandleClientMessage(clientMsg)
 	}
 
+	// These are recorded or acted on, so they are checked before anything is
+	// done with them. Every other type gets its answer from the state machine
+	// below.
+	switch clientMsg.Type.(type) {
+	case *pb.ClientMessage_HelloMsg, *pb.ClientMessage_AcceptMsg, *pb.ClientMessage_AlertMsg,
+		*pb.ClientMessage_RejectMsg, *pb.ClientMessage_RestartMsg:
+		if err := protocol.ValidateClientMessage(clientMsg, protocol.NoSession); err != nil {
+			return nil, err
+		}
+	}
+
 	// Handle pre-session messages
 	switch event := clientMsg.Type.(type) {
 	case *pb.ClientMessage_HelloMsg:
-		if event.HelloMsg.ClientId == "" {
-			return nil, fmt.Errorf("ClientHello missing required client_id")
-		}
 		slog.Info("Received ClientHello", "client_id", event.HelloMsg.ClientId, "remote_addr", h.conn.RemoteAddr())
 		return h.handleHello()
 
@@ -1028,78 +988,6 @@ func (h *Handler) handleRestart(restartMsg *pb.RestartMessage) (*pb.ServerMessag
 	}
 }
 
-// Upper bounds on the info values a client may send, from C's evlog_new
-// (logsrvd/iolog_writer.c, upstream 5e3b8b04a). The limits are inclusive: 255
-// bytes of user name is accepted, 256 is refused. They are documented in
-// sudo_logsrv.proto(5), so a conforming client already respects them; refusing
-// the rest keeps an oversized value out of the path expander, the event line
-// and log.json rather than letting it through to produce an ENAMETOOLONG or a
-// multi-kilobyte audit record.
-const (
-	evlogLoginNameMax = 255  // user and group names
-	evlogHostNameMax  = 1023 // host names
-	evlogPathMax      = 4095 // paths and other long strings
-)
-
-// evlogStringLimits maps an info key to its maximum length in bytes. Keys that
-// are absent are unbounded, which is what C does too -- it bounds only the
-// values that reach a log line or a path.
-var evlogStringLimits = map[string]int{
-	"command":     evlogPathMax,
-	"runchroot":   evlogPathMax,
-	"runcwd":      evlogPathMax,
-	"source":      evlogPathMax,
-	"submitcwd":   evlogPathMax,
-	"ttyname":     evlogPathMax,
-	"submithost":  evlogHostNameMax,
-	"runuser":     evlogLoginNameMax,
-	"rungroup":    evlogLoginNameMax,
-	"submituser":  evlogLoginNameMax,
-	"submitgroup": evlogLoginNameMax,
-}
-
-// evlogIDMax is the exclusive upper bound on runuid/rungid, matching C's
-// "numval < 0 || numval >= UINT_MAX". The bound is exclusive so (uid_t)-1,
-// the "no such ID" sentinel, is refused.
-const evlogIDMax = 4294967295
-
-// validateMessageEvlogInfo applies the evlog_new bounds to whichever client
-// messages carry an eventlog record. Returning nil for every other type is
-// deliberate: ExitMessage, IoBuffer and the rest never reach evlog_new.
-func validateMessageEvlogInfo(clientMsg *pb.ClientMessage) error {
-	switch event := clientMsg.Type.(type) {
-	case *pb.ClientMessage_AcceptMsg:
-		return validateEvlogInfo("AcceptMessage", event.AcceptMsg.GetInfoMsgs())
-	case *pb.ClientMessage_RejectMsg:
-		return validateEvlogInfo("RejectMessage", event.RejectMsg.GetInfoMsgs())
-	case *pb.ClientMessage_AlertMsg:
-		return validateEvlogInfo("AlertMessage", event.AlertMsg.GetInfoMsgs())
-	}
-	return nil
-}
-
-// validateEvlogInfo applies the evlog_new bounds to the info list of an
-// Accept, Reject or Alert message -- the same three message types C validates,
-// since all of them build an eventlog record.
-func validateEvlogInfo(msgType string, infoMsgs []*pb.InfoMessage) error {
-	for _, info := range infoMsgs {
-		key := info.GetKey()
-		if maxLen, bounded := evlogStringLimits[key]; bounded {
-			if n := len(info.GetStrval()); n > maxLen {
-				return fmt.Errorf("%s: %s is %d bytes, limit is %d", msgType, key, n, maxLen)
-			}
-		}
-		if key == "runuid" || key == "rungid" {
-			// Only the run-as IDs, matching C. submituid/submitgid are stored
-			// unchecked there, so they are left alone here too.
-			if v := info.GetNumval(); v < 0 || v >= evlogIDMax {
-				return fmt.Errorf("%s: %s is %d, must be 0 <= id < %d", msgType, key, v, evlogIDMax)
-			}
-		}
-	}
-	return nil
-}
-
 // refuseUnauditable is the answer to a command that require_upstream forbids.
 // Handle closes the connection after sending it.
 func (h *Handler) refuseUnauditable() *pb.ServerMessage {
@@ -1115,21 +1003,15 @@ func (h *Handler) handleAccept(acceptMsg *pb.AcceptMessage) (*pb.ServerMessage, 
 	// Apply the three-tier runcwd fallback logic before processing
 	h.applyRuncwdFallback(acceptMsg)
 
-	// Validate required fields, matching C sudo_logsrvd behavior.
 	info := newEventInfo(acceptMsg.InfoMsgs)
-	for _, field := range []string{"submituser", "submithost", "runuser", "command"} {
-		if info.strings[field] == "" {
-			return nil, fmt.Errorf("AcceptMessage missing required field: %s", field)
-		}
-	}
-
 	sessionUUID := uuid.NewV4()
 	h.logID = sessionUUID.String() // Store UUID string for logging
 	// Retained so the ExitMessage, which carries no identifying fields of its
 	// own, can be logged against the command it belongs to.
 	h.acceptInfo = info
 
-	if !acceptMsg.ExpectIobufs {
+	h.eventOnly = !acceptMsg.ExpectIobufs
+	if h.eventOnly {
 		resp, evErr := h.handleEventOnlyAccept(sessionUUID, acceptMsg)
 		// A refused session was not stored, so it is not logged as accepted;
 		// processMessage records it as an alert instead. The refusal does not

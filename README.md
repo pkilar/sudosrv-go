@@ -423,6 +423,30 @@ A sub-command inside a session is logged as accepted before it is stored. If
 storing it then fails, the alert follows that line: the command is in the event
 log but not in the session.
 
+### Messages the server refuses
+
+Both modes apply the same checks before anything is stored, journalled or
+acknowledged, so a relay accepts nothing that the server it delivers to would
+refuse for its content. A refused message gets an error, the connection is
+closed, and no part of the message is kept. These match `sudo_logsrvd`:
+
+- an accept or reject needs `submit_time` and non-empty `submituser`,
+  `submithost`, `runuser` and `command`; a reject also needs a reason;
+- an alert needs `alert_time` and a reason, and, if it carries any info values,
+  the same four;
+- user, group and host names and paths have length limits, and `runuid` and
+  `rungid` must be valid IDs;
+- an exit needs a non-negative `exit_value`, and a signal of at most 10
+  characters from `A-Z`, `0-9`, `+` and `-`;
+- I/O, window size and suspend messages need a delay (I/O buffers also data),
+  and are refused in a session that records no I/O;
+- an empty message is refused.
+
+One check is this server's own: the accept that starts a session is refused if a
+user, group, host or command name in it is `..`, which cannot be part of a log
+path. A relay cannot know the upstream's `iolog_dir` template or the state of
+its disk, so those can still make it refuse a journal (`*.log.rejected`).
+
 ### A note on relay TLS verification
 
 When `use_tls` is on, the upstream's certificate chain **and** hostname are

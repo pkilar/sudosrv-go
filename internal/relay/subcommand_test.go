@@ -18,9 +18,9 @@ func subCommandAccept(cmd string) *pb.ClientMessage {
 	return &pb.ClientMessage{Type: &pb.ClientMessage_AcceptMsg{AcceptMsg: &pb.AcceptMessage{
 		SubmitTime:   &pb.TimeSpec{TvSec: 2},
 		ExpectIobufs: false, // sub-commands reuse the session's I/O log
-		InfoMsgs: []*pb.InfoMessage{{
+		InfoMsgs: identified(&pb.InfoMessage{
 			Key: "command", Value: &pb.InfoMessage_Strval{Strval: cmd},
-		}},
+		}),
 	}}}
 }
 
@@ -296,8 +296,8 @@ func ioAcceptMsg(command string) *pb.AcceptMessage {
 	return &pb.AcceptMessage{
 		SubmitTime:   &pb.TimeSpec{TvSec: 1},
 		ExpectIobufs: true,
-		InfoMsgs: []*pb.InfoMessage{{
+		InfoMsgs: identified(&pb.InfoMessage{
 			Key: "command", Value: &pb.InfoMessage_Strval{Strval: command},
-		}},
+		}),
 	}
 }

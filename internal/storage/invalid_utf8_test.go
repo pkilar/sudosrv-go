@@ -120,13 +120,13 @@ func TestInvalidUTF8IsStoredAsVisibleEscapes(t *testing.T) {
 			s := startSession(t, cfg, badAccept(bad.raw))
 			send(t, s, outputMsg("shown"))
 			send(t, s, &pb.ClientMessage{Type: &pb.ClientMessage_ExitMsg{ExitMsg: &pb.ExitMessage{
-				Signal: "SIG" + bad.raw, DumpedCore: true,
+				Signal: "KILL", DumpedCore: true,
 			}}})
 			if err := s.Close(); err != nil {
 				t.Fatal(err)
 			}
 			want := badAcceptStored(bad.stored)
-			want["signal"] = "SIG" + bad.stored
+			want["signal"] = "KILL"
 			assertLogJSONHolds(t, s.sessionDir, want)
 			assertSudoReadableLogJSON(t, s.sessionDir)
 			assertSudoreplayReads(t, cfg.LogDirectory, s.sessionDir, "shown")
@@ -152,7 +152,7 @@ func TestInvalidUTF8InEventsIsStoredAsVisibleEscapes(t *testing.T) {
 					strListMsg("runargv", "x", bad.raw),
 					strInfoMsg("k"+bad.raw, "v"),
 				}
-				send(t, s, alertClientMsg("alert "+bad.raw, info...))
+				send(t, s, alertClientMsg("alert "+bad.raw, identified(info...)...))
 				send(t, s, subAcceptMsg(info...))
 				send(t, s, subRejectMsg("reject "+bad.raw, info...))
 
@@ -210,11 +210,11 @@ func TestRestartKeepsTheEscapesAsTheyWere(t *testing.T) {
 	resumed := restartAfter(t, cfg, s)
 	send(t, resumed, alertClientMsg("after \xfe"))
 	send(t, resumed, &pb.ClientMessage{Type: &pb.ClientMessage_ExitMsg{ExitMsg: &pb.ExitMessage{
-		Signal: "SIG\xfe",
+		Signal: "KILL",
 	}}})
 
 	want := badAcceptStored(`\xff`)
-	want["signal"] = `SIG\xfe`
+	want["signal"] = "KILL"
 	assertLogJSONHolds(t, resumed.sessionDir, want)
 	readValidUTF8(t, resumed.sessionDir, fileEvents)
 	if got := readEvents(t, resumed.sessionDir, eventAlert); len(got) != 1 || got[0]["reason"] != `after \xfe` {

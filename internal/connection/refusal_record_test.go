@@ -15,6 +15,7 @@ import (
 
 	"sudosrv/internal/config"
 	"sudosrv/internal/eventlog"
+	"sudosrv/internal/protocol"
 	"sudosrv/internal/relay"
 	pb "sudosrv/pkg/sudosrv_proto"
 
@@ -172,7 +173,7 @@ func TestRefusedCommandIsRecordedOnce(t *testing.T) {
 		},
 		{
 			name: "host name over its bound", cfg: templatedLocalConfig,
-			replace: map[string]string{"submithost": strings.Repeat("h", evlogHostNameMax+1)},
+			replace: map[string]string{"submithost": strings.Repeat("h", protocol.HostNameMax+1)},
 			cause:   "submithost is 1024 bytes",
 		},
 	}
@@ -229,7 +230,7 @@ func TestOversizedFieldIsBoundedInRefusalRecord(t *testing.T) {
 	lh := startHandler(t, templatedLocalConfig(t), nil)
 
 	// One byte of padding puts a two-byte character across the bound.
-	command := "/" + strings.Repeat("é", evlogPathMax)
+	command := "/" + strings.Repeat("é", protocol.PathMax)
 	lh.send(t, acceptWith(false, map[string]string{"command": command}))
 	if lh.reply(t).GetError() == "" {
 		t.Fatal("no error reply")
@@ -241,8 +242,8 @@ func TestOversizedFieldIsBoundedInRefusalRecord(t *testing.T) {
 		t.Fatalf("got %d records, want 1", len(got))
 	}
 	logged, _ := got[0]["command"].(string)
-	if len(logged) > evlogPathMax || len(logged) < evlogPathMax-1 || !strings.HasPrefix(command, logged) {
-		t.Errorf("command logged with %d bytes, want the first %d bytes of it, cut at a character", len(logged), evlogPathMax)
+	if len(logged) > protocol.PathMax || len(logged) < protocol.PathMax-1 || !strings.HasPrefix(command, logged) {
+		t.Errorf("command logged with %d bytes, want the first %d bytes of it, cut at a character", len(logged), protocol.PathMax)
 	}
 }
 
@@ -380,7 +381,7 @@ func TestRefusedSubCommandNamesItsSession(t *testing.T) {
 		accepts int
 	}{
 		"store fails":      {map[string]string{"command": "/bin/id"}, "disk on fire", 1},
-		"field over bound": {map[string]string{"command": "/bin/id", "runuser": strings.Repeat("r", evlogLoginNameMax+1)}, "runuser is 256 bytes", 0},
+		"field over bound": {map[string]string{"command": "/bin/id", "runuser": strings.Repeat("r", protocol.LoginNameMax+1)}, "runuser is 256 bytes", 0},
 	} {
 		t.Run(name, func(t *testing.T) {
 			records := eventRecordsToFile(t)

@@ -125,8 +125,10 @@ type Session struct {
 	// sub-command. Also pre-set for event-only sessions, which get no replay
 	// at all. See NewSession and HandleClientMessage.
 	initialAcceptSeen atomic.Bool
-	wg                sync.WaitGroup
-	cacheFileName     string
+	// eventOnly is set for a session that records no I/O.
+	eventOnly     bool
+	wg            sync.WaitGroup
+	cacheFileName string
 	// mu serializes everything that touches the journal: appends, syncs and the
 	// close. It protects the fields down to lastCommitTime.
 	mu        sync.Mutex
@@ -207,6 +209,7 @@ func NewSession(ctx context.Context, sessionUUID uuid.UUID, acceptMsg *pb.Accept
 	// upstream audit trail silently lose the first intercepted command.
 	// Conformance: PROTO-015.
 	s.initialAcceptSeen.Store(!acceptMsg.GetExpectIobufs())
+	s.eventOnly = !acceptMsg.GetExpectIobufs()
 	s.phase.Store(&phaseWriting)
 
 	s.wg.Go(s.run) // Start the single, durable goroutine for this session.
@@ -219,6 +222,11 @@ func NewSession(ctx context.Context, sessionUUID uuid.UUID, acceptMsg *pb.Accept
 // require_upstream set it refuses, before anything is created, when the
 // upstream cannot be reached.
 func openSession(ctx context.Context, sessionUUID uuid.UUID, first *pb.ClientMessage, cfg *config.RelayConfig, onDone func()) (*Session, error) {
+	// Refused before the upstream is tried or anything is written: the server
+	// at the other end would refuse it after it had been acknowledged.
+	if err := protocol.ValidateClientMessage(first, protocol.NoSession); err != nil {
+		return nil, err
+	}
 	// Fail-closed check, before anything is created on disk: if the operator
 	// requires an auditable path to exist, prove one does before letting the
 	// command run. Full connect (including TLS) rather than a bare TCP dial, so
@@ -308,10 +316,12 @@ func NewRestartSession(ctx context.Context, restartMsg *pb.RestartMessage, cfg *
 	var sessionUUID uuid.UUID
 	copy(sessionUUID[:], decoded[:16])
 
-	resumePoint := restartMsg.GetResumePoint()
-	if err := checkResumePoint(resumePoint); err != nil {
+	if err := protocol.ValidateClientMessage(&pb.ClientMessage{
+		Type: &pb.ClientMessage_RestartMsg{RestartMsg: restartMsg},
+	}, protocol.NoSession); err != nil {
 		return nil, fmt.Errorf("relay restart: %w", err)
 	}
+	resumePoint := restartMsg.GetResumePoint()
 
 	cacheFileName := filepath.Join(cfg.RelayCacheDirectory, fmt.Sprintf("%s.log", sessionUUID.String()))
 	claim, err := claimJournal(cacheFileName, 0)
@@ -654,6 +664,21 @@ func (s *Session) HandleClientMessage(msg *pb.ClientMessage) (*pb.ServerMessage,
 		return nil, fmt.Errorf("relay session already received its ExitMessage")
 	case s.ctx.Err() != nil:
 		return nil, fmt.Errorf("relay session cancelled: %w", s.ctx.Err())
+	}
+
+	// Nothing is journalled or acknowledged that the upstream would refuse.
+	open := protocol.IOSession
+	if s.eventOnly {
+		open = protocol.EventSession
+	}
+	if _, ok := msg.Type.(*pb.ClientMessage_AcceptMsg); ok && !s.initialAcceptSeen.Load() {
+		open = protocol.NoSession // the session's own accept
+	}
+	if err := protocol.ValidateClientMessage(msg, open); err != nil {
+		if errors.Is(err, protocol.ErrNoMessage) {
+			err = fmt.Errorf("%w: %w", errNoMessage, err)
+		}
+		return nil, err
 	}
 
 	s.msgCount.Add(1)

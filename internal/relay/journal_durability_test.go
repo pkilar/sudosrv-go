@@ -130,8 +130,8 @@ func everyKind() []*pb.ClientMessage {
 		{Type: &pb.ClientMessage_StderrBuf{StderrBuf: buf()}},
 		{Type: &pb.ClientMessage_WinsizeEvent{WinsizeEvent: &pb.ChangeWindowSize{Delay: &pb.TimeSpec{TvSec: 1}, Rows: 24, Cols: 80}}},
 		{Type: &pb.ClientMessage_SuspendEvent{SuspendEvent: &pb.CommandSuspend{Delay: &pb.TimeSpec{TvSec: 1}, Signal: "TSTP"}}},
-		{Type: &pb.ClientMessage_AlertMsg{AlertMsg: &pb.AlertMessage{Reason: "alert"}}},
-		{Type: &pb.ClientMessage_RejectMsg{RejectMsg: &pb.RejectMessage{Reason: "denied"}}},
+		{Type: &pb.ClientMessage_AlertMsg{AlertMsg: &pb.AlertMessage{AlertTime: &pb.TimeSpec{TvSec: 3}, Reason: "alert"}}},
+		{Type: &pb.ClientMessage_RejectMsg{RejectMsg: &pb.RejectMessage{SubmitTime: &pb.TimeSpec{TvSec: 4}, Reason: "denied", InfoMsgs: identified()}}},
 		subCommandAccept("/usr/bin/id"),
 		exitMsg(),
 	}
@@ -216,7 +216,7 @@ func TestRelayNoCommitPointAfterJournalFailure(t *testing.T) {
 			}
 			t.Run(fault.name+"/"+trigger.name, func(t *testing.T) {
 				s := newJournalSession(t)
-				if _, err := s.HandleClientMessage(&pb.ClientMessage{Type: &pb.ClientMessage_AlertMsg{AlertMsg: &pb.AlertMessage{Reason: "before"}}}); err != nil {
+				if _, err := s.HandleClientMessage(&pb.ClientMessage{Type: &pb.ClientMessage_AlertMsg{AlertMsg: &pb.AlertMessage{AlertTime: &pb.TimeSpec{TvSec: 1}, Reason: "before"}}}); err != nil {
 					t.Fatalf("message before the failure: %v", err)
 				}
 				f := fault.fault
