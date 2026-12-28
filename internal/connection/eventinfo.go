@@ -23,7 +23,7 @@ type eventInfo struct {
 // type for its key is ignored rather than allowed to displace a good one.
 func newEventInfo(msgs []*pb.InfoMessage) *eventInfo {
 	info := &eventInfo{strings: make(map[string]string), lists: make(map[string][]string), numbers: make(map[string][]int64)}
-	for _, msg := range msgs {
+	for _, msg := range protocol.RecordedInfo(msgs) {
 		switch v := msg.GetValue().(type) {
 		case *pb.InfoMessage_Strval:
 			if v.Strval != "" {

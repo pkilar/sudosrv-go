@@ -80,7 +80,9 @@ var infoStringLimits = map[string]int{
 // size of the environment, which travels as one list under one key; the
 // longest key either sends is under 30 bytes.
 const (
-	infoEntriesMax = 1024
+	// InfoEntriesMax is the most entries an info list may hold. It counts what
+	// the client sent: whatever adds to a list has to stop there.
+	InfoEntriesMax = 1024
 	infoKeyMax     = 255
 )
 
@@ -240,8 +242,8 @@ func ValidateClientMessage(msg *pb.ClientMessage, open SessionKind) error {
 // says what it would have said had the client not sent it. It still counts
 // here: a key repeated with no value is as much a repeat as any other.
 func ValidateInfoBounds(msgType string, infoMsgs []*pb.InfoMessage) error {
-	if n := len(infoMsgs); n > infoEntriesMax {
-		return fmt.Errorf("%s: %d info entries, limit is %d", msgType, n, infoEntriesMax)
+	if n := len(infoMsgs); n > InfoEntriesMax {
+		return fmt.Errorf("%s: %d info entries, limit is %d", msgType, n, InfoEntriesMax)
 	}
 	seen := make(map[string]bool, len(infoMsgs))
 	for _, info := range infoMsgs {
@@ -405,14 +407,19 @@ func validateAccept(m *pb.AcceptMessage, open SessionKind) error {
 	// sudo_logsrvd 1.9.17p2 crashes on an I/O session without runargv, which
 	// sudo always sends. A relay that journalled one would take its upstream
 	// down, and then send it again for ever.
-	if m.GetExpectIobufs() && !hasInfo(RecordedInfo(m.GetInfoMsgs()), "runargv") {
+	// An empty list is no better: 1.9.17 reads the second element of the
+	// vector without looking for the first (lib/iolog/iolog_loginfo.c).
+	if m.GetExpectIobufs() && !hasArgv(m.GetInfoMsgs()) {
 		return errors.New("AcceptMessage missing required field: runargv")
 	}
 	return checkPathValues(RecordedInfo(m.GetInfoMsgs()))
 }
 
-func hasInfo(infoMsgs []*pb.InfoMessage, key string) bool {
-	return slices.ContainsFunc(infoMsgs, func(info *pb.InfoMessage) bool { return info.GetKey() == key })
+// hasArgv reports whether runargv is a list of at least one string.
+func hasArgv(infoMsgs []*pb.InfoMessage) bool {
+	return slices.ContainsFunc(infoMsgs, func(info *pb.InfoMessage) bool {
+		return info.GetKey() == "runargv" && len(info.GetStrlistval().GetStrings()) > 0
+	})
 }
 
 func validateReject(m *pb.RejectMessage) error {

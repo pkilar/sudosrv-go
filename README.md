@@ -887,7 +887,8 @@ In both modes, an accept, reject or alert is answered with an error, and nothing
 of it is stored or relayed, when:
 
 - an info key appears twice, contains a NUL byte, or is longer than 255 bytes,
-  or there are more than 1024 entries;
+  or there are more than 1024 entries. The count is of what the client sent:
+  no `runcwd` is derived for a list that is already full;
 - the client sends a key the server writes itself: `alert_time`, `dumped_core`,
   `event_type`, `exit_value`, `expect_iobufs`, `iolog_file`, `iolog_offset`,
   `iolog_path`, `peeraddr`, `reason`, `received_at`, `run_time`,
@@ -897,8 +898,8 @@ of it is stored or relayed, when:
 - `command`, `runuser`, `submituser` or `submithost` is missing, is not a
   string or is empty;
 - `submit_time` or `alert_time` is negative or not normalised;
-- an accept that starts an I/O session has no `runargv` list. Released
-  `sudo_logsrvd` 1.9.17p2 crashes on one.
+- an accept that starts an I/O session has no `runargv` list of at least one
+  string. Released `sudo_logsrvd` 1.9.17p2 crashes on one.
 
 ### Info Entries That Are Not Recorded
 

@@ -713,7 +713,7 @@ func (h *Handler) dispatchMessage(clientMsg *pb.ClientMessage) (*pb.ServerMessag
 		if alertTime := event.AlertMsg.GetAlertTime(); alertTime != nil {
 			slog.Info("Alert details", "alert_time", time.Unix(alertTime.TvSec, int64(alertTime.TvNsec)).UTC())
 		}
-		for _, info := range event.AlertMsg.GetInfoMsgs() {
+		for _, info := range protocol.RecordedInfo(event.AlertMsg.GetInfoMsgs()) {
 			slog.Info("Alert info", "key", eventlog.EscapeInvalidUTF8(info.GetKey()),
 				"value", eventlog.EscapeInvalidUTF8(info.GetStrval()))
 		}
@@ -1076,7 +1076,7 @@ func (h *Handler) waitForRateToken(ctx context.Context) error {
 func (h *Handler) applyRuncwdFallback(acceptMsg *pb.AcceptMessage) {
 	// Create a map for quick lookups of info messages
 	infoMap := make(map[string]string)
-	for _, info := range acceptMsg.InfoMsgs {
+	for _, info := range protocol.RecordedInfo(acceptMsg.InfoMsgs) {
 		if strval := info.GetStrval(); strval != "" {
 			infoMap[info.GetKey()] = strval
 		}
@@ -1119,6 +1119,14 @@ func (h *Handler) setOrUpdateInfoMessage(acceptMsg *pb.AcceptMessage, key, value
 			info.Value = &pb.InfoMessage_Strval{Strval: value}
 			return
 		}
+	}
+
+	// The message is validated again as it is stored or journalled, and by the
+	// upstream of a relay, so a full list takes no more: the value is then not
+	// recorded, and the message stays as the client sent it.
+	if len(acceptMsg.InfoMsgs) >= protocol.InfoEntriesMax {
+		slog.Warn("No room to record a derived value in a full info list", "key", key)
+		return
 	}
 
 	// If not found, add new InfoMessage

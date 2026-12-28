@@ -1251,7 +1251,7 @@
    "status": "PARTIAL",
    "severity": "low",
    "go_source": "internal/connection/handler.go:717-728; internal/storage/se…",
-   "notes": "A hand-built or replayed Accept missing one of the four keys is refused with \"Internal Server Error\" instead of being stored; sudo and sudo_sendlog on live logs are unaffected. An AcceptMessage that opens an I/O session (expect_iobufs) without a runargv key is also refused, in both modes: released sudo_logsrvd 1.9.17p2 dies of a segmentation fault on one, which C does not do by design, and a relay that journalled it would take its upstream down and then resend it for ever. An empty runargv list, an event-only accept and a sub-command accept without the key are stored, as they do not crash it. sudo and sudo_sendlog always send it."
+   "notes": "A hand-built or replayed Accept missing one of the four keys is refused with \"Internal Server Error\" instead of being stored; sudo and sudo_sendlog on live logs are unaffected. An AcceptMessage that opens an I/O session (expect_iobufs) without a runargv list of at least one string is also refused, in both modes: released sudo_logsrvd 1.9.17p2 dies of a segmentation fault without the key and, by its source (lib/iolog/iolog_loginfo.c reads runargv + 1 unchecked), can on an empty list, which C does not do by design, and a relay that journalled it would take its upstream down and then resend it for ever. An event-only accept and a sub-command accept without one are stored, as they do not crash it. sudo and sudo_sendlog always send it."
   },
   {
    "id": "PROTO-015",
