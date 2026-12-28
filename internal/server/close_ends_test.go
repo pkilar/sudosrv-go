@@ -190,6 +190,10 @@ func TestWhichConnectionsEndTheTLSSession(t *testing.T) {
 					TLSCertFile: certPath, TLSKeyFile: keyPath, IdleTimeout: tt.idle, ServerTimeout: tt.wait},
 				LocalStorage: config.LocalStorageConfig{LogDirectory: filepath.Join(dir, "logs"), IologMode: 0o600},
 			})
+			if tt.told == logsrvclient.ShutdownReason {
+				// So that the commit point waited for below comes soon.
+				srv.ctx = connection.WithCommitInterval(srv.ctx, 10*time.Millisecond)
+			}
 			if err := srv.Start(); err != nil {
 				t.Fatalf("Start: %v", err)
 			}

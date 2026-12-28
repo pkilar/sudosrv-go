@@ -21,8 +21,10 @@ import (
 // upstreamCommitInterval is how often an upstream sends a commit point while a
 // session is running: ACK_FREQUENCY, logsrvd/logsrvd.h:44. sudo_logsrvd sends
 // one that long after the first record it has not yet reported. A server of
-// this project sends one only as it stores an I/O record that long after the
-// previous commit point.
+// this project runs the same timer and sends what it had stored at the tick
+// before, so a record is reported one to two intervals after it was stored.
+// Older releases of it send one only as they store an I/O record that long
+// after the previous commit point, which is what awaitCommitLull is for.
 const upstreamCommitInterval = 10 * time.Second
 
 // commitIntervalKey carries a replacement for upstreamCommitInterval in a
@@ -63,7 +65,7 @@ func awaitCommitLull(ctx context.Context, proc protocol.Processor, cfg *config.R
 func confirmUnfinished(ctx context.Context, proc protocol.Processor, cfg *config.RelayConfig, awaitCommit bool, target time.Duration) error {
 	if awaitCommit {
 		patient := clientConfig(cfg)
-		patient.ResponseTimeout = patient.OperationTimeout() + commitInterval(ctx)
+		patient.ResponseTimeout = patient.OperationTimeout() + 2*commitInterval(ctx)
 		if err := logsrvclient.ReadCommitAtLeast(ctx, proc, patient, target); err != nil {
 			return err
 		}

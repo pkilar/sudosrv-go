@@ -44,15 +44,20 @@ func handled(t *testing.T, lh *liveHandler) {
 // microseconds of session time.
 func requireCommit(t *testing.T, lh *liveHandler, micros int32) {
 	t.Helper()
-	reply := lh.reply(t)
+	requirePoint(t, lh.reply(t), micros)
+}
+
+// requirePoint requires reply to be a commit point of micros microseconds.
+func requirePoint(t *testing.T, reply *pb.ServerMessage, micros int32) {
+	t.Helper()
 	point := reply.GetCommitPoint()
 	if point == nil || point.GetTvSec() != 0 || point.GetTvNsec() != micros*1000 {
 		t.Fatalf("reply = %v, want a commit_point of %dus", reply, micros)
 	}
 }
 
-// startRecording opens an I/O session and records one buffer, which is
-// acknowledged at once. It returns the session's log_id.
+// startRecording opens an I/O session, records one buffer and waits for it to be
+// acknowledged. It returns the session's log_id.
 func startRecording(t *testing.T, lh *liveHandler) string {
 	t.Helper()
 	lh.send(t, acceptFrom("alice", true))
@@ -60,8 +65,7 @@ func startRecording(t *testing.T, lh *liveHandler) string {
 	if logID == "" {
 		t.Fatal("no log_id for the accept")
 	}
-	lh.send(t, bufferOf("ttyout", 1))
-	requireCommit(t, lh, 1)
+	requirePoint(t, commitAfter(t, lh, bufferOf("ttyout", 1)), 1)
 	return logID
 }
 
@@ -138,10 +142,11 @@ func TestShutdownSendsNoCommitPointWithNothingNewStored(t *testing.T) {
 					lh.reply(t)
 				}
 				for i, msg := range tc.send {
-					lh.send(t, msg)
 					if i == 0 && msg.GetTtyoutBuf() != nil {
-						requireCommit(t, lh, 1)
+						requirePoint(t, commitAfter(t, lh, msg), 1)
+						continue
 					}
+					lh.send(t, msg)
 				}
 				handled(t, lh)
 

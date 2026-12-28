@@ -122,20 +122,27 @@ func fsyncConfig(t *testing.T) *config.LocalStorageConfig {
 	return cfg
 }
 
-// mustCommit sends msg and requires a commit point for it.
+// mustCommit sends msg and takes it as far as its commit point: an ExitMessage
+// is answered with one, and any other record is made ready for the one that
+// follows later.
 func mustCommit(t *testing.T, s *Session, msg *pb.ClientMessage) {
 	t.Helper()
 	resp, err := s.HandleClientMessage(msg)
-	if err != nil || resp.GetCommitPoint() == nil {
-		t.Fatalf("%T: response %v, error %v; want a commit point", msg.Type, resp, err)
+	if err != nil {
+		t.Fatalf("%T: %v", msg.Type, err)
 	}
-}
-
-// nextCommitDue makes the next I/O message due a commit point.
-func nextCommitDue(s *Session) {
-	s.fileMux.Lock()
-	defer s.fileMux.Unlock()
-	s.lastCommitTime = s.lastCommitTime.Add(-commitPointInterval)
+	if msg.GetExitMsg() != nil {
+		if resp.GetCommitPoint() == nil {
+			t.Fatalf("%T: response %v; want a commit point", msg.Type, resp)
+		}
+		return
+	}
+	if resp != nil {
+		t.Fatalf("%T: response %v; want none", msg.Type, resp)
+	}
+	if err := s.Commit(); err != nil {
+		t.Fatalf("%T: commit: %v", msg.Type, err)
+	}
 }
 
 // fsyncLayouts are the ways a session directory comes to be. top is the
@@ -180,7 +187,6 @@ func TestFsyncOnCommitSyncsBeforeEveryCommitPoint(t *testing.T) {
 				log.assertDurable(t, top, dir)
 
 				// ttyin is created by this message.
-				nextCommitDue(s)
 				mustCommit(t, s, ttyinMsg("typed"))
 				log.assertDurable(t, top, dir)
 
@@ -243,8 +249,8 @@ func failSyncOf(suffix string) func(string) error {
 // open to a restart.
 func TestFsyncFailureWithholdsCommitPoint(t *testing.T) {
 	messages := map[string]*pb.ClientMessage{
-		"first commit point": ttyoutMsg("first"),
-		"final commit point": exitClientMsg(),
+		"periodic commit point": ttyoutMsg("first"),
+		"final commit point":    exitClientMsg(),
 	}
 	targets := map[string]func(dir string) string{
 		"stream file":       func(string) string { return "/ttyout" },
@@ -260,6 +266,9 @@ func TestFsyncFailureWithholdsCommitPoint(t *testing.T) {
 				log.fail = failSyncOf(suffix(s.sessionDir))
 
 				resp, err := s.HandleClientMessage(msg)
+				if msg.GetExitMsg() == nil && err == nil {
+					err = s.Commit()
+				}
 				if resp != nil || !errors.Is(err, errSync) {
 					t.Fatalf("response %v, error %v; want no response and the sync failure", resp, err)
 				}
@@ -268,6 +277,9 @@ func TestFsyncFailureWithholdsCommitPoint(t *testing.T) {
 				log.fail = nil
 				if resp, err := s.HandleClientMessage(ttyoutMsg("after")); resp != nil || !errors.Is(err, errSessionFailed) {
 					t.Errorf("after the failure: response %v, error %v; want errSessionFailed", resp, err)
+				}
+				if err := s.Commit(); !errors.Is(err, errSessionFailed) {
+					t.Errorf("commit after the failure: %v, want errSessionFailed", err)
 				}
 				info, err := os.Stat(filepath.Join(s.sessionDir, fileTiming))
 				if err != nil {
@@ -346,7 +358,6 @@ func TestWithoutFsyncOnCommitNothingMoreIsSynced(t *testing.T) {
 
 			s := startSession(t, cfg, createTestAcceptMessage())
 			mustCommit(t, s, ttyoutMsg("first"))
-			nextCommitDue(s)
 			mustCommit(t, s, ttyinMsg("typed"))
 			mustCommit(t, s, exitClientMsg())
 			if log.calls != 0 {

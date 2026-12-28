@@ -86,8 +86,7 @@ func TestOutOfRangeDelaysAndSizesWriteNothing(t *testing.T) {
 				lh := startHandler(t, validationConfig(t, mode, dir), nil)
 				lh.send(t, openingAccept(ioOpen))
 				lh.reply(t)
-				lh.send(t, ttyoutOf(&pb.TimeSpec{TvSec: 1}, "good"))
-				if lh.reply(t).GetCommitPoint() == nil {
+				if commitAfter(t, lh, ttyoutOf(&pb.TimeSpec{TvSec: 1}, "good")).GetCommitPoint() == nil {
 					t.Fatal("no commit point for the good buffer")
 				}
 

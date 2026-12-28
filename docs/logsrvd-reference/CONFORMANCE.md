@@ -8,20 +8,20 @@
 
 | Subsystem | Reqs | MATCH | INTENTIONAL | PARTIAL | DIVERGENT | ABSENT | NA |
 |---|--:|--:|--:|--:|--:|--:|--:|
-| [Daemon Architecture & Connection Lifecycle](01-architecture.md) | 45 | 14 | 3 | 15 | 5 | 6 | 2 |
-| [Wire Protocol & Message State Machine](02-protocol.md) | 54 | 31 | 5 | 11 | 5 | 0 | 2 |
+| [Daemon Architecture & Connection Lifecycle](01-architecture.md) | 45 | 14 | 4 | 14 | 5 | 6 | 2 |
+| [Wire Protocol & Message State Machine](02-protocol.md) | 54 | 31 | 6 | 10 | 5 | 0 | 2 |
 | [Configuration Surface & Defaults](03-configuration.md) | 69 | 16 | 17 | 10 | 8 | 13 | 5 |
 | [Local I/O Log Storage Format](04-local-storage.md) | 51 | 26 | 5 | 11 | 7 | 2 | 0 |
-| [Relay Mode & Store-and-Forward](05-relay.md) | 54 | 24 | 10 | 8 | 6 | 1 | 5 |
+| [Relay Mode & Store-and-Forward](05-relay.md) | 54 | 24 | 11 | 7 | 6 | 1 | 5 |
 | [TLS, Authentication & Security Posture](06-tls-and-security.md) | 41 | 13 | 2 | 14 | 3 | 8 | 1 |
 | [Producer-Side Recording & Timing](07-producer.md) | 8 | 7 | 0 | 0 | 1 | 0 | 0 |
-| **Total** | **322** | **131** | **42** | **69** | **35** | **30** | **15** |
+| **Total** | **322** | **131** | **45** | **66** | **35** | **30** | **15** |
 
 Severity of the 176 requirements that are not `MATCH`/`NA`:
 
 | breaking | high | medium | low | informational |
 |--:|--:|--:|--:|--:|
-| 0 | 0 | 0 | 137 | 39 |
+| 0 | 0 | 0 | 134 | 42 |
 
 ## Priority findings
 
@@ -70,7 +70,7 @@ Spec: [`01-architecture.md`](01-architecture.md)
 | `ARCH-031` | Server messages are queued, never written inline | MATCH | none | `internal/protocol/processor.go:235-256, internal/connection…` | — |
 | `ARCH-032` | Write event lifetime and drain-triggered close | PARTIAL | low | `internal/connection/handler.go:314-327, internal/connection…` | Nothing distinguishes the two for a client in a normal session. The SHUTDOWN gap is graded under ARCH-039. |
 | `ARCH-033` | TLS read/write cross-dispatch | NA | none | `—` | crypto/tls resolves WANT_READ/WANT_WRITE inversion inside a single blocking Read or Write over the netpoller; there is no application-visible half-handshake to re-dispatch, no temporary_wri… |
-| `ARCH-034` | Periodic commit timer: 10 s, one-shot, re-armed by I/O | PARTIAL | low | `internal/storage/session.go:1219-1224, internal/storage/ses…` | Restart accuracy only: after an abrupt disconnect during a quiet period the client resumes from a slightly older commit point and re-sends a little more I/O. No shipped client blocks on int… |
+| `ARCH-034` | Periodic commit timer: 10 s, one-shot, re-armed by I/O | INTENTIONAL | informational | `internal/connection/commit_cadence.go` | One timer per I/O session, started by the first record and stopped once everything stored is acknowledged, but it lags C by one interval (see PROTO-033). A client that resumes after an abru… |
 | `ARCH-035` | `ExitMessage` handling: final commit point, or immediate fi… | MATCH | none | `internal/protocol/validate.go (validateExit)` | — |
 | `ARCH-036` | State admissibility per message type | PARTIAL | low | `internal/connection/handler.go (dispatchMessage, Handle)` | Every message type gets C's answer in every state it is read in, "protocol error" in a session without an I/O log included. Nothing is processed after the ExitMessage, where C still works t… |
 | `ARCH-037` | State transitions on Accept/Reject/Restart | PARTIAL | low | `internal/connection/handler.go:713-784, internal/connection…` | After a denied command the socket lingers until the client closes it — which the stock client does. Only a non-stock peer leaks a slot, and now that idle_timeout defaults to off it leaks in… |
@@ -121,7 +121,7 @@ Spec: [`02-protocol.md`](02-protocol.md)
 | `PROTO-030` | Elapsed time accumulates delays from IoBuffer, ChangeWindow… | MATCH | none | `internal/storage/session.go:1207,1255,1277; internal/relay/…` | — |
 | `PROTO-031` | `commit_point` is one global cumulative value per connectio… | MATCH | none | `internal/storage/session.go:60-66,1238-1246; internal/relay…` | — |
 | `PROTO-032` | `commit_point` carries elapsed time since command start, no… | MATCH | none | `internal/storage/session.go:1238-1246; internal/relay/sessi…` | — |
-| `PROTO-033` | Periodic commit cadence: a one-shot 10-second timer, re-arm… | PARTIAL | low | `internal/storage/session.go:1219-1226; internal/relay/sessi…` | Cadence differs on the wire (one early commit point, no trailing one); harmless because the client only requires the post-Exit commit point, which is unconditional (PROTO-035), and handle_c… |
+| `PROTO-033` | Periodic commit cadence: a one-shot 10-second timer, re-arm… | INTENTIONAL | informational | `internal/connection/commit_cadence.go; internal/connection/…` | C's timer, started by the I/O, with one interval of lag: each tick sends the position taken at the previous tick and takes the next, so a record is acknowledged 10 to 20 s after it was stor… |
 | `PROTO-034` | I/O logs are flushed to disk before each commit point when… | MATCH | none | `internal/storage/session.go:1189-1217` | — |
 | `PROTO-035` | On ExitMessage with `log_io`, a final commit point is sched… | MATCH | none | `internal/storage/session.go:944-952; internal/relay/session…` | — |
 | `PROTO-036` | Sending the final commit point transitions `EXITED` → `FINI… | MATCH | none | `internal/connection/handler.go:274-300` | — |
@@ -318,7 +318,7 @@ Spec: [`05-relay.md`](05-relay.md)
 | `RELAY-032` | `store_first` answers the client immediately, without the u… | MATCH | none | `internal/connection/handler.go:487-493,201-301` | — |
 | `RELAY-033` | `store_first` `log_id` is base64 of the journal UUID with a… | MATCH | none | `internal/relay/session.go:159-161,539-545; internal/connect…` | — |
 | `RELAY-034` | A sub-command Accept during a journalled session reuses the… | MATCH | none | `internal/relay/session.go:611-629; internal/connection/hand…` | — |
-| `RELAY-035` | `store_first` generates local commit points on the normal s… | PARTIAL | low | `internal/relay/session.go:598-675,61-62,532-551` | Benign for the stock client, which only needs the final value to leave CLOSING (log_client.c handle_commit_point); an idle session simply gets its next commit late. |
+| `RELAY-035` | `store_first` generates local commit points on the normal s… | INTENTIONAL | informational | `internal/connection/commit_cadence.go; internal/relay/sessi…` | Relay mode runs the same lagging timer as local mode (PROTO-033), after syncing the journal and its directory, and answers the exit at once. The client cannot tell it from a local server. |
 | `RELAY-036` | `journal_restart()` resolves the log_id to `incoming/<uuid>… | PARTIAL | low | `internal/relay/session.go:283-345; internal/relay/ownership…` | A malformed log_id yields 'no cached session for log_id' instead of 'unable to parse log_id'. No behavioral difference beyond the message. |
 | `RELAY-037` | Journal seek must land exactly on the resume point | INTENTIONAL | low | `internal/relay/restart.go:16-92; internal/relay/session.go:…` | Refuses a resume_point that is missing, malformed or past the elapsed time held, and an owned, missing, complete or unparseable journal. One inside the journal need not be a record boundary… |
 | `RELAY-038` | After a restart, journal writes overwrite from the seek pos… | INTENTIONAL | low | `internal/relay/session.go:283-345; internal/relay/restart.g…` | C's garbage-trailing-record wart cannot occur: a torn last record, or a tail of zero bytes (which would read as empty records), is truncated away before anything is appended. An empty or un… |

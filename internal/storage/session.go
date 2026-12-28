@@ -41,10 +41,6 @@ import (
 	"google.golang.org/protobuf/proto"
 )
 
-// commitPointInterval matches C sudo_logsrvd's ACK_FREQUENCY (10 seconds).
-// Commit points are only sent when this interval has elapsed since the last one.
-const commitPointInterval = 10 * time.Second
-
 // Session handles saving I/O logs for one session to the local filesystem.
 //
 // Lock ordering (must be observed by any code added later):
@@ -71,15 +67,14 @@ type Session struct {
 	timingFile  *os.File
 	// cumulativeDelay is a SINGLE counter summed across every I/O, winsize, and
 	// suspend delay — mirroring C sudo_logsrvd's one closure->elapsed_time. Every
-	// commit_point (periodic and the final one on Exit) reports this value, which
-	// is exactly what the client compares against its own global elapsed time
-	// before leaving the CLOSING state. A per-stream value would never satisfy
+	// commit_point is taken from this clock, the final one on Exit being exactly
+	// what the client compares against its own global elapsed time before
+	// leaving the CLOSING state. A per-stream value would never satisfy
 	// the client's committed==elapsed equality for multi-stream sessions.
 	cumulativeDelay time.Duration
 	logMeta         map[string]any
 	events          eventSidecar    // alerts, sub-commands and restarts
 	passwordFilter  *PasswordFilter // Password filtering for security
-	lastCommitTime  time.Time       // Tracks when last commit point was sent
 	fileMux         sync.Mutex
 	closeOnce       sync.Once
 	isInitialized   bool
@@ -1487,15 +1482,15 @@ func (s *Session) store(msg *pb.ClientMessage) (*pb.ServerMessage, error) {
 	case *pb.ClientMessage_RejectMsg:
 		return s.handleSubCommandReject(event.RejectMsg)
 	case *pb.ClientMessage_TtyinBuf:
-		return s.writeIoEntry("ttyin", event.TtyinBuf.Delay, event.TtyinBuf.Data)
+		return nil, s.writeIoEntry("ttyin", event.TtyinBuf.Delay, event.TtyinBuf.Data)
 	case *pb.ClientMessage_TtyoutBuf:
-		return s.writeIoEntry("ttyout", event.TtyoutBuf.Delay, event.TtyoutBuf.Data)
+		return nil, s.writeIoEntry("ttyout", event.TtyoutBuf.Delay, event.TtyoutBuf.Data)
 	case *pb.ClientMessage_StdinBuf:
-		return s.writeIoEntry("stdin", event.StdinBuf.Delay, event.StdinBuf.Data)
+		return nil, s.writeIoEntry("stdin", event.StdinBuf.Delay, event.StdinBuf.Data)
 	case *pb.ClientMessage_StdoutBuf:
-		return s.writeIoEntry("stdout", event.StdoutBuf.Delay, event.StdoutBuf.Data)
+		return nil, s.writeIoEntry("stdout", event.StdoutBuf.Delay, event.StdoutBuf.Data)
 	case *pb.ClientMessage_StderrBuf:
-		return s.writeIoEntry("stderr", event.StderrBuf.Delay, event.StderrBuf.Data)
+		return nil, s.writeIoEntry("stderr", event.StderrBuf.Delay, event.StderrBuf.Data)
 	case *pb.ClientMessage_WinsizeEvent:
 		return s.handleWinsize(event.WinsizeEvent)
 	case *pb.ClientMessage_SuspendEvent:
@@ -1761,15 +1756,15 @@ func (s *Session) updateLogJSON() (err error) {
 }
 
 // writeIoEntry writes I/O data and a corresponding timing entry.
-func (s *Session) writeIoEntry(streamName string, delay *pb.TimeSpec, data []byte) (*pb.ServerMessage, error) {
+func (s *Session) writeIoEntry(streamName string, delay *pb.TimeSpec, data []byte) error {
 	streamInfo, ok := streamMap[streamName]
 	if !ok {
-		return nil, fmt.Errorf("unknown stream name: %s", streamName)
+		return fmt.Errorf("unknown stream name: %s", streamName)
 	}
 
 	// Ensure the stream file exists (on-demand creation for stdin/ttyin)
 	if err := s.ensureStreamFile(streamName); err != nil {
-		return nil, fmt.Errorf("failed to create stream file %s: %w", streamName, err)
+		return fmt.Errorf("failed to create stream file %s: %w", streamName, err)
 	}
 
 	// Apply password filtering if enabled -- to the TTY streams ONLY.
@@ -1812,13 +1807,13 @@ func (s *Session) writeIoEntry(streamName string, delay *pb.TimeSpec, data []byt
 	}
 
 	if _, err := writer.Write(dataToWrite); err != nil {
-		return nil, err
+		return err
 	}
 
 	// Flush gzip writer if using compression (equivalent to sudo's Z_SYNC_FLUSH)
 	if compressed {
 		if err := gzWriter.Flush(); err != nil {
-			return nil, fmt.Errorf("failed to flush gzip writer for %s: %w", streamName, err)
+			return fmt.Errorf("failed to flush gzip writer for %s: %w", streamName, err)
 		}
 	}
 
@@ -1832,22 +1827,28 @@ func (s *Session) writeIoEntry(streamName string, delay *pb.TimeSpec, data []byt
 		len(dataToWrite))
 	slog.Debug("Writing timing entry", "log_id", s.logID, "stream", streamName, "record", strings.TrimSpace(timingRecord))
 	if _, err := s.timingFile.WriteString(timingRecord); err != nil {
-		return nil, err
+		return err
 	}
 
-	// Only send commit points at commitPointInterval, matching C sudo_logsrvd's ACK_FREQUENCY.
-	// The first I/O event always sends one (zero-value lastCommitTime guarantees this).
-	if time.Since(s.lastCommitTime) >= commitPointInterval {
-		if s.config.FsyncOnCommit {
-			if err := s.syncBeforeCommit(); err != nil {
-				return nil, err
-			}
-		}
-		s.lastCommitTime = time.Now()
-		return s.commitPointMsg(), nil
-	}
+	return nil
+}
 
-	return nil, nil
+// Commit makes what the session has stored as durable as a commit_point that
+// covers it requires, which is nothing more unless fsync_on_commit is set.
+func (s *Session) Commit() error {
+	s.fileMux.Lock()
+	defer s.fileMux.Unlock()
+	if s.failed != nil {
+		return fmt.Errorf("%w: %w", errSessionFailed, s.failed)
+	}
+	if !s.config.FsyncOnCommit {
+		return nil
+	}
+	if err := s.syncBeforeCommit(); err != nil {
+		s.failed = err
+		return err
+	}
+	return nil
 }
 
 // syncBeforeCommit makes everything a commit point is about to cover durable:

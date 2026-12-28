@@ -138,14 +138,8 @@ func resumeAndExit(t *testing.T, cfg *config.Config, logID string, point, total 
 			t.Fatalf("restart reply = %v, want the log_id", reply)
 		}
 	}
-	for i, msg := range rest {
+	for _, msg := range rest {
 		lh.send(t, msg)
-		// The first I/O record of a connection is acknowledged at once.
-		if i == 0 {
-			if reply := lh.reply(t); reply.GetCommitPoint() == nil {
-				t.Fatalf("reply = %v, want a commit_point", reply)
-			}
-		}
 	}
 	lh.send(t, exitOf(0, ""))
 	requireCommit(t, lh, total)
@@ -153,59 +147,84 @@ func resumeAndExit(t *testing.T, cfg *config.Config, logID string, point, total 
 	lh.expectReturned(t)
 }
 
-// The whole exchange is waiting in the server's socket when it shuts down, at
-// no particular point of it. Unless the exit is stored, the client must not be
-// told of as much as it sent.
+// The whole of a session's end is waiting in the server's socket when it shuts
+// down, at no particular point of it. Unless the exit is stored, the client must
+// not be told of as much as it sent.
 func TestShutdownNeverAcknowledgesASessionWhoseExitIsNotStored(t *testing.T) {
-	// A commit_point for everything stored fails about one round in 250, with
+	// A commit_point for everything stored fails about one round in 200, with
 	// the race detector and without, so this many rounds cannot miss it.
 	const rounds = 2000
-	const sent = 3 * time.Microsecond
-
-	cfg := localCommitConfig(t, false, false)
-	listener, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatalf("listen: %v", err)
+	out := func(micros int32) *pb.ClientMessage { return bufferOf("ttyout", micros) }
+	cases := map[string]struct {
+		// before is sent, and then the server's timer is left to tick several
+		// times before the rest, end, arrives along with the exit.
+		before, end []*pb.ClientMessage
+		sent        time.Duration
+		rounds      int
+	}{
+		"one record":      {end: []*pb.ClientMessage{out(3)}, sent: 3 * time.Microsecond, rounds: rounds},
+		"three records":   {end: []*pb.ClientMessage{out(1), out(1), out(1)}, sent: 3 * time.Microsecond, rounds: rounds},
+		"zero-delay tail": {end: []*pb.ClientMessage{out(3), out(0)}, sent: 3 * time.Microsecond, rounds: rounds},
+		"a record after a pause longer than the interval": {
+			before: []*pb.ClientMessage{out(1)}, end: []*pb.ClientMessage{out(2)}, sent: 3 * time.Microsecond, rounds: 100,
+		},
 	}
-	t.Cleanup(func() { _ = listener.Close() })
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			cfg := localCommitConfig(t, false, false)
+			listener, err := net.Listen("tcp", "127.0.0.1:0")
+			if err != nil {
+				t.Fatalf("listen: %v", err)
+			}
+			t.Cleanup(func() { _ = listener.Close() })
+			before := encoded(t, tc.before...)
+			end := encoded(t, append(tc.end, exitOf(0, ""))...)
 
-	var exchange bytes.Buffer
-	encoder := protocol.NewProcessor(nil, &exchange)
-	for _, msg := range []*pb.ClientMessage{
-		bufferOf("ttyout", 1), bufferOf("ttyout", 1), bufferOf("ttyout", 1), exitOf(0, ""),
-	} {
+			wrong := 0
+			for range tc.rounds {
+				acknowledged := shutdownRound(t, listener, cfg, before, end)
+				logs, err := filepath.Glob(filepath.Join(cfg.LocalStorage.LogDirectory, "alice", "*", "*", "*", "log.json"))
+				if err != nil || len(logs) != 1 {
+					t.Fatalf("log.json = %v, %v; want one", logs, err)
+				}
+				meta, err := os.ReadFile(logs[0])
+				if err != nil {
+					t.Fatalf("ReadFile: %v", err)
+				}
+				if acknowledged >= tc.sent && !bytes.Contains(meta, []byte(`"exit_value"`)) {
+					wrong++
+				}
+				// So that the sessions do not pile up.
+				if err := os.RemoveAll(cfg.LocalStorage.LogDirectory); err != nil {
+					t.Fatalf("RemoveAll: %v", err)
+				}
+			}
+			if wrong > 0 {
+				t.Errorf("%d of %d sessions were acknowledged for all the client sent without their exit stored", wrong, tc.rounds)
+			}
+		})
+	}
+}
+
+// encoded is msgs as they go over the wire.
+func encoded(t *testing.T, msgs ...*pb.ClientMessage) []byte {
+	t.Helper()
+	var wire bytes.Buffer
+	encoder := protocol.NewProcessor(nil, &wire)
+	for _, msg := range msgs {
 		if err := encoder.WriteClientMessage(msg); err != nil {
 			t.Fatalf("encode: %v", err)
 		}
 	}
-
-	wrong := 0
-	for range rounds {
-		acknowledged := shutdownRound(t, listener, cfg, exchange.Bytes())
-		logs, err := filepath.Glob(filepath.Join(cfg.LocalStorage.LogDirectory, "alice", "*", "*", "*", "log.json"))
-		if err != nil || len(logs) != 1 {
-			t.Fatalf("log.json = %v, %v; want one", logs, err)
-		}
-		meta, err := os.ReadFile(logs[0])
-		if err != nil {
-			t.Fatalf("ReadFile: %v", err)
-		}
-		if acknowledged >= sent && !bytes.Contains(meta, []byte(`"exit_value"`)) {
-			wrong++
-		}
-		// So that the sessions do not pile up.
-		if err := os.RemoveAll(cfg.LocalStorage.LogDirectory); err != nil {
-			t.Fatalf("RemoveAll: %v", err)
-		}
-	}
-	if wrong > 0 {
-		t.Errorf("%d of %d sessions were acknowledged for all the client sent without their exit stored", wrong, rounds)
-	}
+	return wire.Bytes()
 }
 
-// shutdownRound serves one connection, writes exchange to it after the accept,
-// shuts the server down a moment later, and returns the last commit_point.
-func shutdownRound(t *testing.T, listener net.Listener, cfg *config.Config, exchange []byte) time.Duration {
+// shutdownRound serves one connection, writes before and then end to it after
+// the accept, shuts the server down a moment later, and returns the last
+// commit_point. If there is a before, the commit timer is short and ticks
+// several times between the two.
+func shutdownRound(t *testing.T, listener net.Listener, cfg *config.Config, before, end []byte) time.Duration {
 	t.Helper()
 	client, err := net.Dial("tcp", listener.Addr().String())
 	if err != nil {
@@ -223,6 +242,10 @@ func shutdownRound(t *testing.T, listener net.Listener, cfg *config.Config, exch
 	ctx, shutDown := context.WithCancel(t.Context())
 	defer shutDown()
 	handler := NewHandlerWithContext(ctx, server, cfg, nil)
+	const interval = 5 * time.Millisecond
+	if len(before) > 0 {
+		handler.commitInterval = interval
+	}
 	var done sync.WaitGroup
 	done.Go(handler.Handle)
 	defer done.Wait()
@@ -241,7 +264,14 @@ func shutdownRound(t *testing.T, listener net.Listener, cfg *config.Config, exch
 			t.Fatalf("read: %v", err)
 		}
 	}
-	if _, err := client.Write(exchange); err != nil {
+	if len(before) > 0 {
+		if _, err := client.Write(before); err != nil {
+			t.Fatalf("write: %v", err)
+		}
+		// Not synchronisation: the passing of time is what is tested.
+		time.Sleep(3 * interval)
+	}
+	if _, err := client.Write(end); err != nil {
 		t.Fatalf("write: %v", err)
 	}
 	// Not synchronisation: it moves the shutdown about within the exchange.

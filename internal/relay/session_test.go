@@ -297,7 +297,7 @@ func TestRelayCommitPoints(t *testing.T) {
 		t.Fatal("Expected log_id response for AcceptMsg")
 	}
 
-	// First I/O event should return a commit point (zero-value lastCommitTime)
+	// An I/O event is journalled and answered with nothing.
 	resp, err = session.HandleClientMessage(&pb.ClientMessage{
 		Type: &pb.ClientMessage_TtyoutBuf{
 			TtyoutBuf: &pb.IoBuffer{
@@ -309,17 +309,11 @@ func TestRelayCommitPoints(t *testing.T) {
 	if err != nil {
 		t.Fatalf("HandleClientMessage(TtyoutBuf) failed: %v", err)
 	}
-	if resp == nil || resp.GetCommitPoint() == nil {
-		t.Fatal("Expected commit point for first I/O event in relay mode")
+	if resp != nil {
+		t.Errorf("first I/O event answered with %v, want nothing", resp)
 	}
 
-	// Verify commit point values
-	cp := resp.GetCommitPoint()
-	if cp.TvSec != 1 || cp.TvNsec != 500000000 {
-		t.Errorf("Commit point mismatch: expected 1.5s, got %d.%09d", cp.TvSec, cp.TvNsec)
-	}
-
-	// Non-I/O events should not return commit points
+	// Non-I/O events should not return commit points either
 	resp, err = session.HandleClientMessage(&pb.ClientMessage{
 		Type: &pb.ClientMessage_WinsizeEvent{
 			WinsizeEvent: &pb.ChangeWindowSize{
@@ -335,17 +329,21 @@ func TestRelayCommitPoints(t *testing.T) {
 		t.Errorf("Expected nil response for non-I/O event, got %v", resp)
 	}
 
-	// Clean up: send exit and close
-	if _, err := session.HandleClientMessage(&pb.ClientMessage{
+	// The exit is answered with the whole of the session's time.
+	resp, err = session.HandleClientMessage(&pb.ClientMessage{
 		Type: &pb.ClientMessage_ExitMsg{ExitMsg: &pb.ExitMessage{ExitValue: 0}},
-	}); err != nil {
-		t.Fatalf("HandleClientMessage(exit) during cleanup: %v", err)
+	})
+	if err != nil {
+		t.Fatalf("HandleClientMessage(exit): %v", err)
+	}
+	if cp := resp.GetCommitPoint(); cp == nil || cp.TvSec != 1 || cp.TvNsec != 600000000 {
+		t.Errorf("final commit point = %v, want 1.6s", cp)
 	}
 	session.Close()
 	waitRelaySession(t, session, 2*time.Second)
 }
 
-func TestRelayCommitPointThrottling(t *testing.T) {
+func TestRelayAnswersNoRecordWithACommitPoint(t *testing.T) {
 	tmpDir := t.TempDir()
 	relayCfg := &config.RelayConfig{
 		RelayCacheDirectory:  tmpDir,
@@ -374,38 +372,16 @@ func TestRelayCommitPointThrottling(t *testing.T) {
 		}
 	}
 
-	// First I/O event: commit point expected
-	resp, err := session.HandleClientMessage(makeIoMsg())
-	if err != nil {
-		t.Fatalf("First I/O event failed: %v", err)
-	}
-	if resp == nil || resp.GetCommitPoint() == nil {
-		t.Fatal("Expected commit point on first relay I/O event")
-	}
-
-	// Subsequent events within throttle window: no commit point
+	// No I/O record is answered as it is journalled: a commit_point sent at once
+	// would cover a session whose exit may be right behind it.
 	for i := range 3 {
-		resp, err = session.HandleClientMessage(makeIoMsg())
+		resp, err := session.HandleClientMessage(makeIoMsg())
 		if err != nil {
-			t.Fatalf("I/O event %d failed: %v", i+2, err)
+			t.Fatalf("I/O event %d failed: %v", i+1, err)
 		}
 		if resp != nil {
-			t.Fatalf("Expected nil for I/O event %d within throttle window, got commit point", i+2)
+			t.Fatalf("I/O event %d answered with %v, want nothing", i+1, resp)
 		}
-	}
-
-	// Backdate lastCommitTime to simulate time passing
-	session.mu.Lock()
-	session.lastCommitTime = time.Now().Add(-commitPointInterval - time.Second)
-	session.mu.Unlock()
-
-	// Next event should return a commit point
-	resp, err = session.HandleClientMessage(makeIoMsg())
-	if err != nil {
-		t.Fatalf("I/O event after interval failed: %v", err)
-	}
-	if resp == nil || resp.GetCommitPoint() == nil {
-		t.Fatal("Expected commit point after throttle interval elapsed")
 	}
 
 	// Clean up
@@ -589,17 +565,17 @@ func TestRelayFinalCommitOnExit(t *testing.T) {
 		t.Fatalf("HandleClientMessage(Accept) failed: %v", err)
 	}
 
-	// ttyout 1.1s -> first I/O event emits a commit point carrying the global total.
+	// ttyout 1.1s: journalled, and answered with nothing.
 	if resp, err := session.HandleClientMessage(&pb.ClientMessage{
 		Type: &pb.ClientMessage_TtyoutBuf{TtyoutBuf: &pb.IoBuffer{Delay: &pb.TimeSpec{TvSec: 1, TvNsec: 100000000}, Data: []byte("out")}},
 	}); err != nil {
 		t.Fatalf("HandleClientMessage(ttyout) failed: %v", err)
-	} else if cp := resp.GetCommitPoint(); cp == nil || cp.TvSec != 1 || cp.TvNsec != 100000000 {
-		t.Fatalf("first commit_point = %v, want 1.1s", cp)
+	} else if resp != nil {
+		t.Fatalf("ttyout answered with %v, want nothing", resp)
 	}
 
 	// winsize 0.4s and stdin 0.5s advance the same clock; neither emits a commit
-	// (winsize is non-I/O; stdin is within the throttle interval).
+	// either.
 	for _, m := range []*pb.ClientMessage{
 		{Type: &pb.ClientMessage_WinsizeEvent{WinsizeEvent: &pb.ChangeWindowSize{Delay: &pb.TimeSpec{TvNsec: 400000000}, Rows: 30, Cols: 90}}},
 		{Type: &pb.ClientMessage_StdinBuf{StdinBuf: &pb.IoBuffer{Delay: &pb.TimeSpec{TvNsec: 500000000}, Data: []byte("in")}}},

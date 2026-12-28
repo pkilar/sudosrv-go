@@ -62,8 +62,6 @@ const (
 	// or sync failed here. What it holds may not all be on disk, so it is
 	// neither resumed nor delivered, only kept.
 	FailedSuffix = ".failed"
-	// commitPointInterval matches C sudo_logsrvd's ACK_FREQUENCY (10 seconds).
-	commitPointInterval = 10 * time.Second
 )
 
 // ErrUpstreamRejected reports that the upstream answered a replay with an error
@@ -133,7 +131,7 @@ type Session struct {
 	finished      chan struct{}
 	cacheFileName string
 	// mu serializes everything that touches the journal: appends, syncs and the
-	// close. It protects the fields down to lastCommitTime.
+	// close. It protects the fields down to cumulativeDelay.
 	mu        sync.Mutex
 	journal   *journal
 	closed    bool // Close was called
@@ -147,7 +145,6 @@ type Session struct {
 	writeDone       chan struct{}
 	writeDoneOnce   sync.Once
 	cumulativeDelay time.Duration // Single elapsed clock summed across all I/O, winsize, and suspend delays (mirrors C closure->elapsed_time)
-	lastCommitTime  time.Time     // When last commit point was sent to client
 	ctx             context.Context
 	end             context.CancelFunc // releases ctx; see cancel
 	// parent is the context the session was created with. It outlives the
@@ -675,17 +672,24 @@ func (s *Session) HandleClientMessage(msg *pb.ClientMessage) (*pb.ServerMessage,
 		return commitPointMsg(s.cumulativeDelay), nil
 	}
 
-	// Throttled periodic commit on I/O events (matches C's ACK_FREQUENCY).
-	// winsize/suspend advance the clock but do not themselves emit a commit.
-	if streamName, _ := extractIoDelay(msg); streamName != "" && time.Since(s.lastCommitTime) >= commitPointInterval {
-		if err := s.journal.sync(); err != nil {
-			return nil, s.journalFailed(err)
-		}
-		s.lastCommitTime = time.Now()
-		return commitPointMsg(s.cumulativeDelay), nil
-	}
-
+	// A record is acknowledged later, on the handler's timer, which calls
+	// Commit: a commit point sent now would cover a session whose exit may be
+	// right behind it.
 	return nil, nil
+}
+
+// Commit makes every record in the journal durable, as a commit_point that
+// covers it requires.
+func (s *Session) Commit() error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed || s.completed {
+		return fmt.Errorf("relay session %s takes no more commits", s.logID)
+	}
+	if err := s.journal.sync(); err != nil {
+		return s.journalFailed(err)
+	}
+	return nil
 }
 
 // journalFailed reports a journal failure, which ends the session: what was

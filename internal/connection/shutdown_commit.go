@@ -12,8 +12,8 @@ import (
 )
 
 // commitClock follows how much of a session's time is stored and how much of
-// that the client has been told, so that more can be acknowledged when the
-// server shuts down.
+// that the client has been told. It says what a commit_point may cover, while
+// the session runs (see commit_cadence.go) and when the server shuts down.
 type commitClock struct {
 	// stored is the session time of everything the session has taken, counted
 	// from the start of the command, and sent that of the last commit_point.
@@ -22,6 +22,14 @@ type commitClock struct {
 	// last record boundary strictly before stored, and so one that a restart
 	// accepts as a resume_point.
 	boundary time.Duration
+	// announced is set once a commit_point has been sent on this connection.
+	announced bool
+	// due is the position taken at the last tick, to be sent at the next one
+	// if isDue is set.
+	due   time.Duration
+	isDue bool
+	// tick is when the next one falls due, zero while nothing waits for one.
+	tick time.Time
 }
 
 // resume starts the clock of a resumed session at its resume point, which the
@@ -31,8 +39,9 @@ func (c *commitClock) resume(point *pb.TimeSpec) {
 	c.sent, c.boundary = c.stored, c.stored
 }
 
-// record counts a message the session has stored.
-func (c *commitClock) record(msg *pb.ClientMessage) {
+// record counts a message the session has stored, and reports whether it is one
+// of the records of an I/O log, which a commit_point covers.
+func (c *commitClock) record(msg *pb.ClientMessage) bool {
 	var delay *pb.TimeSpec
 	switch m := msg.Type.(type) {
 	case *pb.ClientMessage_TtyinBuf:
@@ -50,17 +59,23 @@ func (c *commitClock) record(msg *pb.ClientMessage) {
 	case *pb.ClientMessage_SuspendEvent:
 		delay = m.SuspendEvent.GetDelay()
 	default:
-		return
+		return false
 	}
-	if next := protocol.AddDelay(c.stored, protocol.DelayDuration(delay)); next > c.stored {
+	switch next := protocol.AddDelay(c.stored, protocol.DelayDuration(delay)); {
+	case next > c.stored:
 		c.boundary, c.stored = c.stored, next
+	case c.isDue && c.due == c.stored:
+		// The record adds no time, so the position taken would cover it, and it
+		// has only just been stored. Fall back to the boundary before it.
+		c.due, c.isDue = c.boundary, c.boundary < c.stored
 	}
+	return true
 }
 
 // acknowledged notes a commit_point the session has answered with, which it
 // does only once everything it covers is stored.
 func (c *commitClock) acknowledged(point *pb.TimeSpec) {
-	c.sent = protocol.DelayDuration(point)
+	c.sent, c.announced = protocol.DelayDuration(point), true
 }
 
 // pending returns the commit_point to send for a session that has since been
@@ -76,10 +91,11 @@ func (c *commitClock) pending() (*pb.TimeSpec, bool) {
 	if c.boundary <= c.sent {
 		return nil, false
 	}
-	return &pb.TimeSpec{
-		TvSec:  int64(c.boundary / time.Second),
-		TvNsec: int32(c.boundary % time.Second),
-	}, true
+	return timeSpec(c.boundary), true
+}
+
+func timeSpec(d time.Duration) *pb.TimeSpec {
+	return &pb.TimeSpec{TvSec: int64(d / time.Second), TvNsec: int32(d % time.Second)}
 }
 
 // closeSession closes the session, once, and returns what went wrong then.

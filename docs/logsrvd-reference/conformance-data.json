@@ -233,10 +233,10 @@
   },
   {
    "id": "ARCH-034",
-   "status": "PARTIAL",
-   "severity": "low",
-   "go_source": "internal/storage/session.go:1219-1224, internal/storage/ses…",
-   "notes": "Restart accuracy only: after an abrupt disconnect during a quiet period the client resumes from a slightly older commit point and re-sends a little more I/O. No shipped client blocks on int…"
+   "status": "INTENTIONAL",
+   "severity": "informational",
+   "go_source": "internal/connection/commit_cadence.go",
+   "notes": "One timer per I/O session, started by the first record and stopped once everything stored is acknowledged, but it lags C by one interval (see PROTO-033). A client that resumes after an abrupt disconnect does so from a commit point up to two intervals old and re-sends a little more I/O."
   },
   {
    "id": "ARCH-035",
@@ -1381,10 +1381,10 @@
   },
   {
    "id": "PROTO-033",
-   "status": "PARTIAL",
-   "severity": "low",
-   "go_source": "internal/storage/session.go:1219-1226; internal/relay/sessi…",
-   "notes": "Cadence differs on the wire (one early commit point, no trailing one); harmless because the client only requires the post-Exit commit point, which is unconditional (PROTO-035), and handle_c…"
+   "status": "INTENTIONAL",
+   "severity": "informational",
+   "go_source": "internal/connection/commit_cadence.go; internal/connection/shutdown_commit.go (commitClock)",
+   "notes": "C's timer, started by the I/O, with one interval of lag: each tick sends the position taken at the previous tick and takes the next, so a record is acknowledged 10 to 20 s after it was stored, and an idle session gets its last commit point too. A commit point never covers a record stored less than one interval before unless the exit has been read, because sudo's plugin takes a commit point equal to its elapsed time as the end of an exiting session and an ExitMessage adds no time. C has no lag. As with C, an exit that reaches the server more than an interval behind its last record, or a command that ends within a round trip of the tick that covers that record, can still be overtaken."
   },
   {
    "id": "PROTO-034",
@@ -1510,7 +1510,7 @@
    "status": "INTENTIONAL",
    "severity": "informational",
    "go_source": "internal/connection/shutdown_commit.go; internal/connection/handler.go (announceShutdown)",
-   "notes": "A last commit point is sent within a one-second write bound if it is ahead of the previous one, followed by the error \"server shutting down\". Unlike C, which acknowledges everything stored, it stops at the last record boundary strictly before the stored time: an ExitMessage adds no session time, so a client that had sent its exit would otherwise take a session whose exit was never read as finished. A client that resumes resends the last record. With fsync_on_commit the session directory is synced as the session is closed."
+   "notes": "A last commit point is sent within a one-second write bound if it is ahead of the previous one, followed by the error \"server shutting down\". Unlike C, which acknowledges everything stored, it stops at the last record boundary strictly before the stored time: an ExitMessage adds no session time, so a client that had sent its exit would otherwise take a session whose exit was never read as finished. A client that resumes resends the last record. With fsync_on_commit the session directory is synced as the session is closed. The commit points sent while a session runs keep a full interval behind instead (PROTO-033)."
   },
   {
    "id": "PROTO-052",
@@ -1773,10 +1773,10 @@
   },
   {
    "id": "RELAY-035",
-   "status": "PARTIAL",
-   "severity": "low",
-   "go_source": "internal/relay/session.go:598-675,61-62,532-551",
-   "notes": "Benign for the stock client, which only needs the final value to leave CLOSING (log_client.c handle_commit_point); an idle session simply gets its next commit late."
+   "status": "INTENTIONAL",
+   "severity": "informational",
+   "go_source": "internal/connection/commit_cadence.go; internal/relay/session.go (Commit)",
+   "notes": "Relay mode runs the same lagging timer as local mode (PROTO-033), after syncing the journal and its directory, and answers the exit at once. The client cannot tell it from a local server."
   },
   {
    "id": "RELAY-036",

@@ -20,6 +20,7 @@ import (
 	"time"
 
 	"sudosrv/internal/config"
+	"sudosrv/internal/connection"
 	"sudosrv/internal/logsrvclient"
 	"sudosrv/internal/relay"
 	pb "sudosrv/pkg/sudosrv_proto"
@@ -88,8 +89,8 @@ func closeShapes() []closeShape {
 		{name: "sub-command, alert and exit", stored: []string{"MARK-OUTPUT", "MARK-SUB", "MARK-ALERT", "MARK-LAST", "exit_value"},
 			msgs: []*pb.ClientMessage{closeAccept("/bin/ls", true), closeOutput("MARK-OUTPUT"),
 				closeAccept("/bin/MARK-SUB", true), closeAlert("MARK-ALERT"),
-				// No time of its own, so the commit point the server sends for
-				// the first output already covers the session.
+				// No time of its own, so a commit point for the first output
+				// would cover the session.
 				closeLast("MARK-LAST"), closeExit()}},
 		{name: "reject only", stored: []string{"MARK-REJECT"}, msgs: []*pb.ClientMessage{closeReject("MARK-REJECT")}},
 		{name: "alert only", stored: []string{"MARK-ALERT"}, msgs: []*pb.ClientMessage{closeAlert("MARK-ALERT")}},
@@ -178,7 +179,7 @@ func cutProxy(t *testing.T, upstream string, cutAfter int) (addr string, cut <-c
 
 // closeServer is a server with a TLS listener held to one protocol version, and
 // every record it keeps under dir.
-func closeServer(t *testing.T, dir, certPath, keyPath string, version uint16) (srv *Server, addr string) {
+func closeServer(t *testing.T, dir, certPath, keyPath string, version uint16, commitInterval time.Duration) (srv *Server, addr string) {
 	t.Helper()
 	srv = newTestServer(t, &config.Config{
 		Server: config.ServerConfig{Mode: "local", ListenAddressTLS: "127.0.0.1:0", TLSMinVersion: "1.2",
@@ -187,6 +188,9 @@ func closeServer(t *testing.T, dir, certPath, keyPath string, version uint16) (s
 		EventLog:     config.EventLogConfig{LogType: "logfile", LogFormat: "json"},
 		LogFile:      config.LogFileConfig{Path: filepath.Join(dir, "events")},
 	})
+	if commitInterval > 0 {
+		srv.ctx = connection.WithCommitInterval(srv.ctx, commitInterval)
+	}
 	if err := srv.Start(); err != nil {
 		t.Fatalf("Start: %v", err)
 	}
@@ -315,7 +319,13 @@ func TestCutExchangeIsNeverAnsweredByTheClose(t *testing.T) {
 							t.Fatal("the exchange never got through whole")
 						}
 						dir := t.TempDir()
-						srv, upstream := closeServer(t, dir, certPath, keyPath, id)
+						// An unfinished journal is given up only after a commit
+						// point, which takes two ticks of the server's timer.
+						var commitInterval time.Duration
+						if shape.parked {
+							commitInterval = 10 * time.Millisecond
+						}
+						srv, upstream := closeServer(t, dir, certPath, keyPath, id, commitInterval)
 						addr, cut := cutProxy(t, upstream, cutAfter)
 						start := time.Now()
 						retired := deliver(t, shape, addr, certPath, version)

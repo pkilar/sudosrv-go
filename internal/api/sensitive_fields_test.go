@@ -33,7 +33,9 @@ func connect(t *testing.T, cfg *config.Config, reg *sessions.Registry) *client {
 		t.Fatalf("SetDeadline: %v", err)
 	}
 	c := &client{conn: near, proc: protocol.NewProcessor(near, near), returned: make(chan struct{})}
-	h := connection.NewHandlerWithContext(t.Context(), far, cfg, reg)
+	// Tests wait for the commit point of a record to know that it is stored,
+	// which takes two ticks of the handler's timer.
+	h := connection.NewHandlerWithContext(connection.WithCommitInterval(t.Context(), 10*time.Millisecond), far, cfg, reg)
 	go func() {
 		defer close(c.returned)
 		h.Handle()

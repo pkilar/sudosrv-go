@@ -627,10 +627,9 @@ func TestGarbageAfterAValidExitIsNotSilentlyDropped(t *testing.T) {
 // TestExitWaitsForTheFinalCommitPoint pins what waiting for an acknowledgement
 // is actually FOR.
 //
-// The server emits a commit point on the first I/O event of a session and every
-// ACK_FREQUENCY after (internal/storage writeIoEntry), so by the time a client
-// sends its ExitMessage an interim one is very likely already sitting on the
-// socket. Returning on the first commit point seen therefore returns BEFORE the
+// The server emits commit points on a timer while the session runs
+// (ACK_FREQUENCY), so by the time a client sends its ExitMessage an interim one
+// may already be sitting on the socket. Returning on the first commit point seen therefore returns BEFORE the
 // exit has been processed -- the caller concludes the session is durable, logsh
 // exits, sshd tears the connection down, and the exit record may never be
 // written.

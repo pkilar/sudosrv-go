@@ -279,10 +279,9 @@ func buildTLSConfig(cfg Config) (*tls.Config, error) {
 // minElapsed arrives.
 //
 // Waiting for ANY commit point is not enough, and the difference is a real
-// durability hole. The server emits one on the first I/O event of a session and
-// every ACK_FREQUENCY thereafter (internal/storage writeIoEntry), so by the time
-// a client sends its ExitMessage there is very likely an interim commit point
-// already queued on the socket. A reader that returns on the first one it sees
+// durability hole. The server sends them on a timer while a session runs
+// (ACK_FREQUENCY), so by the time a client sends its ExitMessage there may well
+// be an interim commit point already queued on the socket. A reader that returns on the first one it sees
 // returns BEFORE the exit has been processed -- so the caller concludes the
 // session is durable, exits, and lets sshd tear the connection down while the
 // server has not yet written the exit record.

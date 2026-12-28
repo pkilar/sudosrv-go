@@ -561,8 +561,7 @@ func TestClientCannotGetAJournalRejectedUpstream(t *testing.T) {
 			lh := startHandler(t, cfg, nil)
 			lh.send(t, openingAccept(ioOpen))
 			lh.reply(t)
-			lh.send(t, ttyoutOf(&pb.TimeSpec{TvSec: 1}, "BEFORE"))
-			if lh.reply(t).GetCommitPoint() == nil {
+			if commitAfter(t, lh, ttyoutOf(&pb.TimeSpec{TvSec: 1}, "BEFORE")).GetCommitPoint() == nil {
 				t.Fatal("no commit point for the output")
 			}
 			lh.send(t, msg)

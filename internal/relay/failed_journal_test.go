@@ -42,11 +42,17 @@ func interruptedSession(t *testing.T) *Session {
 			t.Fatalf("output: %v", err)
 		}
 	}
-	// The next I/O message is due a commit point, and so an fsync.
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.lastCommitTime = s.lastCommitTime.Add(-2 * commitPointInterval)
 	return s
+}
+
+// storeAndCommit journals msg and then makes it durable, as the handler does for
+// a record it is about to acknowledge.
+func storeAndCommit(s *Session, msg *pb.ClientMessage) (*pb.ServerMessage, error) {
+	resp, err := s.HandleClientMessage(msg)
+	if err == nil {
+		err = s.Commit()
+	}
+	return resp, err
 }
 
 func requireFailedRestartRefused(t *testing.T, s *Session) {
@@ -110,7 +116,7 @@ func TestFailedJournalCannotBeResumed(t *testing.T) {
 			s := interruptedSession(t)
 			f := fault
 			injectFaults(s, &f)
-			if resp, err := s.HandleClientMessage(secTtyout("lost")); resp != nil || err == nil {
+			if resp, err := storeAndCommit(s, secTtyout("lost")); resp != nil || err == nil {
 				t.Fatalf("failing message: resp=%v err=%v", resp, err)
 			}
 			// Parked before the error is reported, not when the session ends.
@@ -174,7 +180,7 @@ func TestFailedJournalThatCannotBeParkedIsStillRefused(t *testing.T) {
 		}
 	})
 	injectFaults(s, &faultyFile{syncErr: syscall.EIO})
-	if _, err := s.HandleClientMessage(secTtyout("lost")); !errors.Is(err, syscall.EIO) {
+	if _, err := storeAndCommit(s, secTtyout("lost")); !errors.Is(err, syscall.EIO) {
 		t.Fatalf("failing message: %v, want EIO", err)
 	}
 	_ = s.Close()

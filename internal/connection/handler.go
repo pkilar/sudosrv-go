@@ -69,6 +69,8 @@ type Handler struct {
 	// finishedLinger is how long a finished connection is still read, so that
 	// such a message gets its error. Replaced in tests.
 	finishedLinger time.Duration
+	// commitInterval is commitPointInterval, unless replaced for a test.
+	commitInterval time.Duration
 	// Rate limiting: token bucket refilled at rateRefillPerSec up to rateBurst.
 	rateTokens     float64
 	rateLastRefill time.Time
@@ -195,6 +197,7 @@ func NewHandlerWithContext(ctx context.Context, conn net.Conn, cfg *config.Confi
 		syncRecord:      (*os.File).Sync,
 		journalRecord:   relay.ForwardRecord,
 		finishedLinger:  finishedLinger,
+		commitInterval:  commitInterval(ctx),
 	}
 
 	// Initialize factories to point to the real session creation functions.
@@ -363,8 +366,10 @@ func (h *Handler) Handle() {
 		if h.finished {
 			idle = h.finishedLinger
 		}
+		var idleDeadline time.Time
 		if idle > 0 {
-			if err := h.conn.SetReadDeadline(time.Now().Add(idle)); err != nil {
+			idleDeadline = time.Now().Add(idle)
+			if err := h.conn.SetReadDeadline(idleDeadline); err != nil {
 				slog.Error("Failed to set read deadline", "error", err)
 				return
 			}
@@ -375,7 +380,10 @@ func (h *Handler) Handle() {
 			continue
 		}
 
-		clientMsg, err := h.processor.ReadClientMessage()
+		clientMsg, err := h.readClientMessage(idleDeadline)
+		if errors.Is(err, errExchangeOver) {
+			return
+		}
 		if err != nil {
 			// Check if the error is due to context cancellation
 			select {
@@ -821,7 +829,9 @@ func (h *Handler) storeInSession(clientMsg *pb.ClientMessage) (*pb.ServerMessage
 	case resp.GetError() != "":
 		h.recordUnstored(clientMsg, resp.GetError())
 	default:
-		h.clock.record(clientMsg)
+		if h.clock.record(clientMsg) {
+			h.clock.schedule(h.commitInterval)
+		}
 		h.emitSessionEvent(clientMsg)
 	}
 	return resp, err

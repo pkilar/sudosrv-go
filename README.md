@@ -597,14 +597,15 @@ before an I/O session with no `ExitMessage` is parked the upstream has to show
 that it has all of it. The relay sends the records, holds the last I/O record
 until the upstream has sent no new commit point for 11 seconds, then waits for a
 commit point that covers that record and for a clean close, as for an event-only
-session (below). The pause is there because a server of this project sends a
-commit point only as it stores a record at least 10 seconds after the previous
-one. A session with two or more I/O records therefore takes about 11 seconds to
-deliver to such a server and about 30 to `sudo_logsrvd`, occupying one of the
-eight deliveries that can run at once.
+session (below). The pause is there for earlier releases of this server, which
+send a commit point only as they store a record at least 10 seconds after the
+previous one. A session with two or more I/O records takes about 30 seconds to
+deliver, to this server or to `sudo_logsrvd`, and one with a single record about
+20 to this server and 10 to `sudo_logsrvd`, occupying one of the eight
+deliveries that can run at once.
 
 If the upstream refuses the session the journal is parked as `*.log.rejected`.
-If it makes no progress towards that commit point for `response_timeout` plus 10
+If it makes no progress towards that commit point for `response_timeout` plus 20
 seconds, does not close the connection, or resets it, the journal stays
 `*.log` and is sent again from the start under the usual retry rules. Each
 attempt is a new session to the upstream, so it can then hold more than one copy
@@ -679,9 +680,8 @@ client is told of less than it sent and takes the session as interrupted. One
 that resumes it sends the last record again: a local session is cut at the
 `resume_point` and holds the record once, while a relay appends to its journal,
 which then holds it twice. No point is sent if the server has read the command's
-exit and not stored it. This applies to the commit point of a shutdown only:
-those sent while a session runs, the first of which follows the first I/O
-record at once, cover everything stored by then, as those of `sudo_logsrvd` do.
+exit and not stored it. Those sent while a session runs keep further behind: see
+"What a commit point guarantees".
 
 Before it exits, the server closes every session that is still open, so that a
 compressed recording is complete and a relay's journal is on disk, and a relay
@@ -1006,10 +1006,26 @@ which is what `sudo_logsrvd` means by it: a crash of the daemon loses nothing
 acknowledged, a crash or power failure of the host can. A relay always syncs its
 journal before it acknowledges.
 
+**When commit points are sent.** For a session with an I/O log a timer starts
+with the first record, and every 10 seconds it sends the position the session had
+reached at the tick before. A record is therefore acknowledged 10 to 20 seconds
+after it was stored, never sooner, and an idle session gets its last commit point
+too. The exit is answered at once, with a commit point that covers everything.
+The delay matters because a commit point counts session time, to which an exit
+adds nothing: sudo takes one that covers all it has sent, arriving after it has
+sent the exit, as the end of the session, and keeps no copy. An exit sent right
+behind its last record is read and stored long before a commit point can cover
+that record. `sudo_logsrvd` runs the same timer without the extra interval, so
+its commit point can cover what it stored a moment before. One limit is shared
+with it: an exit that reaches the server more than 10 seconds behind its last
+record, or a command that ends just as the commit point covering its last record
+is on its way, can still be overtaken. A relay follows the same timer for its
+clients.
+
 With `local_storage.fsync_on_commit: true` the server syncs `timing` and every
 stream file before it sends a commit point, along with the session's other files
-and the directory entries that lead to them. If a sync fails, the message fails
-and nothing is acknowledged. The cost is several disk syncs when a session
+and the directory entries that lead to them. If a sync fails, nothing more is
+acknowledged and the connection ends with an error. The cost is several disk syncs when a session
 starts, one for each open file every 10 seconds of activity and when it ends,
 and more time for each of those commit points. It depends on the storage
 honouring `fsync`.

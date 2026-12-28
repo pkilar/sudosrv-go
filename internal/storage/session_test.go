@@ -802,7 +802,10 @@ func TestStorageSession(t *testing.T) {
 	})
 }
 
-func TestCommitPointThrottling(t *testing.T) {
+// No record is answered with a commit_point as it is stored: one sent at once
+// would cover a session whose exit may be right behind it. They are sent on the
+// connection handler's timer.
+func TestNoCommitPointIsSentWithARecord(t *testing.T) {
 	sessionUUID := uuid.MustParse("a1b2c3d4-e5f6-4a1b-8c3d-9e8f7a6b5c4d")
 	tmpDir := t.TempDir()
 	storageCfg := &config.LocalStorageConfig{
@@ -832,38 +835,14 @@ func TestCommitPointThrottling(t *testing.T) {
 		}
 	}
 
-	// First I/O event should always return a commit point (zero-value lastCommitTime)
-	resp, err := session.HandleClientMessage(makeIoMsg())
-	if err != nil {
-		t.Fatalf("First I/O event failed: %v", err)
-	}
-	if resp == nil || resp.GetCommitPoint() == nil {
-		t.Fatal("Expected commit point on first I/O event, got nil")
-	}
-
-	// Subsequent events within the 10s window should NOT return commit points
-	for i := range 5 {
+	for i := range 3 {
 		resp, err := session.HandleClientMessage(makeIoMsg())
 		if err != nil {
-			t.Fatalf("I/O event %d failed: %v", i+2, err)
+			t.Fatalf("I/O event %d failed: %v", i+1, err)
 		}
 		if resp != nil {
-			t.Fatalf("Expected nil response for I/O event %d within throttle window, got commit point", i+2)
+			t.Fatalf("I/O event %d answered with %v, want nothing", i+1, resp)
 		}
-	}
-
-	// Simulate time passing beyond the throttle interval by backdating lastCommitTime
-	session.fileMux.Lock()
-	session.lastCommitTime = time.Now().Add(-commitPointInterval - time.Second)
-	session.fileMux.Unlock()
-
-	// Next event should return a commit point
-	resp, err = session.HandleClientMessage(makeIoMsg())
-	if err != nil {
-		t.Fatalf("I/O event after interval failed: %v", err)
-	}
-	if resp == nil || resp.GetCommitPoint() == nil {
-		t.Fatal("Expected commit point after throttle interval elapsed, got nil")
 	}
 }
 
@@ -1121,8 +1100,8 @@ func TestNewRestartSession(t *testing.T) {
 		if err != nil {
 			t.Fatalf("HandleClientMessage after restart failed: %v", err)
 		}
-		if resp == nil || resp.GetCommitPoint() == nil {
-			t.Fatal("Expected commit point response")
+		if resp != nil {
+			t.Fatalf("output answered with %v, want nothing", resp)
 		}
 	})
 
@@ -1703,8 +1682,7 @@ func TestStorageSessionCommitPoints(t *testing.T) {
 		t.Fatalf("HandleClientMessage(Accept) failed: %v", err)
 	}
 
-	// First I/O event always emits a commit point (zero-value lastCommitTime),
-	// and it must carry the GLOBAL cumulative value — here just the ttyout delay.
+	// No I/O record is answered; the exit is, with the GLOBAL cumulative value.
 	resp, err := session.HandleClientMessage(&pb.ClientMessage{
 		Type: &pb.ClientMessage_TtyoutBuf{TtyoutBuf: &pb.IoBuffer{
 			Delay: &pb.TimeSpec{TvSec: 1, TvNsec: 100000000}, Data: []byte("out"),
@@ -1713,14 +1691,12 @@ func TestStorageSessionCommitPoints(t *testing.T) {
 	if err != nil {
 		t.Fatalf("HandleClientMessage(ttyout) failed: %v", err)
 	}
-	if cp := resp.GetCommitPoint(); cp == nil {
-		t.Fatal("expected commit_point on first I/O event")
-	} else if cp.TvSec != 1 || cp.TvNsec != 100000000 {
-		t.Errorf("first commit_point = %d.%09d, want 1.100000000", cp.TvSec, cp.TvNsec)
+	if resp != nil {
+		t.Errorf("first I/O event answered with %v, want nothing", resp)
 	}
 
 	// A second stream, plus winsize and suspend — all advance the SAME clock and
-	// (being within the throttle interval / non-I/O) emit no commit point.
+	// emit no commit point.
 	for _, m := range []*pb.ClientMessage{
 		{Type: &pb.ClientMessage_StdinBuf{StdinBuf: &pb.IoBuffer{Delay: &pb.TimeSpec{TvNsec: 200000000}, Data: []byte("in")}}},
 		{Type: &pb.ClientMessage_WinsizeEvent{WinsizeEvent: &pb.ChangeWindowSize{Delay: &pb.TimeSpec{TvNsec: 300000000}, Rows: 40, Cols: 100}}},
