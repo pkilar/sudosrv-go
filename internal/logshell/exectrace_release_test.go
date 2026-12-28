@@ -95,7 +95,7 @@ func TestFailedPrivilegedExecResumesTracing(t *testing.T) {
 				t.Errorf("what ran after the failed exec is not recorded: %+v", run.events)
 			}
 			failed := run.failed()
-			if len(failed) != tc.fails || failed[0].Exe != su {
+			if len(failed) != tc.fails || failed[0].Exe != resolved(t, su) {
 				t.Errorf("want %d records of a failed exec of %s, got %+v", tc.fails, su, failed)
 			}
 			if got := run.unfollowed(); len(got) != 0 {
@@ -177,7 +177,7 @@ func TestFailedPrivilegedExecThatCannotBeTracedAgain(t *testing.T) {
 				bash+" -c '"+bash+" "+orphan+" >/dev/null 2>&1 &'; "+tc.wait))
 			var about []ExecEvent
 			for _, e := range run.events {
-				if e.Exe == su {
+				if e.Exe == resolved(t, su) {
 					about = append(about, e)
 				}
 			}
