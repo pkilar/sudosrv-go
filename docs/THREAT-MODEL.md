@@ -127,8 +127,8 @@ documentation. (These are distinct from the conformance IDs in `docs/logsrvd-ref
 ## 6. Executive summary
 
 <!-- status:begin -->
-71 threats were registered by the audit. Their state now: 40 fixed, 14 partly fixed, 12 open, 2 open by design
-(these need a design change or a deployment control, not a patch) and 3 accepted for compatibility with the C
+71 threats were registered by the audit. Their state now: 68 fixed, 1 partly fixed, 0 open, 2 open by design
+(these need a design change or a deployment control, not a patch) and 0 accepted for compatibility with the C
 server. The Status column of the register in section 7 is current. The takeaways below and sections 8 and 9
 describe the code as it was audited, so that each fix can be read against the fault it closes; the protections
 that were checked and hold are listed in section 10.
@@ -136,9 +136,9 @@ that were checked and hold are listed in section 10.
 | Severity | Registered | Fixed | Partly fixed | Open | Open (design) | Accepted |
 |---|---|---|---|---|---|---|
 | Critical | 2 | 2 | 0 | 0 | 0 | 0 |
-| High | 23 | 19 | 2 | 0 | 2 | 0 |
-| Medium | 28 | 16 | 11 | 1 | 0 | 0 |
-| Low | 18 | 3 | 1 | 11 | 0 | 3 |
+| High | 23 | 21 | 0 | 0 | 2 | 0 |
+| Medium | 28 | 27 | 1 | 0 | 0 | 0 |
+| Low | 18 | 18 | 0 | 0 | 0 | 0 |
 <!-- status:end -->
 
 What an operator should take from the audit (as found; the Status column says what has changed since):
@@ -542,7 +542,7 @@ after the fixes, which came with their own.
 13. `LSH-6`, `LSH-7`: a privileged recorder daemon with peer credentials. This is a design change; decide it
     together with the Rust migration scope, where `logsh` is currently deferred.
 
-**P3: opportunistic.** Low rows and the documentation corrections in `PKG-6`.
+**P3: opportunistic.** (Done.) Low rows and the documentation corrections in `PKG-6`.
 
 Each fix should land with the test that reproduces the threat, and the row's status should change in the same commit.
 
