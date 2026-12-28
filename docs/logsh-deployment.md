@@ -643,6 +643,26 @@ refusable session. The audit gap has happened and cannot be undone by refusing;
 logsh parks the journal, alerts at `crit`, and returns the user's real exit
 status.
 
+### The recorded user's environment does not configure the recorder
+
+logsh is exec'd with the environment of the person it records, and the Go runtime
+reads some of it before the program starts: `GODEBUG=tlsmaxrsasize=1024` is
+enough to fail every handshake with an RSA log server. Where `GODEBUG`, `GOGC`,
+`GOMAXPROCS`, `GOMEMLIMIT`, `GOTRACEBACK`, `HOSTALIASES`, `LOCALDOMAIN` or
+`RES_OPTIONS` is set, a session therefore starts logsh a second time without
+them. It is the same process, with the same arguments, and the user's shell and
+commands get the variables as they were. If logsh cannot start itself again (no
+`/proc`, for instance) it alerts at `err` and clears them in the running process,
+which undoes most of `GODEBUG`.
+
+A value the runtime cannot parse, such as `GOMEMLIMIT=junk`, stops logsh before
+it can do anything. No shell starts, so nothing goes unrecorded, but the account
+cannot log in until the variable is gone.
+
+The last three variables matter only to a logsh linked against the C library's
+resolver, where they choose the address a short server name resolves to. The
+packaged and `make` builds are static and ignore them.
+
 ### What logsh expects of a log server
 
 - **A certificate the host trusts.** `server.ca_bundle`, when set, is the only

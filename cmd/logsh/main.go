@@ -67,9 +67,19 @@ func main() {
 	// would let any recorded user point logsh at a configuration of their own
 	// and switch off their own recording. The root-ownership gate belongs here,
 	// on the one production path, for the same reason.
-	os.Exit(run(inv, func() (*logshell.Config, error) {
+	os.Exit(recordedLogin(inv, func() (*logshell.Config, error) {
 		return logshell.Load(logshell.DefaultConfigPath)
 	}, logshell.FallbackConfig()))
+}
+
+// recordedLogin is run for a session, in a process whose runtime the user's
+// environment has had no say in. Where that cannot be arranged it is reported
+// and the session goes on: refusing would lock the account out.
+func recordedLogin(inv logshell.Invocation, load func() (*logshell.Config, error), fallback *logshell.Config) int {
+	if err := logshell.HoldRuntimeEnvironment(); err != nil {
+		logshell.Alertf(syslog.LOG_ERR, "%v", err)
+	}
+	return run(inv, load, fallback)
 }
 
 // run loads the configuration and starts whichever session inv asks for.
@@ -222,7 +232,7 @@ func passthrough(tgt *execTarget) int {
 		logshell.Alertf(syslog.LOG_ERR, "nothing to exec")
 		return exitGeneral
 	}
-	if err := logshell.Exec(tgt.path, tgt.argv0, tgt.envShell, tgt.args, os.Environ()); err != nil {
+	if err := logshell.Exec(tgt.path, tgt.argv0, tgt.envShell, tgt.args, logshell.UserEnvironment()); err != nil {
 		logshell.Alertf(syslog.LOG_ERR, "%v", err)
 		return exitGeneral
 	}

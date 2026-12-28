@@ -101,6 +101,8 @@ that **must** be recorded, either:
 
 Keep `PermitUserEnvironment` at its default, `no`, and `AcceptEnv` free of
 `BASH_ENV`, `ENV`, `ZDOTDIR` and `HOME`: each chooses what a shell reads.
+The variables that would configure logsh itself, `GODEBUG` among them, it drops
+on its own (see [logsh-deployment.md](logsh-deployment.md#the-recorded-users-environment-does-not-configure-the-recorder)).
 
 `logsh -validate` warns for every account in `record_users` whose shell is one of
 the above, when it can see that the forced command is in use: `sshd_config`

@@ -234,7 +234,7 @@ func runPassthrough(ctx context.Context, spec RunSpec, nesting Nesting, capture 
 		closeAll(pipes.drains)
 		cmd = exec.Command(spec.ShellPath) // #nosec G204 -- see .golangci.yml; allowlisted by ResolveShell
 		cmd.Args = argv
-		cmd.Env = spec.childEnv(WithSessionEnv(PrepareEnv(os.Environ(), spec.EnvShell), spec.CmdLog.SessionID()))
+		cmd.Env = spec.childEnv(WithSessionEnv(PrepareEnv(UserEnvironment(), spec.EnvShell), spec.CmdLog.SessionID()))
 		ownGroup = spec.groupChild(cmd)
 		pipes, wireErr = spec.wireStreams(cmd, rec, capture, hung)
 		beacon.cover(pipes.input, pipes.output)

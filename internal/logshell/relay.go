@@ -236,7 +236,7 @@ func runRecorded(ctx context.Context, spec RunSpec, tio TerminalIO, metadataNest
 	build := func() *exec.Cmd {
 		c := exec.Command(shellPath) // #nosec G204 -- see .golangci.yml; allowlisted by ResolveShell
 		c.Args = argv
-		c.Env = spec.childEnv(WithSessionEnv(PrepareEnv(os.Environ(), spec.EnvShell), cmdLog.SessionID()))
+		c.Env = spec.childEnv(WithSessionEnv(PrepareEnv(UserEnvironment(), spec.EnvShell), cmdLog.SessionID()))
 		c.Stdin, c.Stdout, c.Stderr = slave, slave, slave
 		// Setsid puts the shell in its own session with the INNER pty as
 		// controlling terminal, which is what makes job control, ^C and ^Z work

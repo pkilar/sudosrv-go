@@ -232,6 +232,19 @@ and
 are ignored: they come from the recorded user's environment. The user's shell
 still gets them.
 .PP
+A session whose environment sets
+.BR GODEBUG ,
+.BR GOGC ,
+.BR GOMAXPROCS ,
+.BR GOMEMLIMIT ,
+.BR GOTRACEBACK ,
+.BR HOSTALIASES ,
+.B LOCALDOMAIN
+or
+.B RES_OPTIONS
+starts logsh a second time without them, so that the recorded user does not
+configure the recorder. The user's shell and commands get them unchanged.
+.PP
 A journal is forced to disk when its session begins, within ten seconds of
 anything written to it, and when the session ends. One that cannot be is a
 recording failure, and is kept as

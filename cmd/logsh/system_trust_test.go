@@ -31,6 +31,7 @@ const (
 	trustBundleEnv     = "LOGSH_TEST_TRUST_BUNDLE"
 	trustFailOpenEnv   = "LOGSH_TEST_TRUST_FAIL_OPEN"
 	trustCommandOutput = "trust-vars="
+	loginUnrecordedEnv = "LOGSH_TEST_LOGIN_UNRECORDED"
 )
 
 // privateCA is a certificate authority that no host trusts, with a certificate
@@ -113,12 +114,16 @@ func TestLoginHelper(t *testing.T) {
 	}
 	cfg := logshell.DefaultConfig()
 	cfg.RecordUsers = []string{strconv.Itoa(os.Getuid())}
+	if os.Getenv(loginUnrecordedEnv) != "" {
+		cfg.RecordUsers = nil
+	}
 	cfg.Server.LogServers = []string{addr}
 	cfg.Server.CABundle = os.Getenv(trustBundleEnv)
 	cfg.FailClosed = os.Getenv(trustFailOpenEnv) == ""
 	inv := logshell.ParseInvocation([]string{"lbash", "-c",
-		`printf '` + trustCommandOutput + `%s|%s' "$SSL_CERT_FILE" "$SSL_CERT_DIR"`})
-	os.Exit(run(inv, func() (*logshell.Config, error) { return cfg, nil }, logshell.FallbackConfig()))
+		`printf '` + trustCommandOutput + `%s|%s' "$SSL_CERT_FILE" "$SSL_CERT_DIR"; ` +
+			`printf ' runtime-vars=%s|%s' "$GODEBUG" "$(env | grep -c '^%ODEBUG=')"`})
+	os.Exit(recordedLogin(inv, func() (*logshell.Config, error) { return cfg, nil }, logshell.FallbackConfig()))
 }
 
 func login(t *testing.T, env ...string) string {
