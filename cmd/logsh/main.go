@@ -316,19 +316,19 @@ func runAdmin(inv logshell.Invocation) int {
 }
 
 // deliverSpool sends what sessions left in the spool. It fails if a delivery
-// did, so that a timer shows it; journals waiting for a person are listed but do
+// did or was not reached, so that a timer shows it; journals waiting for a person are listed but do
 // not fail every later run.
 func deliverSpool(ctx context.Context, cfg *logshell.Config) int {
 	res, err := logshell.DeliverSpool(ctx, cfg, func(line string) {
 		fmt.Fprintf(os.Stderr, "%s: %s\n", appName, line)
 	})
-	fmt.Printf("delivered %d, failed %d, waiting for a person %d, in use %d\n",
-		res.Delivered, res.Failed, res.Waiting, res.InUse)
+	fmt.Printf("delivered %d, failed %d, not tried %d, waiting for a person %d, in use %d\n",
+		res.Delivered, res.Failed, res.NotTried, res.Waiting, res.InUse)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "%s: %v\n", appName, err)
 		return exitGeneral
 	}
-	if res.Failed > 0 {
+	if res.Failed > 0 || res.NotTried > 0 {
 		return exitGeneral
 	}
 	return exitOK

@@ -39,7 +39,13 @@ func ioTakes(n int, s *scriptedServer, p protocol.Processor, _ net.Conn) {
 }
 
 func ioAccept() *pb.ClientMessage {
-	return &pb.ClientMessage{Type: &pb.ClientMessage_AcceptMsg{AcceptMsg: &pb.AcceptMessage{ExpectIobufs: true}}}
+	return &pb.ClientMessage{Type: &pb.ClientMessage_AcceptMsg{AcceptMsg: &pb.AcceptMessage{InfoMsgs: ownSubmitter(), ExpectIobufs: true}}}
+}
+
+// ownSubmitter is what ties a journal to the account that runs the tests, as
+// delivery requires of one that root does not own.
+func ownSubmitter() []*pb.InfoMessage {
+	return []*pb.InfoMessage{numInfo("submituid", int64(os.Getuid()))}
 }
 
 // spoolFile writes a journal of the given name and returns its path.

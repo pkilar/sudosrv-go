@@ -154,6 +154,12 @@ server:
   # leaves those, and someone has to look at them.
   journal_directory: ""
 
+  # What "logsh -deliver-spool" spends on one journal, and how long a run goes
+  # on starting new ones. A journal cut off part way is parked
+  # *.journal.indeterminate for a person, so leave room for the largest.
+  # delivery_journal_timeout: 10m
+  # delivery_run_timeout: 1h
+
 # What to do when logsh finds itself inside something that may already be
 # recording. Values: metadata | skip | record.
 #

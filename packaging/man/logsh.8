@@ -154,7 +154,13 @@ to the log server, and exit: those parked as
 .IR *.undelivered ,
 and those of a logsh that ended without finishing them. A journal is removed only
 once the server has acknowledged it. Run it as root from a timer or cron; the
-exit status is not 0 if a delivery failed. The configuration file must pass the
+exit status is not 0 if a journal could not be delivered or was not reached.
+Each journal has
+.I server.delivery_journal_timeout
+(10m), and no new one is started after
+.I server.delivery_run_timeout
+(1h). A journal that root does not own is refused unless it names its owner as
+the submitting uid. SIGTERM and SIGINT interrupt the delivery in progress. The configuration file must pass the
 same ownership check as for a session.
 .TP
 .BI \-config " path"

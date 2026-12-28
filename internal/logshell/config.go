@@ -204,7 +204,19 @@ type ServerConfig struct {
 	// be writable by every recorded user, so with the loopback topology above it
 	// should be left empty and the local relay's own cache used instead.
 	JournalDirectory string `yaml:"journal_directory"`
+
+	// DeliveryJournalTimeout bounds what -deliver-spool spends on one journal,
+	// and DeliveryRunTimeout how long a run goes on starting new ones. Zero
+	// means the default.
+	DeliveryJournalTimeout time.Duration `yaml:"delivery_journal_timeout"`
+	DeliveryRunTimeout     time.Duration `yaml:"delivery_run_timeout"`
 }
+
+// Defaults for the two delivery budgets.
+const (
+	defaultDeliveryJournalTimeout = 10 * time.Minute
+	defaultDeliveryRunTimeout     = time.Hour
+)
 
 // ClientID is announced to the log server in the ClientHello, naming this
 // component so a server's records distinguish a shell-recorded session from one
@@ -240,6 +252,9 @@ func DefaultConfig() *Config {
 			LogServers:      []string{"127.0.0.1"},
 			ConnectTimeout:  5 * time.Second,
 			ResponseTimeout: 30 * time.Second,
+
+			DeliveryJournalTimeout: defaultDeliveryJournalTimeout,
+			DeliveryRunTimeout:     defaultDeliveryRunTimeout,
 		},
 		CommandLog: CommandLogConfig{
 			Enabled:        false, // opt-in: it is ptrace, see CommandLogConfig.Enabled
@@ -623,6 +638,12 @@ func (c *Config) Validate() error {
 		if _, err := logsrvclient.ParseServer(spec); err != nil {
 			return fmt.Errorf("server.log_servers[%d]: %w", i, err)
 		}
+	}
+	if c.Server.DeliveryJournalTimeout < 0 {
+		return fmt.Errorf("server.delivery_journal_timeout: %v is negative", c.Server.DeliveryJournalTimeout)
+	}
+	if c.Server.DeliveryRunTimeout < 0 {
+		return fmt.Errorf("server.delivery_run_timeout: %v is negative", c.Server.DeliveryRunTimeout)
 	}
 	for i, r := range c.StripCertRealms {
 		if strings.TrimSpace(r) == "" {

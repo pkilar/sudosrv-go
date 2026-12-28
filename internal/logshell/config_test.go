@@ -536,6 +536,7 @@ func TestRecognizedServerKeysMatchesServerConfig(t *testing.T) {
 	want := []string{
 		"log_servers", "ca_bundle", "verify",
 		"connect_timeout", "response_timeout", "journal_directory",
+		"delivery_journal_timeout", "delivery_run_timeout",
 	}
 	got := recognizedServerKeys()
 

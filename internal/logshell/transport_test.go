@@ -28,6 +28,14 @@ type scriptedServer struct {
 
 func newScriptedServer(t *testing.T, script func(n int, s *scriptedServer, p protocol.Processor, c net.Conn)) *scriptedServer {
 	t.Helper()
+	return newHookedServer(t, nil, script)
+}
+
+// newHookedServer is newScriptedServer with beforeHello run once a connection
+// has its ClientHello, which for a delivery is after the journal was validated
+// and before any of it is sent.
+func newHookedServer(t *testing.T, beforeHello func(n int, s *scriptedServer), script func(n int, s *scriptedServer, p protocol.Processor, c net.Conn)) *scriptedServer {
+	t.Helper()
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
@@ -52,6 +60,9 @@ func newScriptedServer(t *testing.T, script func(n int, s *scriptedServer, p pro
 				p := protocol.NewProcessor(c, c)
 				if _, err := p.ReadClientMessage(); err != nil {
 					return
+				}
+				if beforeHello != nil {
+					beforeHello(n, s)
 				}
 				if err := p.WriteServerMessage(&pb.ServerMessage{Type: &pb.ServerMessage_Hello{Hello: &pb.ServerHello{ServerId: "scripted"}}}); err != nil {
 					return
@@ -134,7 +145,7 @@ func transportMeta() SessionMeta {
 }
 
 func eventAccept() *pb.ClientMessage {
-	return &pb.ClientMessage{Type: &pb.ClientMessage_AcceptMsg{AcceptMsg: &pb.AcceptMessage{}}}
+	return &pb.ClientMessage{Type: &pb.ClientMessage_AcceptMsg{AcceptMsg: &pb.AcceptMessage{InfoMsgs: ownSubmitter()}}}
 }
 
 // A server that stops reading must cost a session one response timeout, not

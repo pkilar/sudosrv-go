@@ -643,7 +643,7 @@ tell them apart:
 |---|---|
 | `.undelivered` | Not delivered; the retry budget ran out. `logsh -deliver-spool` sends it. |
 | `.flushing` | Being delivered. One that stays was interrupted: the server may hold part or all of it, so treat it as `.indeterminate`. |
-| `.indeterminate` | Transmitted, but no acknowledgement came back. **Do not blindly replay.** The server may already hold it, and the protocol carries no idempotency key, so a second attempt can store the same transcript under a different log id. Reconcile against the server first. |
+| `.indeterminate` | Transmitted, but no acknowledgement came back, the delivery was cut off part way, or the file grew while it was sent. **Do not blindly replay.** The server may already hold it, and the protocol carries no idempotency key, so a second attempt can store the same transcript under a different log id. Reconcile against the server first. |
 | `.incomplete` | The journal could not be completed: a gap that nothing marks, no exit record, or a failed sync. **Never delivered automatically**; read it with `wiredump` and decide. |
 | `.corrupt` | Failed to parse — truncated, bad framing, a record holding no message (the zeros a crash can leave), or no opening AcceptMessage. Never replayable; kept because whatever survived is still evidence. |
 | `.rejected` | The server parsed it and refused. It stored nothing, so there is no duplication risk and no point retrying. |
@@ -664,7 +664,20 @@ It sends every `*.undelivered` journal, and every `*.v2.journal` whose `logsh`
 has gone without finishing it, and removes one only when the server has
 acknowledged it as above. A journal that a running session or another delivery
 holds is left alone. Each outcome is printed; the exit status is not 0 if a
-delivery failed. What could not be sent stays for the next run.
+journal could not be delivered or was not reached. What was not sent at all stays
+for the next run. SIGTERM and SIGINT interrupt the delivery in progress: a
+journal of which nothing was sent is put back, and one cut off part way is parked
+`.indeterminate`.
+
+A run does not let one journal keep the others waiting:
+
+- `server.delivery_journal_timeout` (default 10m) bounds what is spent on one
+  journal. One cut off by it is treated as above, so raise it where a session can
+  be too large to send in that time.
+- `server.delivery_run_timeout` (default 1h) is how long a run goes on starting
+  journals; the rest are reported and go next time. The one in progress still has
+  its own budget, so a run takes at most the two added together.
+- Each owner's first journal is sent before anybody's second, whatever the names.
 
 ```ini
 # /etc/systemd/system/logsh-deliver.service
@@ -697,14 +710,39 @@ Without systemd, a line in `/etc/cron.d` does the same:
 `*/15 * * * * root /usr/sbin/logsh -deliver-spool`. On Arch the binary is in
 `/usr/bin`.
 
-- The spool must be owned by root, and have the sticky bit if others can write
-  to it; delivery refuses it otherwise.
 - Journals named `*.journal` without `.v2` were written by an earlier logsh,
   which did not mark the ones still being written. They are listed and left
   alone. Once the session is over, rename one to `*.journal.undelivered`.
 - A journal belongs to the account it records, which can change or remove it
   until it is delivered. Where that matters, leave `journal_directory` empty and
   use a local relay that spools as root.
+
+#### Shared spools
+
+In a spool that recorded accounts can write (mode 1777), every byte and every
+file name is the writer's choice. Delivery, which runs as root, therefore holds
+them to this:
+
+- The spool is owned by root and has the sticky bit, or delivery refuses it.
+- A journal is a regular file with one name (link count 1).
+- A journal that root does not own must name its owner's uid as `submituid`,
+  must not name another uid later, and must hold only what `logsh` writes. A
+  journal that fails this is **refused**: it stays where it is, and is reported
+  and logged at `err` on every run until a person removes it.
+- A journal is read only as far as it reached when delivery claimed it. One that
+  changed before anything was sent is left for the next run; one that changed
+  while it was being sent is parked `.indeterminate` with all of its bytes.
+- Delivery claims a journal by giving it the suffix `.flushing`, and never writes
+  over a file. If that name is already taken, the journal is skipped and
+  reported, and a person has to remove what is in the way.
+
+What this does not do: `submituid` is the only thing tied to the file. An account
+chooses the rest of what its own journals say, `submituser`, `runuser` and
+`command` included. Join on `submituid` for sessions delivered from a shared
+spool, or keep the spool root's by using a local relay. A journal of a session
+under `sudo -u` to an account other than root, whose `sudo` `logsh` could verify,
+would be refused for naming the escalating user; an unprivileged `logsh` cannot
+verify `sudo`, so none is expected.
 
 ### Reading a parked journal
 

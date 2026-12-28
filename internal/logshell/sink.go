@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"log/slog"
 	"log/syslog"
 	"net"
@@ -458,7 +459,7 @@ func (j *journalSink) Finish(ctx context.Context, _ time.Duration) error {
 	}
 
 	err := retryFlush(ctx, journalRetryBudget, func() error {
-		return flushHeld(ctx, j.path, j.lock, j.cfg)
+		return flushHeld(ctx, j.path, j.lock, j.cfg, nil)
 	})
 	if err == nil {
 		return nil
@@ -539,6 +540,12 @@ func (j *journalSink) Close() error {
 //	                                          acknowledgement came back, so a retry
 //	                                          might store the session twice.
 //	anything else  -> un-claimed.             Nothing was sent; safe to try again.
+//
+// The journal is read only as far as it reached when it was claimed. One whose
+// size moves before anything is sent is un-claimed; one that moves later is
+// parked .indeterminate, since the server holds only what was there.
+//
+// It does not ask who wrote the journal. DeliverSpool does.
 func FlushJournal(ctx context.Context, path string, cfg *Config) error {
 	// Its name is what says so, and delivering it could store a session with a
 	// gap that nothing marks. A person decides what to do with it.
@@ -551,16 +558,47 @@ func FlushJournal(ctx context.Context, path string, cfg *Config) error {
 		return fmt.Errorf("claim journal %s: %w", path, err)
 	}
 	defer func() { _ = held.Close() }()
-	return flushHeld(ctx, path, held, cfg)
+	return flushHeld(ctx, path, held, cfg, nil)
 }
 
 // flushHeld is FlushJournal for a journal whose lock the caller holds. It reads
 // through held, so that what is sent is the file that was locked and validated,
-// whatever its name comes to mean.
-func flushHeld(ctx context.Context, path string, held *os.File, cfg *Config) error {
+// whatever its name comes to mean. Every record has to pass check, if there is
+// one.
+func flushHeld(ctx context.Context, path string, held *os.File, cfg *Config, check recordCheck) error {
+	claimed, err := held.Stat()
+	if err != nil {
+		return fmt.Errorf("claim journal %s: %w", path, err)
+	}
+	// The journal is what was there when it was claimed. Its writer may be able
+	// to go on appending, and reading to the end would then never end.
+	size := claimed.Size()
+	journal := func() io.Reader { return io.NewSectionReader(held, 0, size) }
+	unchanged := func() error {
+		now, err := held.Stat()
+		if err != nil {
+			return err
+		}
+		if now.Size() != size {
+			return fmt.Errorf("%w: %d bytes when claimed, %d now", errJournalChanged, size, now.Size())
+		}
+		return nil
+	}
+
 	flushing := path + journalFlushing
 	if err := renameNoReplace(path, flushing); err != nil {
+		if errors.Is(err, fs.ErrExist) {
+			return fmt.Errorf("claim journal %s: something else already has the name %s and is left as it is: %w", path, flushing, err)
+		}
 		return fmt.Errorf("claim journal %s: %w", path, err)
+	}
+	// putBack undoes the claim of a journal of which nothing was sent, so that
+	// it is tried again.
+	putBack := func(cause error) error {
+		if err := renameNoReplace(flushing, path); err != nil {
+			return fmt.Errorf("%w, and the journal could not be un-claimed: %w", cause, err)
+		}
+		return cause
 	}
 	// A journal kept after an earlier attempt takes its terminal name from the
 	// session, not from that attempt.
@@ -569,44 +607,43 @@ func flushHeld(ctx context.Context, path string, held *os.File, cfg *Config) err
 	// Validated BEFORE anything is sent. A journal is parsed end to end first so
 	// a corrupt one is never half-transmitted, and -- more importantly -- never
 	// mistaken for a delivered one and deleted.
-	var expectAck bool
-	var elapsed time.Duration
-	_, err := held.Seek(0, io.SeekStart)
-	if err == nil {
-		expectAck, elapsed, err = checkRecords(held)
+	expectAck, elapsed, err := checkRecords(ctx, journal(), check)
+	// A journal that moved, or was not read to its end, is not judged.
+	if moved := unchanged(); moved != nil {
+		return putBack(moved)
 	}
-	if errors.Is(err, ErrJournalIncomplete) {
+	switch {
+	case ctx.Err() != nil:
+		return putBack(ctx.Err())
+	case errors.Is(err, errJournalRefused):
+		return putBack(err)
+	case errors.Is(err, ErrJournalIncomplete):
 		return park(flushing, name+journalIncomplete, ErrJournalIncomplete, err)
-	}
-	if err != nil {
+	case err != nil:
 		return park(flushing, name+journalCorrupt, ErrJournalCorrupt, err)
 	}
 
 	cfgs, cfgErr := cfg.ClientConfigs()
 	if cfgErr != nil {
-		// Nothing was sent, so the journal is exactly as it was. Un-claimed
-		// for the same reason the connect-failure path just below un-claims:
-		// this journal is still safe to retry, and leaving it at flushing
-		// would strand it under a name delivery never sends.
-		if rnErr := renameNoReplace(flushing, path); rnErr != nil {
-			return fmt.Errorf("resolve log servers failed (%w) and the journal could not be un-claimed (%w)", cfgErr, rnErr)
-		}
-		return cfgErr
+		// Nothing was sent, so the journal is exactly as it was. Leaving it at
+		// flushing would strand it under a name delivery never sends.
+		return putBack(cfgErr)
 	}
 	proc, chosen, err := connectAny(ctx, cfgs)
 	if err != nil {
-		// Nothing was sent, so the journal is exactly as it was.
-		if rnErr := renameNoReplace(flushing, path); rnErr != nil {
-			return fmt.Errorf("connect failed (%w) and the journal could not be un-claimed (%w)", err, rnErr)
-		}
-		return err
+		return putBack(err)
 	}
 	defer func() { _ = proc.Close() }()
 
-	if _, err := held.Seek(0, io.SeekStart); err != nil {
-		return errors.Join(err, renameNoReplace(flushing, path))
+	// Once more, now that there is somewhere to send it and time has passed.
+	if moved := unchanged(); moved != nil {
+		return putBack(moved)
 	}
-	if err := transmitJournal(ctx, held, chosen, proc, expectAck, elapsed); err != nil {
+	if ctx.Err() != nil {
+		return putBack(ctx.Err())
+	}
+
+	if err := transmitJournal(ctx, journal(), chosen, proc, check, expectAck, elapsed); err != nil {
 		if errors.Is(err, logsrvclient.ErrUpstreamRejected) {
 			// A definitive refusal: the server parsed the session and said no,
 			// so it stored nothing and every retry gets the same answer.
@@ -614,7 +651,7 @@ func flushHeld(ctx context.Context, path string, held *os.File, cfg *Config) err
 		}
 		if errors.Is(err, logsrvclient.ErrServerShuttingDown) {
 			// The server says it did not finish, so the session is sent again.
-			return errors.Join(err, renameNoReplace(flushing, path))
+			return putBack(err)
 		}
 		// Bytes went out and no acknowledgement came back. Whether the server
 		// committed the session is genuinely unknown from here, and the protocol
@@ -623,6 +660,10 @@ func flushHeld(ctx context.Context, path string, held *os.File, cfg *Config) err
 		// two log ids. Parking makes the ambiguity an operator's decision
 		// instead of silently picking the answer that corrupts audit counts.
 		return park(flushing, name+journalIndeterminate, ErrJournalIndeterminate, err)
+	}
+	// The server has what was claimed. What was added since is nowhere else.
+	if moved := unchanged(); moved != nil {
+		return park(flushing, name+journalIndeterminate, ErrJournalIndeterminate, moved)
 	}
 
 	if err := os.Remove(flushing); err != nil {
@@ -668,7 +709,7 @@ func validateJournal(path string) (expectAck bool, elapsed time.Duration, err er
 		return false, 0, err
 	}
 	defer func() { _ = f.Close() }()
-	return checkRecords(f)
+	return checkRecords(context.Background(), f, nil)
 }
 
 // readRecord is logsrvclient.ReadMessage for a journal, which never holds a
@@ -682,11 +723,15 @@ func readRecord(r io.Reader) (*pb.ClientMessage, error) {
 	return msg, err
 }
 
-// checkRecords is validateJournal for an open journal.
-func checkRecords(r io.Reader) (expectAck bool, elapsed time.Duration, err error) {
+// checkRecords is validateJournal for an open journal, whose records also have
+// to pass check if there is one.
+func checkRecords(ctx context.Context, r io.Reader, check recordCheck) (expectAck bool, elapsed time.Duration, err error) {
 	var count int
 	var sawExit bool
 	for {
+		if err := ctx.Err(); err != nil {
+			return false, 0, err
+		}
 		msg, readErr := readRecord(r)
 		if errors.Is(readErr, io.EOF) {
 			break // a clean end, exactly at a record boundary
@@ -703,6 +748,11 @@ func checkRecords(r io.Reader) (expectAck bool, elapsed time.Duration, err error
 				return false, 0, fmt.Errorf("first record is %T, not an AcceptMessage", msg.Type)
 			}
 			expectAck = a.AcceptMsg.GetExpectIobufs()
+		}
+		if check != nil {
+			if err := check(count == 0, msg); err != nil {
+				return false, 0, err
+			}
 		}
 		if _, ok := msg.Type.(*pb.ClientMessage_ExitMsg); ok {
 			sawExit = true
@@ -726,8 +776,8 @@ func checkRecords(r io.Reader) (expectAck bool, elapsed time.Duration, err error
 }
 
 // transmitJournal sends a validated journal and waits for acknowledgement.
-func transmitJournal(ctx context.Context, journal io.Reader, client logsrvclient.Config, proc protocol.Processor, expectAck bool, elapsed time.Duration) error {
-	for {
+func transmitJournal(ctx context.Context, journal io.Reader, client logsrvclient.Config, proc protocol.Processor, check recordCheck, expectAck bool, elapsed time.Duration) error {
+	for count := 0; ; count++ {
 		msg, readErr := readRecord(journal)
 		if errors.Is(readErr, io.EOF) {
 			break
@@ -736,6 +786,13 @@ func transmitJournal(ctx context.Context, journal io.Reader, client logsrvclient
 			// validateJournal just read this same file cleanly, so a failure
 			// here means it changed underneath us.
 			return fmt.Errorf("journal changed while being sent: %w", readErr)
+		}
+		// Checked again as it goes: the writer can rewrite a file in place
+		// without changing its size.
+		if check != nil {
+			if err := check(count == 0, msg); err != nil {
+				return err
+			}
 		}
 		if err := client.WithTimeout(ctx, func(c context.Context) error {
 			return proc.WriteClientMessageContext(c, msg)
