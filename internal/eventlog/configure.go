@@ -135,26 +135,26 @@ func (l *Logger) Configure(s Settings) error {
 	return nil
 }
 
-// Shutdown closes the destination for good, after the writes in flight have
-// returned. Unlike Close, it does not let a later event vanish while the process
-// still runs: one that would have been written is reported, record and all, in
-// the operational log.
-// Configure installs a destination again.
+// Shutdown closes the destination for good, once the events on their way to it
+// have been delivered or given up, which takes DrainTimeout and DrainGrace at
+// most. Unlike Close, it does not let a later event vanish while the process
+// still runs: from the moment it is called, one that would have been written is
+// reported instead, record and all, in the operational log. Configure installs
+// a destination again.
 func (l *Logger) Shutdown() error {
-	l.mu.Lock()
+	l.reconfiguring.Lock()
+	defer l.reconfiguring.Unlock()
+
+	l.mu.RLock()
 	previous := l.active
+	l.mu.RUnlock()
 	if previous == nil || previous.sink == nil {
-		l.mu.Unlock()
 		return nil // nothing was being recorded, so nothing can be missed
 	}
 	// The same selection of events, so that only those that were being
 	// recorded are reported.
-	after := *previous
-	after.sink = shutDownSink{}
-	l.active = &after
-	l.mu.Unlock()
-
-	return previous.sink.close()
+	return l.swap(&activeSink{sink: shutDownSink{}, format: previous.format,
+		logExit: previous.logExit, priority: previous.priority})
 }
 
 // shutDownSink stands in for the destination after Shutdown.
@@ -165,23 +165,25 @@ type shutDownSink struct{}
 // errors sees. No reconfiguration is left for this to hold up.
 func (shutDownSink) write(_ int, submitUser, line string, when time.Time, _ bool, _ time.Duration) error {
 	slog.Error("Event log: event arrived after the log was closed for shutdown and was not written to it",
-		"submituser", submitUser, "event_time", when.Format(time.RFC3339), "record", line)
+		"submituser", reported(submitUser), "event_time", when.Format(time.RFC3339), "record", reported(line))
 	return nil
 }
+
+func (shutDownSink) abandon() {}
 
 func (shutDownSink) close() error { return nil }
 
 // Pending is a validated configuration with its destination open, not yet
-// installed. Exactly one of Commit or Discard takes effect; calling either
-// again does nothing.
+// installed. Commit takes effect once; calling it again does nothing. There is
+// no way to give a Pending back.
 type Pending struct {
 	logger *Logger
 	next   *activeSink // nil once committed or discarded
 }
 
 // Prepare validates s and opens its destination without changing where events
-// go. A logfile that does not exist yet is created, and Discard leaves it, so a
-// caller prepares after everything else that may still fail.
+// go. A logfile that does not exist yet is created, so a caller prepares after
+// everything else that may still fail.
 func (l *Logger) Prepare(s Settings) (*Pending, error) {
 	if err := Validate(s); err != nil {
 		return nil, err
@@ -230,18 +232,19 @@ func (l *Logger) Prepare(s Settings) (*Pending, error) {
 	}}, nil
 }
 
-// Commit installs the prepared sink and closes the one it replaces. It waits for
-// the events being written to that one: as long as its destination takes them,
-// and for sinkWriteTimeout once it takes nothing.
+// Commit installs the prepared sink, which takes every event logged from then
+// on, and retires the one it replaces: it waits for the events on their way to
+// that one, for DrainTimeout and DrainGrace at most, and closes it.
 func (p *Pending) Commit() {
 	if p.next == nil {
 		return
 	}
-	previous := p.logger.replace(p.next)
+	next := p.next
 	p.next = nil
-	if previous != nil && previous.sink != nil {
-		if err := previous.sink.close(); err != nil {
-			slog.Warn("Event log: closing the previous sink failed", "error", err)
-		}
+
+	p.logger.reconfiguring.Lock()
+	defer p.logger.reconfiguring.Unlock()
+	if err := p.logger.swap(next); err != nil {
+		slog.Warn("Event log: closing the previous sink failed", "error", err)
 	}
 }

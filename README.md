@@ -145,14 +145,21 @@ local_storage:
 # users, host, command) first and runargv, runenv and submitenv last, so that a
 # daemon that cuts a record cuts the client's lists. A message the syslog
 # socket itself will not take, json or sudo format, is split until it does.
-# Reloading the configuration loses no event: it waits for the ones being
-# written. A syslog daemon that is slow but still reading loses none either:
-# events wait their turn, and a reload or a shutdown waits for them. One that
-# has taken nothing for 10 seconds counts as stopped: the event being sent and
-# those waiting behind it are given up.
+# A syslog daemon that is slow but still reading loses no event: they wait their
+# turn. One that has taken nothing for 10 seconds counts as stopped: the event
+# being sent and those waiting behind it are given up.
+# A reload and a shutdown do not wait for longer than that in all. Events logged
+# from then on go to the new destination at once (during a shutdown they are
+# reported instead), and the old one has 10 seconds for those already on their
+# way to it; what it has not taken by then is given up, however busy it is. A
+# reload can therefore put a new event ahead of an older one of another session;
+# the events of one session keep their order. A write that cannot be
+# interrupted, as to a logfile on a hung mount, is reported after one second
+# more and may still arrive.
 # An event the destination does not take is written, with its record, at ERROR
 # in the daemon's own log, and counted in eventlog_write_failures on the
-# periodic metrics line. THE DAEMON'S OWN LOG CAN THEREFORE HOLD WHAT THE EVENT
+# periodic metrics line. A record, or a submitting user's name, of more than
+# 64 KiB is cut there, followed by "[cut: N bytes in all]". THE DAEMON'S OWN LOG CAN THEREFORE HOLD WHAT THE EVENT
 # LOG WOULD HAVE: commands with their arguments and, with log_format json, the
 # environments, with any secrets in them. Its permissions matter as much as the
 # event log's.

@@ -282,6 +282,8 @@ func (s *recordingSink) write(_ int, _, _ string, _ time.Time, breakable bool, _
 	return nil
 }
 
+func (s *recordingSink) abandon() {}
+
 func (s *recordingSink) close() error { return nil }
 
 func TestOnlySudoFormatLinesMayBeSplit(t *testing.T) {

@@ -263,6 +263,9 @@ func (s *gateSink) write(int, string, string, time.Time, bool, time.Duration) er
 	return nil
 }
 
+// A held write cannot be interrupted.
+func (s *gateSink) abandon() {}
+
 func (s *gateSink) close() error {
 	s.closed.Store(true)
 	return nil
@@ -272,9 +275,9 @@ func (s *gateSink) close() error {
 // in flight, and fails if it finished instead.
 func awaitReconfiguration(t *testing.T, l *Logger, finished <-chan struct{}) {
 	t.Helper()
-	// A pending writer turns new readers away.
-	for l.mu.TryRLock() {
-		l.mu.RUnlock()
+	// A reconfiguration holds this until the sink it replaced is done with.
+	for l.reconfiguring.TryLock() {
+		l.reconfiguring.Unlock()
 		select {
 		case <-finished:
 			t.Fatal("reconfiguration finished while a write was in flight")
@@ -343,11 +346,31 @@ func largeEvent() *Event {
 	return &Event{Type: Accept, SubmitUser: "alice", Command: "/bin/env", RunEnv: []string{strings.Repeat("v", 8<<20)}}
 }
 
+// writeNow writes e as Log does, but hands back what went wrong.
+func writeNow(l *Logger, e *Event) error {
+	active, d := l.begin()
+	defer active.end(d)
+	return l.write(active, d, e)
+}
+
+// writing reports whether a Log call is inside the installed sink.
+func writing(l *Logger) bool {
+	l.mu.RLock()
+	defer l.mu.RUnlock()
+	l.active.mu.Lock()
+	defer l.active.mu.Unlock()
+	for d := range l.active.pending {
+		if d.writing {
+			return true
+		}
+	}
+	return false
+}
+
 // awaitWriter returns once a Log call is writing.
 func awaitWriter(t *testing.T, l *Logger) {
 	t.Helper()
-	for l.mu.TryLock() {
-		l.mu.Unlock()
+	for !writing(l) {
 		if t.Context().Err() != nil {
 			t.Fatal("test ended")
 		}
@@ -484,7 +507,7 @@ func TestLogfileLockedElsewhereStillGetsTheRecord(t *testing.T) {
 		t.Fatalf("Flock: %v", err)
 	}
 
-	_, err = l.write(&Event{Type: Accept, Command: "/bin/locked-out"})
+	err = writeNow(l, &Event{Type: Accept, Command: "/bin/locked-out"})
 	if !errors.Is(err, syscall.EWOULDBLOCK) {
 		t.Errorf("got %v, want the lock failure reported", err)
 	}
@@ -515,7 +538,7 @@ func TestLogfileWaitsForTheLock(t *testing.T) {
 
 	written := make(chan error, 1)
 	go func() {
-		_, err := l.write(&Event{Type: Accept, Command: "/bin/waited"})
+		err := writeNow(l, &Event{Type: Accept, Command: "/bin/waited"})
 		written <- err
 	}()
 	awaitWriter(t, l)

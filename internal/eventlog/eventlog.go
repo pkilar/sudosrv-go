@@ -356,14 +356,17 @@ func (o *jsonObject) addNumberLists(lists map[string][]int64) {
 // is what log_type: none selects and also the state before Configure runs, so
 // no call site has to nil-check.
 type Logger struct {
-	// mu orders Log against reconfiguration. Log holds it shared while it
-	// writes; Commit and Close hold it exclusively to replace active, which they
-	// get to do only once every write in flight has returned. The sink taken out
-	// can therefore be closed without losing an event.
+	// mu guards active. It is never held while an event is written, so that no
+	// event waits for a destination that is on its way out.
 	mu     sync.RWMutex
 	active *activeSink
 
-	writeTimeout time.Duration // zero means sinkWriteTimeout
+	// reconfiguring is held by Commit, Close and Shutdown from replacing the
+	// sink until the one replaced is done with, so that none of them returns
+	// while another still has events to see to.
+	reconfiguring sync.Mutex
+
+	writeTimeout time.Duration // zero means sinkWriteTimeout, and DrainTimeout
 
 	failures atomic.Uint64 // events that did not reach their destination
 	degraded LogLimiter    // warnings about events that did, imperfectly
@@ -375,8 +378,8 @@ func (l *Logger) WriteFailures() uint64 {
 	return l.failures.Load()
 }
 
-// replace installs next and returns what it replaces, which no Log is using by
-// the time it is returned.
+// replace installs next and returns what it replaces. Events may still be on
+// their way to that one: see retire.
 func (l *Logger) replace(next *activeSink) (previous *activeSink) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
@@ -390,6 +393,16 @@ type activeSink struct {
 	format   string // "sudo" or "json"
 	logExit  bool
 	priority map[EventType]int // -1 disables that class, matching C's "none"
+
+	writers sync.WaitGroup // the events on their way to sink
+	mu      sync.Mutex
+	pending map[*delivery]struct{} // the same events
+}
+
+// swap installs next and retires the sink it replaces. The caller holds
+// reconfiguring.
+func (l *Logger) swap(next *activeSink) error {
+	return l.retire(l.replace(next), cmp.Or(l.writeTimeout, DrainTimeout))
 }
 
 // Global is the process-wide event logger, in the same shape as metrics.Global.
@@ -397,13 +410,26 @@ type activeSink struct {
 var Global = &Logger{}
 
 // Log emits one event. It goes on for as long as the destination takes data,
-// and gives up once it has taken nothing for sinkWriteTimeout. It never returns
-// an error: an audit stream that fails must not take down the session it is
-// describing, which is also C's posture (a failed event log write warns and the
-// command still runs). An event that was not delivered is written to the
+// and gives up once it has taken nothing for sinkWriteTimeout, or once the
+// destination is being replaced or closed and DrainTimeout has passed. It never
+// returns an error: an audit stream that fails must not take down the session it
+// is describing, which is also C's posture (a failed event log write warns and
+// the command still runs). An event that was not delivered is written to the
 // operational log, record and all, so that the audit line is not lost.
+//
+// Log returns once the event has been delivered or reported, so events logged
+// one after another by one goroutine, as those of a session are, keep their
+// order, across a reconfiguration too. Between goroutines there is none: while a
+// replaced destination drains, new events already go to the new one.
 func (l *Logger) Log(e *Event) {
-	record, err := l.write(e)
+	active, d := l.begin()
+	if active == nil {
+		return
+	}
+	// After the report, so that a shutdown does not end the process first.
+	defer active.end(d)
+
+	err := l.write(active, d, e)
 	if err == nil {
 		return
 	}
@@ -412,35 +438,24 @@ func (l *Logger) Log(e *Event) {
 		// every event, and nothing is lost with a warning not written.
 		if suppressed, ok := l.degraded.Allow(); ok {
 			slog.Warn("Event log: an event was not written as intended",
-				"error", err, "event", e.Type, "submituser", EscapeInvalidUTF8(e.SubmitUser), "tsid", e.TSID,
+				"error", err, "event", e.Type, "submituser", reported(EscapeInvalidUTF8(e.SubmitUser)), "tsid", e.TSID,
 				"suppressed", suppressed)
 		}
 		return
 	}
-	// Never rate limited: this is the only copy of the audit line.
-	l.failures.Add(1)
-	slog.Error("Event log: an event could not be delivered",
-		"error", err, "event", e.Type, "submituser", EscapeInvalidUTF8(e.SubmitUser), "tsid", e.TSID,
-		"event_time", e.Time.Format(time.RFC3339), "record", record)
+	l.reportUndelivered(*d, err)
 }
 
-// write hands e to the installed sink, holding off reconfiguration until the
-// sink is done with it. record is the line handed over, empty if e is not one
-// that is recorded.
-func (l *Logger) write(e *Event) (record string, err error) {
-	l.mu.RLock()
-	defer l.mu.RUnlock()
-
-	active := l.active
-	if active == nil || active.sink == nil {
-		return "", nil
-	}
+// write hands e to the sink of active, and leaves in d what a report of it
+// would need. An event that is not one to record is not an error, and neither
+// is one that was reported already, its write having been given up for stuck.
+func (l *Logger) write(active *activeSink, d *delivery, e *Event) error {
 	if e.Type == Exit && !active.logExit {
-		return "", nil
+		return nil
 	}
 	pri, ok := active.priority[e.Type]
 	if !ok || pri < 0 {
-		return "", nil
+		return nil
 	}
 	if e.Time.IsZero() {
 		e.Time = time.Now()
@@ -461,19 +476,30 @@ func (l *Logger) write(e *Event) (record string, err error) {
 	// strlen(submituser) after escaping).
 	// Only a sudo-format line may be broken up: the pieces of a JSON object
 	// are not JSON, and C sends it in one message (do_syslog_json).
-	// The sink counts the timeout from when it gets to this event, so one that
-	// waited for a reconfiguration still has all of it for the new sink.
 	timeout := cmp.Or(l.writeTimeout, sinkWriteTimeout)
-	return line, active.sink.write(pri, escapeField(e.SubmitUser), line, e.Time,
-		active.format != FormatJSON, timeout)
-}
 
-// Close releases the current sink, after the writes in flight have returned.
-// Safe to call when none is installed.
-func (l *Logger) Close() error {
-	active := l.replace(nil)
-	if active == nil || active.sink == nil {
+	active.mu.Lock()
+	d.eventType, d.submitUser, d.tsid, d.when, d.record = e.Type, e.SubmitUser, e.TSID, e.Time, line
+	d.writing = true
+	active.mu.Unlock()
+
+	err := active.sink.write(pri, escapeField(e.SubmitUser), line, e.Time,
+		active.format != FormatJSON, timeout)
+
+	active.mu.Lock()
+	defer active.mu.Unlock()
+	d.writing = false
+	if d.reported {
 		return nil
 	}
-	return active.sink.close()
+	return err
+}
+
+// Close releases the current sink, once the events on their way to it have been
+// delivered or given up, which takes DrainTimeout and DrainGrace at most. Safe
+// to call when none is installed.
+func (l *Logger) Close() error {
+	l.reconfiguring.Lock()
+	defer l.reconfiguring.Unlock()
+	return l.swap(nil)
 }

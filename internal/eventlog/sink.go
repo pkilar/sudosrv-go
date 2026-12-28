@@ -22,14 +22,16 @@ import (
 // timeout bounds how long write goes on while its destination takes nothing. It
 // is not a limit on the whole write: a destination that is slow, but takes one
 // piece after another, is waited for, however long the record and however many
-// events are ahead of this one. A reconfiguration waits for the writes in
-// flight, so it is held up for that long too.
+// events are ahead of this one. The limit on the whole comes with abandon, which
+// a reconfiguration calls when its time to drain the sink has run out: the
+// writes under way and waiting are then to return as soon as they can.
 //
-// write returns whatever did not go as intended instead of logging it, so that
-// nothing is logged while the lock a reconfiguration needs is held. An error
-// means the event was not delivered, unless it is a *deliveredError.
+// write returns whatever did not go as intended instead of logging it, for the
+// Logger to report. An error means the event was not delivered, unless it is a
+// *deliveredError. close is called once no write is under way.
 type sink interface {
 	write(priority int, submitUser, line string, when time.Time, breakable bool, timeout time.Duration) error
+	abandon()
 	close() error
 }
 
@@ -143,6 +145,8 @@ type syslogSink struct {
 	maxLen   int
 	addrs    []syslogAddr
 
+	abandonment
+
 	// turn is held, by sending to it, while one event is written, so that the
 	// parts of a split record stay together. conn is used only by its holder.
 	turn chan struct{}
@@ -159,7 +163,7 @@ func newSyslogSink(facility syslog.Priority, maxLen int) *syslogSink {
 		maxLen = DefaultSyslogMaxLen
 	}
 	return &syslogSink{facility: facility, maxLen: maxLen, addrs: localSyslog(),
-		turn: make(chan struct{}, 1), gaveUp: make(chan struct{})}
+		abandonment: newAbandonment(), turn: make(chan struct{}, 1), gaveUp: make(chan struct{})}
 }
 
 // errStoppedTaking is what an event gets that was waiting its turn when the
@@ -180,6 +184,12 @@ func (s *syslogSink) takeTurn() error {
 	case s.turn <- struct{}{}:
 	case <-gaveUp:
 		return errStoppedTaking
+	case <-s.abandoned:
+		return fmt.Errorf("syslog: %w", errAbandoned)
+	}
+	if s.isAbandoned() {
+		<-s.turn
+		return fmt.Errorf("syslog: %w", errAbandoned)
 	}
 	select {
 	case <-gaveUp: // both were ready
@@ -223,19 +233,29 @@ func (s *syslogSink) transmit(pri int, message string, timeout time.Duration) er
 	// "sudo" is the tag C uses (openlog("sudo", 0, facility)), and SIEM rules
 	// written for sudo_logsrvd match on it. Do not change it to "sudosrv".
 	return writeWhileTaken(s.conn, fmt.Appendf(nil, "<%d>%s sudo[%d]: %s",
-		int(s.facility)|pri, time.Now().Format(time.Stamp), os.Getpid(), message), timeout)
+		int(s.facility)|pri, time.Now().Format(time.Stamp), os.Getpid(), message), timeout, s.abandoned)
 }
+
+// writeCheckInterval is the longest a write stays uninterrupted, and so how
+// soon one is seen to have been abandoned.
+const writeCheckInterval = 100 * time.Millisecond
 
 // writeWhileTaken writes all of message, going on for as long as the peer takes
 // some of it within every timeout. On a datagram socket the message goes whole,
 // as one datagram, or not at all. A stream takes it in pieces, and a large one
-// may need longer than the timeout.
-func writeWhileTaken(conn net.Conn, message []byte, timeout time.Duration) error {
+// may need longer than the timeout. Nothing more is written once abandoned is
+// closed.
+func writeWhileTaken(conn net.Conn, message []byte, timeout time.Duration, abandoned <-chan struct{}) error {
 	// Write does not say when it got bytes across, so it is interrupted often
 	// enough to see. A peer that stops is given up to a fifth longer.
-	step := timeout / 10
+	step := min(timeout/10, writeCheckInterval)
 	taken := time.Now()
 	for {
+		select {
+		case <-abandoned:
+			return errAbandoned
+		default:
+		}
 		if err := conn.SetWriteDeadline(time.Now().Add(step)); err != nil {
 			return fmt.Errorf("setting the write deadline: %w", err)
 		}
@@ -453,7 +473,11 @@ type fileSink struct {
 	path       string
 	timeFormat string
 
-	mu     sync.Mutex
+	abandonment
+
+	// turn is held, by sending to it, while one event is written, and guards
+	// the fields below.
+	turn   chan struct{}
 	f      *os.File
 	locked time.Time // when the file lock was last had
 	// readable says that f can be read to see how the file ends, and torn
@@ -500,7 +524,8 @@ func newFileSink(path, timeFormat string, mode os.FileMode) (*fileSink, error) {
 		_ = f.Close()
 		return nil, err
 	}
-	return &fileSink{path: path, timeFormat: timeFormat, f: f, readable: readable}, nil
+	return &fileSink{path: path, timeFormat: timeFormat, f: f, readable: readable,
+		abandonment: newAbandonment(), turn: make(chan struct{}, 1)}, nil
 }
 
 // midLine reports whether the file ends part way through a line: a write that
@@ -526,9 +551,9 @@ func (s *fileSink) midLine() bool {
 // flockRetryInterval is how often a lock held by another process is retried.
 const flockRetryInterval = 10 * time.Millisecond
 
-// lockBy takes the exclusive flock on fd, giving up at deadline. It always tries
-// at least once.
-func lockBy(fd int, deadline time.Time) error {
+// lockBy takes the exclusive flock on fd, giving up at deadline or once
+// abandoned is closed. It always tries at least once.
+func lockBy(fd int, deadline time.Time, abandoned <-chan struct{}) error {
 	for {
 		err := syscall.Flock(fd, syscall.LOCK_EX|syscall.LOCK_NB)
 		if !errors.Is(err, syscall.EWOULDBLOCK) && !errors.Is(err, syscall.EINTR) {
@@ -537,14 +562,25 @@ func lockBy(fd int, deadline time.Time) error {
 		if !time.Now().Before(deadline) {
 			return err
 		}
-		time.Sleep(flockRetryInterval)
+		select {
+		case <-abandoned:
+			return err
+		case <-time.After(flockRetryInterval):
+		}
 	}
 }
 
 func (s *fileSink) write(_ int, submitUser, line string, when time.Time, _ bool, timeout time.Duration) error {
 	arrived := time.Now()
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	select {
+	case s.turn <- struct{}{}:
+	case <-s.abandoned:
+		return fmt.Errorf("logfile %s: %w", s.path, errAbandoned)
+	}
+	defer func() { <-s.turn }()
+	if s.isAbandoned() {
+		return fmt.Errorf("logfile %s: %w", s.path, errAbandoned)
+	}
 	if s.f == nil {
 		return fmt.Errorf("logfile %s: event not written: %w", s.path, os.ErrClosed)
 	}
@@ -562,7 +598,7 @@ func (s *fileSink) write(_ int, submitUser, line string, when time.Time, _ bool,
 	if s.locked.After(since) {
 		since = s.locked
 	}
-	lockErr := lockBy(int(s.f.Fd()), since.Add(timeout))
+	lockErr := lockBy(int(s.f.Fd()), since.Add(timeout), s.abandoned)
 	if lockErr == nil {
 		s.locked = time.Now()
 		// Closing the file releases the lock should this fail.
@@ -591,8 +627,8 @@ func (s *fileSink) write(_ int, submitUser, line string, when time.Time, _ bool,
 }
 
 func (s *fileSink) close() error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	s.turn <- struct{}{}
+	defer func() { <-s.turn }()
 	if s.f == nil {
 		return nil
 	}

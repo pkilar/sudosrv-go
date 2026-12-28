@@ -7,12 +7,16 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"sudosrv/internal/eventlog"
+	"sudosrv/internal/server"
 )
 
-// The packaged unit must let the daemon finish its own shutdown: the wait for
-// connections, then up to 5 seconds for the management API and up to 10 for
-// the event log to take its last records. A shorter TimeoutStopSec has systemd
-// kill the daemon while it is still writing them.
+// The packaged unit must let the daemon finish its own shutdown: the management
+// API's requests, the wait for connections, and the event log taking or
+// reporting its last records. The margin is one more drain of the event log, for
+// a reload that is under way when the stop arrives. A shorter TimeoutStopSec has
+// systemd kill the daemon while it is still writing them.
 func TestUnitAllowsTheWholeShutdown(t *testing.T) {
 	unit, err := os.ReadFile("../../packaging/systemd/sudosrv.service")
 	if err != nil {
@@ -26,7 +30,9 @@ func TestUnitAllowsTheWholeShutdown(t *testing.T) {
 			}
 		}
 	}
-	if need := shutdownTimeout + 15*time.Second; stop <= need {
+	drain := eventlog.DrainTimeout + eventlog.DrainGrace
+	margin := drain
+	if need := server.APIShutdownTimeout + shutdownTimeout + drain + margin; stop <= need {
 		t.Errorf("TimeoutStopSec is %v, want more than the %v the daemon may take to stop", stop, need)
 	}
 }

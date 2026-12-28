@@ -43,9 +43,10 @@ ExecReload=/bin/kill -HUP $MAINPID
 Restart=on-failure
 RestartSec=5s
 TimeoutStartSec=30s
-# The daemon waits up to 30 seconds for its connections to end, then closes the
-# management API and the event log, which may take 15 more. Killing it sooner
-# would lose the last audit records.
+# The daemon takes up to 5 seconds to close the management API, waits up to 30
+# for its connections to end, then gives the event log up to 11 to take its
+# last records or report them; a reload under way adds up to 11 more. Killing it
+# sooner would lose the last audit records.
 TimeoutStopSec=60s
 
 # Privileges: none. See PRIVILEGED PORTS above.

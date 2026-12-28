@@ -208,7 +208,10 @@ func TestConcurrentEventsForASlowDaemonAllArriveOnce(t *testing.T) {
 	logs := captureDaemonLog(t)
 	path := socketPath(t)
 	stop := slowDaemon(t, path, time.Millisecond)
-	l := &Logger{writeTimeout: 250 * time.Millisecond}
+	// The timeout is more than this daemon needs for everything that can be
+	// queued ahead of a message: what replaced connections sent is taken first,
+	// and meanwhile the new one, its send buffer full, gets nothing in.
+	l := &Logger{writeTimeout: 5 * time.Second}
 	l.replace(sudoLines(syslogTo("unixgram", path)))
 
 	logged := logWhile(l, func() {

@@ -392,6 +392,10 @@ func recoverConnection(conn net.Conn) {
 	}
 }
 
+// APIShutdownTimeout is the longest a shutdown waits for the management API's
+// requests to end.
+const APIShutdownTimeout = 5 * time.Second
+
 // gracefulShutdown stops the server. The order matters: nothing new is taken
 // on, then what is running is told to stop and waited for, and only then is the
 // event log closed, because a connection records events until it is finished.
@@ -410,7 +414,7 @@ func (s *Server) gracefulShutdown(shutdownTimeout time.Duration) {
 	// Give it at most half of the overall shutdown budget so the protocol
 	// listeners and their handlers still get their fair share.
 	if s.apiServer != nil {
-		apiTimeout := 5 * time.Second
+		apiTimeout := APIShutdownTimeout
 		if shutdownTimeout > 0 && shutdownTimeout/2 < apiTimeout {
 			apiTimeout = shutdownTimeout / 2
 		}
@@ -427,7 +431,8 @@ func (s *Server) gracefulShutdown(shutdownTimeout time.Duration) {
 	s.waitForGoroutines(shutdownTimeout)
 
 	// Last. Whatever outlived the timeout has its later events reported in the
-	// operational log instead.
+	// operational log instead, and what is still on its way has
+	// eventlog.DrainTimeout to get there before it is reported too.
 	if err := eventlog.Global.Shutdown(); err != nil {
 		slog.Error("Event log close error", "error", err)
 	}
