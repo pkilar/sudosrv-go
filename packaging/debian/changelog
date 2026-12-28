@@ -5,6 +5,46 @@ sudosrv (0.0.0-1) unstable; urgency=medium
     deliberately implausible: a package built by running dpkg-buildpackage
     here directly must not look like a release.
 
+  [ UNRELEASED ]
+  * ACTION REQUIRED: logsh.yaml is read strictly. record_users is mandatory
+    ("record_users: []" records nobody) and unknown keys are errors, which
+    make logsh refuse sessions. Run "logsh -validate" of the new release on
+    each host before upgrading.
+  * ACTION REQUIRED: certificate sessions are recorded as unattributed until
+    logsh.yaml names the SSH user CA in trusted_user_ca_keys.
+  * ACTION REQUIRED: the packaged plaintext listener is now 127.0.0.1:30343.
+    A configuration file that was never edited is replaced, so remote clients
+    can no longer connect. Configure TLS, or edit the file, before upgrading.
+  * ACTION REQUIRED: the sudosrv unit is sandboxed and has no capabilities.
+    A port below 1024, a zoned link-local address or a directory outside
+    /var/log/sudosrv and /var/spool/sudosrv-cache needs a drop-in.
+  * ACTION REQUIRED: the server refuses more configurations, among them
+    tls_check_peer without tls_cacert_file, CBC cipher suites, group-writable
+    iolog modes and a management API token shorter than 32 characters. Run
+    "sudosrv -validate" as the service user.
+  * ACTION REQUIRED: upgrade a relay and the server it forwards to together,
+    and repair empty or damaged seq files.
+  * logsh records streams of sessions without a terminal and of force_command
+    routes, ends a session at once when recording fails under fail_closed, and
+    checks who can tamper with its spool.
+  * logsh packages add logsh-deliver.service and logsh-deliver.timer, which
+    deliver spooled journals. Debian enables the timer.
+  * Relay: journals are synced before a commit point, deleted only when the
+    upstream has them, and parked as .rejected, .failed, .incomplete or
+    .cut<n> where an operator has to look.
+  * Storage: the default layout is one directory deeper, completed timing
+    files are 0400 by default, and session events moved from log.json to
+    events.jsonl.
+  * Event log: command lines include their arguments, and more events are
+    recorded.
+  * Commit points arrive 10 to 20 seconds after the records they cover, no
+    longer at once for the first one.
+  * Management API: sessions are named by a random session_id, and paths and
+    environment are no longer returned by default.
+  * The configuration is installed 0640 root:sudosrv, and logrotate creates
+    the event log 0640.
+  * The full list is in docs/upgrade-notes.md of the source tree.
+
   * logsh can strip a Kerberos realm from a certificate key ID before it is
     recorded as submituser: strip_cert_realms lists the realms to remove, so
     jsmith@CORP.EXAMPLE.COM is recorded as jsmith. Only listed realms are

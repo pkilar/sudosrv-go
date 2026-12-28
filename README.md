@@ -4,6 +4,8 @@
 
 A standalone I/O log server for sudo, written in Go. It is an alternative to sudo's native `sudo_logsrvd` that speaks the same protocol, so it receives logs from sudo clients (version 1.9.0+). It does not have every `sudo_logsrvd` option and differs on purpose in places; [CONFORMANCE.md](docs/logsrvd-reference/CONFORMANCE.md) lists how.
 
+Upgrading from an earlier release? Read [the upgrade notes](docs/upgrade-notes.md) first: some configurations that used to work are now refused.
+
 The server stores what the sudo client sends about a command: who ran what, and, when I/O logging is on, its terminal input and output (password input is masked by default). It is meant for security auditing, forensic analysis, and troubleshooting.
 
 ## Features
@@ -673,7 +675,9 @@ tells every client whose exchange is unfinished `server shutting down` before it
 closes the connection, and a relay treats that as a reason to try again. Sudo
 treats the message as it does a lost connection. A relay built before this
 message existed takes it for a refusal and parks the journal as
-`*.log.rejected`, so upgrade relays no later than the servers they forward to.
+`*.log.rejected`, and an upgraded relay can forward bytes that are not UTF-8, which
+a server of an earlier release cannot decode. So upgrade a relay and the servers
+it forwards to together; where that cannot be done, upgrade the relay first.
 
 Ahead of that message, a session with an I/O log gets one last `commit_point`,
 after the session is closed (nothing is sent if that fails). Unlike that of
