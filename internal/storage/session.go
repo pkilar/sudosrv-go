@@ -768,13 +768,10 @@ func (s *EventSession) finalize(exitMsg *pb.ExitMessage) error {
 }
 
 func (s *EventSession) updateLogJSON() (err error) {
-	// Escaped here and not when stored: the log summary and the session path
-	// are built from the bytes as they were sent.
-	data, err := json.MarshalIndent(eventlog.EscapeInvalidUTF8Map(s.logMeta), "", "  ")
+	data, err := encodeLogJSON(s.logMeta)
 	if err != nil {
 		return fmt.Errorf("failed to encode JSON for event log.json: %w", err)
 	}
-	data = append(data, '\n')
 
 	f, err := s.root.OpenFile(fileLogJSONTmp, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, os.FileMode(s.config.EffectiveFileMode()))
 	if err != nil {
@@ -1685,13 +1682,10 @@ func (s *Session) ensureStreamFile(streamName string) error {
 // It works until Close releases s.root, which outlives the session's other
 // files so that the exit can be recorded after they have closed cleanly.
 func (s *Session) updateLogJSON() (err error) {
-	// Escaped here and not when stored: the log summary and the session path
-	// are built from the bytes as they were sent.
-	data, err := json.MarshalIndent(eventlog.EscapeInvalidUTF8Map(s.logMeta), "", "  ")
+	data, err := encodeLogJSON(s.logMeta)
 	if err != nil {
 		return fmt.Errorf("failed to encode JSON for log.json: %w", err)
 	}
-	data = append(data, '\n')
 
 	// Clobber any stale tempfile from a prior interrupted write.
 	f, err := s.root.OpenFile(fileLogJSONTmp, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, os.FileMode(s.config.EffectiveFileMode()))

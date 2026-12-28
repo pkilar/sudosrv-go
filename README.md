@@ -772,7 +772,7 @@ replaced or dropped:
 
 | Where | How the byte `0xff` appears |
 |---|---|
-| `log.json` (reject records too), `events.jsonl`, the `json` event log, the management API, client strings in the daemon's own log | the four characters `\xff` (`"\\xff"` in the raw JSON) |
+| `log.json` (reject records too), `events.jsonl`, the `json` event log, the management API, client strings in the daemon's own log | the four characters `\xff` (see below for the raw JSON) |
 | the `sudo` format event log, the plain-text `log` file | octal, `#377` |
 | `iolog_dir` / `iolog_file` path components | the byte itself, as `sudo_logsrvd` writes it |
 
@@ -782,6 +782,13 @@ byte; the `I/O` streams and the relay journal always keep the bytes as sent.
 Should two field names differ only in this way, the second gets a `#2` suffix
 rather than overwriting the first. A NUL byte, which no file name can hold,
 becomes `_` in a path component, as `/` does.
+
+A session's `log.json` and `events.jsonl` write every backslash in a string as
+the six characters `\u005c`, which a JSON reader takes for a backslash.
+`sudoreplay` 1.9.17p2 misreads the usual `\\` and then neither lists nor
+replays the session. Search these files with a JSON tool, not for the raw text.
+A session recorded before
+this is rewritten only if it is restarted.
 
 ### Storage Failures
 
