@@ -174,7 +174,7 @@ func TestResponsesAreNotCacheable(t *testing.T) {
 // map, so writing to a response value would rewrite the live session record.
 func TestDetailCopiesInfoMap(t *testing.T) {
 	_, reg := serverWithSecretSession(t)
-	info, ok := reg.Get(sampleID("sess-SECRET"))
+	info, ok := reg.ByUUID(sampleID("sess-SECRET"))
 	if !ok {
 		t.Fatal("sample session missing")
 	}
@@ -183,7 +183,7 @@ func TestDetailCopiesInfoMap(t *testing.T) {
 	out.Info["submituser"] = "rewritten"
 	delete(out.Info, "command")
 
-	after, _ := reg.Get(sampleID("sess-SECRET"))
+	after, _ := reg.ByUUID(sampleID("sess-SECRET"))
 	if after.Info["submituser"] != "secretuser" || after.Info["command"] != "/usr/bin/secretcmd" {
 		t.Errorf("registry record changed through the response map: %v", after.Info)
 	}

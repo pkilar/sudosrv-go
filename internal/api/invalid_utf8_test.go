@@ -75,7 +75,7 @@ func TestResponsesShowInvalidBytesAsVisibleEscapes(t *testing.T) {
 	}
 
 	// The registry's map is the session's own record and keeps the bytes.
-	stored, ok := reg.Get(sampleID("s1"))
+	stored, ok := reg.ByUUID(sampleID("s1"))
 	if !ok {
 		t.Fatal("session left the registry")
 	}

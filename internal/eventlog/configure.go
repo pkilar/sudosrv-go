@@ -245,17 +245,3 @@ func (p *Pending) Commit() {
 		}
 	}
 }
-
-// Discard closes the prepared destination, leaving the installed sink alone.
-func (p *Pending) Discard() {
-	if p.next == nil {
-		return
-	}
-	next := p.next
-	p.next = nil
-	if next.sink != nil {
-		if err := next.sink.close(); err != nil {
-			slog.Warn("Event log: closing an unused sink failed", "error", err)
-		}
-	}
-}
