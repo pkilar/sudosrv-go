@@ -88,8 +88,6 @@ func TestSessionRecordsWhetherItIsCompressed(t *testing.T) {
 		cfg := eventTestConfig(t)
 		cfg.Compress = compress
 		accept := createTestAcceptMessage()
-		// A client's value under the server's name does not stand.
-		accept.InfoMsgs = append(accept.InfoMsgs, strInfoMsg(compressedKey, "no"))
 		s := startSession(t, cfg, accept)
 		send(t, s, exitClientMsg())
 		if got := readLogJSON(t, s.sessionDir)[compressedKey]; got != compress {

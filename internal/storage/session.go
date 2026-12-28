@@ -1011,7 +1011,7 @@ func buildSessionPath(sessionUUID uuid.UUID, cfg *config.LocalStorageConfig, acc
 
 	// Create a map of info messages for easy lookup.
 	infoMap := make(map[string]string)
-	for _, info := range acceptMsg.InfoMsgs {
+	for _, info := range protocol.RecordedInfo(acceptMsg.InfoMsgs) {
 		key := info.GetKey()
 		switch v := info.Value.(type) {
 		case *pb.InfoMessage_Strval:
@@ -1503,7 +1503,7 @@ func (s *Session) initialize(acceptMsg *pb.AcceptMessage) (retErr error) {
 	infoMap := make(map[string]string)
 
 	slog.Debug("--- Begin AcceptMessage InfoMsgs ---")
-	for _, info := range acceptMsg.InfoMsgs {
+	for _, info := range protocol.RecordedInfo(acceptMsg.InfoMsgs) {
 		key := info.GetKey()
 		var value string
 		switch v := info.Value.(type) {

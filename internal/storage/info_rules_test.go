@@ -42,8 +42,7 @@ func TestInfoThatWouldHideASessionIsRefused(t *testing.T) {
 		"run_time string":    strInfoMsg("run_time", "x"),
 		"signal number":      numInfoMsg("signal", 1),
 		"iolog_offset":       strInfoMsg("iolog_offset", "x"),
-		"lines negative":     numInfoMsg("lines", -1),
-		"columns string":     strInfoMsg("columns", "wide"),
+		"server_compressed":  strInfoMsg("server_compressed", "no"),
 		"key cut by a NUL":   strInfoMsg("columns\x00x", "wide"),
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -91,6 +90,13 @@ func TestAcceptedInfoStaysReadableBySudoreplay(t *testing.T) {
 		"extreme numbers":      numInfoMsg("x", math.MinInt64),
 		"unknown number list":  numListInfo("rungids", 0, math.MaxInt64),
 		"unknown without data": {Key: "nothing"},
+		// Left out of the record rather than refused.
+		"lines negative":  numInfoMsg("lines", -1),
+		"columns string":  strInfoMsg("columns", "wide"),
+		"runenv number":   numInfoMsg("runenv", 1),
+		"runcwd list":     {Key: "runcwd", Value: &pb.InfoMessage_Strlistval{Strlistval: &pb.InfoMessage_StringList{}}},
+		"ttyname unset":   {Key: "ttyname"},
+		"runuid past max": numInfoMsg("runuid", math.MaxInt64),
 	} {
 		t.Run(name, func(t *testing.T) {
 			cfg := eventTestConfig(t)

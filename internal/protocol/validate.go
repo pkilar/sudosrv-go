@@ -143,7 +143,7 @@ var serverInfoKeys = map[string]bool{
 	"dumped_core": true, "event_type": true, "exit_value": true,
 	"expect_iobufs": true, "iolog_file": true, "iolog_offset": true,
 	"iolog_path": true, "peeraddr": true, "reason": true, "run_time": true,
-	"server_log_id": true, "server_peer": true, "server_time": true, "signal": true,
+	"server_compressed": true, "server_log_id": true, "server_peer": true, "server_time": true, "signal": true,
 	"submit_time": true, "timestamp": true, "uuid": true,
 	// events.jsonl
 	"alert_time": true, "received_at": true, "type": true,
@@ -152,7 +152,7 @@ var serverInfoKeys = map[string]bool{
 // idMax is the exclusive upper bound on runuid/rungid, matching C's
 // "numval < 0 || numval >= UINT_MAX". The bound is exclusive so (uid_t)-1,
 // the "no such ID" sentinel, is refused.
-const idMax = 4294967295
+const idMax int64 = 4294967295
 
 // requiredInfoKeys are the values without which C cannot build an eventlog
 // record (evlog_new, "Check for required settings").
@@ -232,9 +232,13 @@ func ValidateClientMessage(msg *pb.ClientMessage, open SessionKind) error {
 // ValidateInfoBounds reports why the info list of an Accept, Reject or Alert
 // message -- the message types that build an eventlog record -- cannot be
 // stored: too many entries, a key that is too long, repeated, cut short by a
-// NUL or owned by the server, or a known key whose value has the wrong type or
-// is out of range. C ignores most of these entry by entry; storing what is left
-// would acknowledge a record that says something other than what was sent.
+// NUL or owned by the server, or a string over its length limit.
+//
+// An entry that only cannot be recorded -- no value, a value of another type
+// than its key has, a number outside its range -- is not refused. As C's
+// evlog_new does, it is left out of the record (see RecordedInfo), which then
+// says what it would have said had the client not sent it. It still counts
+// here: a key repeated with no value is as much a repeat as any other.
 func ValidateInfoBounds(msgType string, infoMsgs []*pb.InfoMessage) error {
 	if n := len(infoMsgs); n > infoEntriesMax {
 		return fmt.Errorf("%s: %d info entries, limit is %d", msgType, n, infoEntriesMax)
@@ -264,46 +268,79 @@ func ValidateInfoBounds(msgType string, infoMsgs []*pb.InfoMessage) error {
 	return nil
 }
 
-// checkInfoValue applies the type and range of a known key to its value. An
-// unknown key carries whatever it was sent with.
+// checkInfoValue refuses a string over the limit of its key, as C does.
 func checkInfoValue(key string, info *pb.InfoMessage) error {
-	want := infoTypes[key]
-	var ok bool
-	switch value := info.GetValue().(type) {
-	case *pb.InfoMessage_Strval:
-		ok = want == stringInfo
-		if maxLen, bounded := infoStringLimits[key]; bounded && len(value.Strval) > maxLen {
-			return fmt.Errorf("%s is %d bytes, limit is %d", key, len(value.Strval), maxLen)
-		}
-	case *pb.InfoMessage_Numval:
-		ok = want == numberInfo
-		if ok {
-			return checkInfoNumber(key, value.Numval)
-		}
-	case *pb.InfoMessage_Strlistval:
-		ok = want == stringListInfo
+	value, isString := info.GetValue().(*pb.InfoMessage_Strval)
+	if !isString {
+		return nil
 	}
-	if !ok && want != anyInfo {
-		return fmt.Errorf("%s must be %s", key, want)
+	if maxLen, bounded := infoStringLimits[key]; bounded && len(value.Strval) > maxLen {
+		return fmt.Errorf("%s is %d bytes, limit is %d", key, len(value.Strval), maxLen)
 	}
 	return nil
 }
 
-func checkInfoNumber(key string, v int64) error {
+// recordable reports whether an info entry goes into a record. One without a
+// value does not, and a key that is read by name takes only a value of its own
+// type and range: log.json holding another makes sudoreplay give up on the
+// whole file.
+func recordable(info *pb.InfoMessage) bool {
+	key := info.GetKey()
+	want := infoTypes[key]
+	switch value := info.GetValue().(type) {
+	case nil:
+		return false
+	case *pb.InfoMessage_Strval:
+		return want == anyInfo || want == stringInfo
+	case *pb.InfoMessage_Numval:
+		return want == anyInfo || want == numberInfo && numberInRange(key, value.Numval)
+	case *pb.InfoMessage_Strlistval:
+		return want == anyInfo || want == stringListInfo
+	default:
+		return want == anyInfo
+	}
+}
+
+func numberInRange(key string, v int64) bool {
 	switch key {
 	// sudoreplay refuses a terminal size outside this range.
 	case "lines", "columns":
-		if v < 1 || v > math.MaxInt32 {
-			return fmt.Errorf("%s is %d, must be 1 <= %s <= %d", key, v, key, math.MaxInt32)
-		}
+		return v >= 1 && v <= math.MaxInt32
 	// Only the run-as IDs, matching C. submituid/submitgid are unknown to it
 	// and left alone here too.
 	case "runuid", "rungid":
-		if v < 0 || v >= idMax {
-			return fmt.Errorf("%s is %d, must be 0 <= id < %d", key, v, idMax)
+		return v >= 0 && v < idMax
+	}
+	return true
+}
+
+// RecordedInfo returns the entries of an info list that go into a record.
+// Everything that stores or reports what a client sent reads the list through
+// this. The message itself is left as it was, so that a relay journals and
+// forwards exactly what the client sent.
+func RecordedInfo(infos []*pb.InfoMessage) []*pb.InfoMessage {
+	return slices.DeleteFunc(slices.Clone(infos), func(info *pb.InfoMessage) bool { return !recordable(info) })
+}
+
+// IgnoredInfoKeys returns the keys of the entries of msg that RecordedInfo
+// leaves out, for the caller to report.
+func IgnoredInfoKeys(msg *pb.ClientMessage) []string {
+	var infos []*pb.InfoMessage
+	switch event := msg.GetType().(type) {
+	case *pb.ClientMessage_AcceptMsg:
+		infos = event.AcceptMsg.GetInfoMsgs()
+	case *pb.ClientMessage_RejectMsg:
+		infos = event.RejectMsg.GetInfoMsgs()
+	case *pb.ClientMessage_AlertMsg:
+		infos = event.AlertMsg.GetInfoMsgs()
+	}
+	var keys []string
+	for _, info := range infos {
+		if !recordable(info) {
+			keys = append(keys, info.GetKey())
 		}
 	}
-	return nil
+	return keys
 }
 
 // checkEventTime requires the time of an event to be present and normalised,
@@ -368,10 +405,10 @@ func validateAccept(m *pb.AcceptMessage, open SessionKind) error {
 	// sudo_logsrvd 1.9.17p2 crashes on an I/O session without runargv, which
 	// sudo always sends. A relay that journalled one would take its upstream
 	// down, and then send it again for ever.
-	if m.GetExpectIobufs() && !hasInfo(m.GetInfoMsgs(), "runargv") {
+	if m.GetExpectIobufs() && !hasInfo(RecordedInfo(m.GetInfoMsgs()), "runargv") {
 		return errors.New("AcceptMessage missing required field: runargv")
 	}
-	return checkPathValues(m.GetInfoMsgs())
+	return checkPathValues(RecordedInfo(m.GetInfoMsgs()))
 }
 
 func hasInfo(infoMsgs []*pb.InfoMessage, key string) bool {

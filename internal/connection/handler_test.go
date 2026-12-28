@@ -1841,13 +1841,14 @@ func TestValidateEvlogInfo(t *testing.T) {
 		{"source over the limit", str("source", strings.Repeat("s", 4096)), true},
 		{"ttyname over the limit", str("ttyname", strings.Repeat("t", 4096)), true},
 
-		// Run-as IDs: 0 <= id < UINT_MAX.
+		// Run-as IDs: 0 <= id < UINT_MAX. One outside is not refused but
+		// left out of the record, as C leaves it out.
 		{"runuid zero", num("runuid", 0), false},
 		{"runuid just under the limit", num("runuid", 4294967294), false},
-		{"runuid at UINT_MAX is the -1 sentinel", num("runuid", 4294967295), true},
-		{"runuid negative", num("runuid", -1), true},
-		{"rungid negative", num("rungid", -1), true},
-		{"rungid over the limit", num("rungid", 4294967296), true},
+		{"runuid at UINT_MAX is the -1 sentinel", num("runuid", 4294967295), false},
+		{"runuid negative", num("runuid", -1), false},
+		{"rungid negative", num("rungid", -1), false},
+		{"rungid over the limit", num("rungid", 4294967296), false},
 
 		// C bounds only the run-as IDs, so these stay unchecked here too.
 		{"submituid is not range checked", num("submituid", 4294967295), false},

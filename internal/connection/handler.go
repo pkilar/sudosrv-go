@@ -633,6 +633,7 @@ func (h *Handler) dispatchMessage(clientMsg *pb.ClientMessage) (*pb.ServerMessag
 		if err := protocol.ValidateClientMessage(clientMsg, open); err != nil {
 			return nil, err
 		}
+		h.warnIgnoredInfo(clientMsg)
 		if accept := clientMsg.GetAcceptMsg(); accept != nil {
 			if err := h.checkSubmitHost(accept); err != nil {
 				return h.refuseSubmitHost(err), nil
@@ -650,6 +651,7 @@ func (h *Handler) dispatchMessage(clientMsg *pb.ClientMessage) (*pb.ServerMessag
 		if err := protocol.ValidateClientMessage(clientMsg, protocol.NoSession); err != nil {
 			return nil, err
 		}
+		h.warnIgnoredInfo(clientMsg)
 	}
 
 	// Handle pre-session messages
@@ -761,6 +763,20 @@ func (h *Handler) storeInSession(clientMsg *pb.ClientMessage) (*pb.ServerMessage
 		h.emitSessionEvent(clientMsg)
 	}
 	return resp, err
+}
+
+// warnIgnoredInfo reports, once for the message, the info entries that no
+// record of it will hold.
+func (h *Handler) warnIgnoredInfo(clientMsg *pb.ClientMessage) {
+	keys := protocol.IgnoredInfoKeys(clientMsg)
+	if len(keys) == 0 {
+		return
+	}
+	for i, key := range keys {
+		keys[i] = eventlog.EscapeInvalidUTF8(key)
+	}
+	slog.Warn("InfoMessage entries not recorded: no value, or not one their key takes",
+		"keys", keys, "remote_addr", h.conn.RemoteAddr())
 }
 
 // emitSessionEvent records what a message inside a running session reports: a

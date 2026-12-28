@@ -723,31 +723,46 @@ included. The `json` event log does not carry the number lists.
 ### Messages That Are Refused
 
 In both modes, an accept, reject or alert is answered with an error, and nothing
-of it is stored or relayed, when it could not be recorded as it was sent:
+of it is stored or relayed, when:
 
 - an info key appears twice, contains a NUL byte, or is longer than 255 bytes,
   or there are more than 1024 entries;
 - the client sends a key the server writes itself: `alert_time`, `dumped_core`,
   `event_type`, `exit_value`, `expect_iobufs`, `iolog_file`, `iolog_offset`,
   `iolog_path`, `peeraddr`, `reason`, `received_at`, `run_time`,
-  `server_log_id`, `server_peer`, `server_time`, `signal`, `submit_time`,
-  `timestamp`, `type` or `uuid`;
-- a key sudo knows has another type: `columns`, `lines`, `runuid` and `rungid`
-  are numbers; `runargv`, `runenv`, `runenv_override` and `submitenv` are string
-  lists; `command`, `runchroot`, `runcwd`, `rungroup`, `runuser`, `source`,
-  `submitcwd`, `submitgroup`, `submithost`, `submituser` and `ttyname` are
-  strings;
-- `lines` or `columns` is outside 1 to 2147483647, or a value is over its
-  length or ID limit;
+  `server_compressed`, `server_log_id`, `server_peer`, `server_time`,
+  `signal`, `submit_time`, `timestamp`, `type` or `uuid`;
+- a string is over its length limit;
+- `command`, `runuser`, `submituser` or `submithost` is missing, is not a
+  string or is empty;
 - `submit_time` or `alert_time` is negative or not normalised;
-- an accept that starts an I/O session has no `runargv`. Released
+- an accept that starts an I/O session has no `runargv` list. Released
   `sudo_logsrvd` 1.9.17p2 crashes on one.
 
-Any other key may carry any value. `sudo` and `logsh` send nothing on this list.
-`sudo_logsrvd` ignores or stores most of these instead, and `sudoreplay` then
-drops some such sessions from its list. A relay applies these rules itself, but
-cannot promise what another version of the upstream accepts: when upgrading, do
-the relays first, so that they stop taking what the upstream now refuses.
+### Info Entries That Are Not Recorded
+
+As `sudo_logsrvd` does, the server takes a message with an entry it cannot use
+and leaves that entry out of `log.json`, `events.jsonl`, the event log and the
+management API, logging one warning with the keys:
+
+- the entry has no value. `sudo_sendlog` sends `source` and `ttyname` this way
+  for a stored log that names neither;
+- a key sudo knows has another type: `columns`, `lines`, `runuid` and `rungid`
+  are numbers; `runargv`, `runenv`, `runenv_override` and `submitenv` are string
+  lists; `runchroot`, `runcwd`, `rungroup`, `source`, `submitcwd`, `submitgroup`
+  and `ttyname` are strings;
+- `lines` or `columns` is outside 1 to 2147483647 (`sudo_sendlog` sends 0 for a
+  log that has no terminal size; an I/O session is then recorded as 24 by 80), or
+  `runuid` or `rungid` is outside 0 to 4294967294.
+
+Such an entry still counts as a use of its key, so a second one is refused. Any
+other key may carry any value.
+
+A relay applies the same rules, and journals and forwards a message exactly as
+the client sent it: what becomes of an unusable entry is the upstream's
+decision. A relay cannot promise what another version of the upstream accepts:
+when upgrading, do the relays first, so that they stop taking what the upstream
+now refuses.
 
 ### Strings That Are Not UTF-8
 

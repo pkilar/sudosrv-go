@@ -1517,7 +1517,7 @@
    "status": "INTENTIONAL",
    "severity": "low",
    "go_source": "internal/protocol/validate.go (ValidateInfoBounds); internal/protocol/infomsg.go",
-   "notes": "Stricter than C on the info list of an Accept, Reject or Alert. C skips a bad entry or writes it as it came; this server refuses the whole message, in both modes, with nothing stored or journalled, when a key is sent twice, contains a NUL, or is one the server writes itself (C's reserved keys, which it skips, plus dumped_core, event_type, exit_value, expect_iobufs, iolog_file, received_at, run_time, server_log_id, signal, timestamp and type), or when a key that is read by name carries another value type (C's type_matches warns and ignores it). sudoreplay drops a session from its list over one such member of log.json. Unknown keys keep any value: int64 lists (rungids, submitgids) are written to log.json and events.jsonl as arrays of numbers. The json event log still leaves them out where C includes them."
+   "notes": "Stricter than C on the info list of an Accept, Reject or Alert. The server refuses the whole message, in both modes, with nothing stored or journalled, when a key is sent twice, contains a NUL, or is one the server writes itself (C's reserved keys, which it skips, plus dumped_core, event_type, exit_value, expect_iobufs, iolog_file, received_at, run_time, server_compressed, server_log_id, signal, timestamp and type). An entry with no value, or with another value type than its key has, is left out of every record as C's evlog_new leaves it out, with one warning per message; it still counts towards a repeated key. C additionally copies such a value into its json event log, and this server does not. A relay journals and forwards the entry as sent. Unknown keys keep any value: int64 lists (rungids, submitgids) are written to log.json and events.jsonl as arrays of numbers. The json event log still leaves them out where C includes them."
   },
   {
    "id": "PROTO-053",
@@ -1531,7 +1531,7 @@
    "status": "INTENTIONAL",
    "severity": "low",
    "go_source": "internal/protocol/validate.go (ValidateInfoBounds)",
-   "notes": "The string and run-as ID limits match upstream 5e3b8b04a and are inclusive (255 user/group, 1023 host, 4095 path; 0 <= runuid/rungid < 4294967295); submituid/submitgid are left unchecked. Additionally, where C is bounded only by the message size, an info list is limited to 1024 entries and a key to 255 bytes; and lines and columns must be 1..INT_MAX, which sudoreplay requires, where C ignores the value and keeps 24x80. A message outside any limit is refused. Applied to Accept, Reject and Alert in every session state."
+   "notes": "The string limits match upstream 5e3b8b04a and are inclusive (255 user/group, 1023 host, 4095 path); a longer string refuses the message. A runuid or rungid outside 0 <= id < 4294967295, and lines or columns outside 1..INT_MAX, are left out of the record as C leaves them out, so an I/O session is recorded as 24x80; submituid/submitgid are left unchecked. Additionally, where C is bounded only by the message size, an info list is limited to 1024 entries and a key to 255 bytes, and a message over either is refused. Applied to Accept, Reject and Alert in every session state."
   },
   {
    "id": "RELAY-001",

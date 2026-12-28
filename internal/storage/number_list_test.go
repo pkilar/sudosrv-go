@@ -177,25 +177,51 @@ func TestNumberListInfoValuesOfLaterEventsAreRecorded(t *testing.T) {
 
 // A list of numbers under a key sudo reads as text or as one number would make
 // sudoreplay refuse the whole log.json, and would displace the value the
-// session is identified by. The message is refused and nothing is written.
+// session is identified by. It never gets into the record: the message is
+// refused where the session cannot do without the key or the server owns it,
+// and the entry is left out, as C leaves it out, everywhere else.
 func TestNumberListCannotReplaceATypedMember(t *testing.T) {
+	store := func(t *testing.T, key string) (*Session, *config.LocalStorageConfig, error) {
+		t.Helper()
+		cfg := eventTestConfig(t)
+		accept := numListAccept()
+		accept.InfoMsgs = slices.DeleteFunc(accept.InfoMsgs, func(m *pb.InfoMessage) bool { return m.GetKey() == key })
+		accept.InfoMsgs = append(accept.InfoMsgs, numListInfo(key, 1, 2))
+		s, err := NewSession(uuid.NewV4(), accept, cfg)
+		return s, cfg, err
+	}
 	for _, key := range []string{
-		"command", "submituser", "submithost", "submitcwd", "submitgroup", "runuser",
-		"runuid", "rungid", "runargv", "runenv", "submitenv", "lines", "columns",
-		"ttyname", "timestamp", "exit_value", "signal", "uuid", "iolog_path",
+		"command", "submituser", "submithost", "runuser", "runargv",
+		"timestamp", "exit_value", "signal", "uuid", "iolog_path",
 	} {
 		t.Run(key, func(t *testing.T) {
-			cfg := eventTestConfig(t)
-			accept := numListAccept()
-			accept.InfoMsgs = slices.DeleteFunc(accept.InfoMsgs, func(m *pb.InfoMessage) bool { return m.GetKey() == key })
-			accept.InfoMsgs = append(accept.InfoMsgs, numListInfo(key, 1, 2))
-
-			if s, err := NewSession(uuid.NewV4(), accept, cfg); err == nil {
+			s, cfg, err := store(t, key)
+			if err == nil {
 				t.Errorf("NewSession accepted a number list under %q", key)
 				_ = s.Close()
 			}
 			if entries, err := os.ReadDir(cfg.LogDirectory); err != nil || len(entries) != 0 {
 				t.Errorf("log directory holds %v (err %v), want nothing", entries, err)
+			}
+		})
+	}
+	for _, key := range []string{
+		"submitcwd", "submitgroup", "runuid", "rungid", "runenv", "submitenv",
+		"lines", "columns", "ttyname",
+	} {
+		t.Run(key, func(t *testing.T) {
+			s, _, err := store(t, key)
+			if err != nil {
+				t.Fatalf("NewSession: %v", err)
+			}
+			t.Cleanup(func() {
+				if err := s.Close(); err != nil {
+					t.Errorf("Close: %v", err)
+				}
+			})
+			send(t, s, &pb.ClientMessage{Type: &pb.ClientMessage_AcceptMsg{AcceptMsg: numListAccept()}})
+			if got, isList := readLogJSON(t, s.sessionDir)[key].([]any); isList {
+				t.Errorf("log.json %s = %v, the list that was sent", key, got)
 			}
 		})
 	}

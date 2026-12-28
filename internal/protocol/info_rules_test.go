@@ -3,8 +3,8 @@
 package protocol_test
 
 import (
-	"fmt"
 	"math"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -139,9 +139,11 @@ func TestRepeatedInfoKeysAreRefused(t *testing.T) {
 	}
 }
 
-// A value of the wrong type under one of these keys reaches log.json, and
+// A value of the wrong type under one of these keys would reach log.json, and
 // sudoreplay then gives up on the file and leaves the session out of its list.
-func TestKnownInfoKeyOfTheWrongTypeIsRefused(t *testing.T) {
+// As in C, the entry is left out of the record and the message is taken, unless
+// the key is one a record cannot do without.
+func TestKnownInfoKeyOfTheWrongTypeIsNotRecorded(t *testing.T) {
 	variants := map[string]func(string) *pb.InfoMessage{
 		"a string":            func(k string) *pb.InfoMessage { return str(k, "1") },
 		"a number":            func(k string) *pb.InfoMessage { return num(k, 1) },
@@ -164,7 +166,17 @@ func TestKnownInfoKeyOfTheWrongTypeIsRefused(t *testing.T) {
 					continue
 				}
 				t.Run(key+" as "+sent, func(t *testing.T) {
-					requireRefused(t, eventTime, with(value(key)), key+" must be "+want)
+					info := with(value(key))
+					switch {
+					case slices.Contains([]string{"submituser", "submithost", "runuser", "command"}, key):
+						requireRefused(t, eventTime, info, "missing required field: "+key)
+						return
+					case key == "runargv":
+						requireIOAcceptRefusedForRunargv(t, info)
+					default:
+						requireAccepted(t, eventTime, info)
+					}
+					requireNotRecorded(t, info, key)
 				})
 			}
 		}
@@ -175,7 +187,7 @@ func TestServerOwnedInfoKeysAreRefused(t *testing.T) {
 	for _, key := range []string{
 		"alert_time", "dumped_core", "event_type", "exit_value", "expect_iobufs",
 		"iolog_file", "iolog_offset", "iolog_path", "peeraddr", "reason",
-		"received_at", "run_time", "server_log_id", "server_peer", "server_time", "signal",
+		"received_at", "run_time", "server_compressed", "server_log_id", "server_peer", "server_time", "signal",
 		"submit_time", "timestamp", "type", "uuid",
 	} {
 		for kind, value := range map[string]*pb.InfoMessage{
@@ -189,6 +201,8 @@ func TestServerOwnedInfoKeysAreRefused(t *testing.T) {
 	}
 }
 
+// A number out of its key's range is left out of the record, as C's evlog_new
+// leaves it out, and the message is taken.
 func TestInfoNumberRanges(t *testing.T) {
 	const uintMax = math.MaxUint32
 	for _, tc := range []struct {
@@ -201,10 +215,17 @@ func TestInfoNumberRanges(t *testing.T) {
 		{"rungid", 0, uintMax - 1},
 	} {
 		t.Run(tc.key, func(t *testing.T) {
-			requireAccepted(t, eventTime, with(num(tc.key, tc.low)))
-			requireAccepted(t, eventTime, with(num(tc.key, tc.high)))
+			for _, v := range []int64{tc.low, tc.high} {
+				info := with(num(tc.key, v))
+				requireAccepted(t, eventTime, info)
+				if got, ok := protocol.InfoMsgsToMap(info)[tc.key]; !ok || got != v {
+					t.Errorf("%s %d recorded as %v (present %t)", tc.key, v, got, ok)
+				}
+			}
 			for _, v := range []int64{math.MinInt64, tc.low - 1, tc.high + 1, math.MaxInt64} {
-				requireRefused(t, eventTime, with(num(tc.key, v)), fmt.Sprintf("%s is %d", tc.key, v))
+				info := with(num(tc.key, v))
+				requireAccepted(t, eventTime, info)
+				requireNotRecorded(t, info, tc.key)
 			}
 		})
 	}

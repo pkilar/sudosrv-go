@@ -351,7 +351,9 @@ func TestRestartRefusesSymlinksLeavingSessionDir(t *testing.T) {
 	}
 }
 
-// clientEscapes lists every %{...} escape whose value comes from the client.
+// clientEscapes lists every %{...} escape a client can put text into.
+// %{runuid} and %{rungid} take numbers only: see
+// TestAnIgnoredEntryReachesNoPath.
 var clientEscapes = []struct{ escape, key string }{
 	{"user", "submituser"},
 	{"uid", "submituid"},
@@ -359,10 +361,8 @@ var clientEscapes = []struct{ escape, key string }{
 	{"gid", "submitgid"},
 	{"runuser", "runuser"},
 	{"runas_user", "runuser"},
-	{"runuid", "runuid"},
 	{"rungroup", "rungroup"},
 	{"runas_group", "rungroup"},
-	{"rungid", "rungid"},
 	{"hostname", "submithost"},
 	{"command", "command"},
 	{"command_path", "command"},

@@ -12,7 +12,8 @@ import (
 
 // InfoMsgsToMap converts a slice of InfoMessage entries to a generic map keyed
 // by InfoMessage.Key. Entries with empty keys are skipped (matching C
-// sudo_logsrvd, which treats keyless entries as malformed). Strval, Numval,
+// sudo_logsrvd, which treats keyless entries as malformed), and so are those
+// RecordedInfo leaves out. Strval, Numval,
 // Strlistval and Numlistval values are unwrapped to their underlying Go types
 // (string, int64, []string, []int64); a number list is kept only under a key
 // TakesNumberList accepts. Unknown value variants are dropped (preserving
@@ -22,7 +23,7 @@ func InfoMsgsToMap(infos []*pb.InfoMessage) map[string]any {
 	out := make(map[string]any, len(infos))
 	for _, info := range infos {
 		key := info.GetKey()
-		if key == "" {
+		if key == "" || !recordable(info) {
 			continue
 		}
 		switch v := info.Value.(type) {

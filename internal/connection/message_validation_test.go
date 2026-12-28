@@ -104,8 +104,6 @@ func invalidMessages() map[string]validationCase {
 		"accept with empty command":     {nothingOpen, acceptOf(at, true, infoWith("command", strInfo("command", "")))},
 		"accept with numeric command":   {nothingOpen, acceptOf(at, true, infoWith("command", numInfo("command", 1)))},
 		"accept user too long":          {nothingOpen, acceptOf(at, true, infoWith("submituser", strInfo("submituser", long(protocol.LoginNameMax+1))))},
-		"accept negative runuid":        {nothingOpen, acceptOf(at, true, validInfo(numInfo("runuid", -1)))},
-		"accept runuid of no one":       {nothingOpen, acceptOf(at, false, validInfo(numInfo("runuid", math.MaxUint32)))},
 		"accept user of dots":           {nothingOpen, acceptOf(at, true, infoWith("submituser", strInfo("submituser", "..")))},
 		"accept runuser of dots":        {nothingOpen, acceptOf(at, false, infoWith("runuser", strInfo("runuser", "..")))},
 		"accept command ending in dots": {nothingOpen, acceptOf(at, true, infoWith("command", strInfo("command", "/bin/..")))},

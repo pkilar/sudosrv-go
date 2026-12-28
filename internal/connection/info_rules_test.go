@@ -3,7 +3,6 @@
 package connection
 
 import (
-	"math"
 	"strings"
 
 	pb "sudosrv/pkg/sudosrv_proto"
@@ -28,12 +27,7 @@ func infoRuleCases() map[string]validationCase {
 		"accept too many entries":       {nothingOpen, acceptOf(at, true, manyEntries(1025))},
 		"accept key too long":           {nothingOpen, acceptOf(at, true, validInfo(strInfo(strings.Repeat("k", 256), "v")))},
 		"accept key cut by a NUL":       {nothingOpen, acceptOf(at, true, validInfo(strInfo("columns\x00x", "v")))},
-		"accept lines negative":         {nothingOpen, acceptOf(at, true, validInfo(numInfo("lines", -1)))},
-		"accept columns zero":           {nothingOpen, acceptOf(at, true, validInfo(numInfo("columns", 0)))},
-		"accept columns past INT_MAX":   {nothingOpen, acceptOf(at, true, validInfo(numInfo("columns", math.MaxInt32+1)))},
-		"accept columns as text":        {nothingOpen, acceptOf(at, true, validInfo(strInfo("columns", "wide")))},
 		"accept runargv as text":        {nothingOpen, acceptOf(at, true, infoWith("runargv", strInfo("runargv", "sh")))},
-		"accept runuid as text":         {nothingOpen, acceptOf(at, true, validInfo(strInfo("runuid", "0")))},
 		"event accept command twice":    {nothingOpen, acceptOf(at, false, validInfo(strInfo("command", "/bin/true")))},
 		"reject command twice":          {nothingOpen, rejectOf(at, "no", validInfo(listInfo("command", "/bin/true")))},
 		"alert command twice":           {nothingOpen, alertOf(at, "r", validInfo(strInfo("command", "")))},
@@ -41,9 +35,17 @@ func infoRuleCases() map[string]validationCase {
 		"sub-command reject exit_value": {ioOpen, rejectOf(at, "no", validInfo(numInfo("exit_value", 0)))},
 		"in-session alert server_time":  {eventOpen, alertOf(at, "r", validInfo(strInfo("server_time", "0")))},
 		"reject reason as info":         {nothingOpen, rejectOf(at, "no", validInfo(strInfo("reason", "yes")))},
-		"reject lines as text":          {nothingOpen, rejectOf(at, "no", validInfo(strInfo("lines", "x")))},
 		"alert signal as number":        {nothingOpen, alertOf(at, "r", validInfo(numInfo("signal", 1)))},
 	}
+	// An entry without a value is left out of a record, but it is still a use
+	// of its key, and satisfies no requirement.
+	unset := func(key string) *pb.InfoMessage { return &pb.InfoMessage{Key: key} }
+	cases["accept command unset"] = validationCase{nothingOpen, acceptOf(at, true, infoWith("command", unset("command")))}
+	cases["accept runargv unset"] = validationCase{nothingOpen, acceptOf(at, true, infoWith("runargv", unset("runargv")))}
+	cases["accept command twice, once unset"] = validationCase{nothingOpen, acceptOf(at, true, validInfo(unset("command")))}
+	cases["accept unset uuid"] = validationCase{nothingOpen, acceptOf(at, true, validInfo(unset("uuid")))}
+	cases["event accept server_compressed"] = validationCase{nothingOpen, acceptOf(at, false, validInfo(strInfo("server_compressed", "no")))}
+
 	// The keys that make sudoreplay drop a session, or that would write the
 	// server's part of a record.
 	for _, key := range []string{
