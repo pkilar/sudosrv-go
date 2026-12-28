@@ -180,7 +180,8 @@ Send the journals that sessions left in
 to the log server, and exit: those parked as
 .IR *.undelivered ,
 and those of a logsh that ended without finishing them. A journal is removed only
-once the server has acknowledged it. Run it as root: the packaged
+once the server has acknowledged it and then closed the connection without
+refusing it. Run it as root: the packaged
 .B logsh\-deliver.service
 does, started by
 .B logsh\-deliver.timer

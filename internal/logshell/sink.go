@@ -329,12 +329,12 @@ func (s *streamSink) Send(msg *pb.ClientMessage) error {
 }
 
 // Finish waits for the server's final commit point, which is its statement that
-// the transcript is durable. Returning before it would let logsh exit -- and
-// sshd tear the connection down -- while the session was still only in the
-// server's memory.
+// the transcript is durable, and then for it to end the exchange (see
+// awaitStored). Returning before that would let logsh exit -- and sshd tear the
+// connection down -- while the session was still only in the server's memory.
 func (s *streamSink) Finish(ctx context.Context, elapsed time.Duration) error {
 	if s.expectAck {
-		return logsrvclient.ReadCommitAtLeast(ctx, s.proc, s.cfg, elapsed)
+		return awaitStored(ctx, s.proc, s.cfg, elapsed)
 	}
 	// Nothing acknowledges an event-only session, but a server that would not
 	// have it says so before it closes.
@@ -712,14 +712,15 @@ func flushHeld(ctx context.Context, path string, held *os.File, cfg *Config, che
 	if err := transmitJournal(ctx, journal(), chosen, proc, check, expectAck, elapsed); err != nil {
 		if errors.Is(err, logsrvclient.ErrUpstreamRejected) {
 			// A definitive refusal: the server parsed the session and said no,
-			// so it stored nothing and every retry gets the same answer.
+			// so every retry gets the same answer. One that refused only the end
+			// has the transcript; the journal has the rest.
 			return park(flushing, name+journalRejected, err, nil)
 		}
 		if errors.Is(err, logsrvclient.ErrServerShuttingDown) {
 			// The server says it did not finish, so the session is sent again.
 			return putBack(err)
 		}
-		// Bytes went out and no acknowledgement came back. Whether the server
+		// Bytes went out and the session was not confirmed. Whether the server
 		// committed the session is genuinely unknown from here, and the protocol
 		// offers no way to ask -- there is no idempotency key to replay against,
 		// so a retry that guesses wrong stores the same transcript twice under
@@ -875,7 +876,28 @@ func transmitJournal(ctx context.Context, journal io.Reader, client logsrvclient
 	if !expectAck {
 		return logsrvclient.AwaitClose(ctx, proc, client)
 	}
-	return logsrvclient.ReadCommitAtLeast(ctx, proc, client, elapsed)
+	return awaitStored(ctx, proc, client, elapsed)
+}
+
+// awaitStored waits until the server has a whole I/O session. The commit point
+// that covers the session counts its elapsed time, which an ExitMessage adds
+// none of, so it does not show that the exit was stored: a server can commit the
+// transcript and then shut down or die. One that stored the exit closes the
+// connection, and one that could not says so first.
+func awaitStored(ctx context.Context, proc protocol.Processor, cfg logsrvclient.Config, elapsed time.Duration) error {
+	if err := logsrvclient.ReadCommitAtLeast(ctx, proc, cfg, elapsed); err != nil {
+		return err
+	}
+	// The transcript has been taken by now, so unlike the wait for a session
+	// that is never acknowledged this one does not grow with its length: a user
+	// may be waiting to log out.
+	err := cfg.WithTimeout(ctx, func(c context.Context) error {
+		return logsrvclient.AwaitClose(c, proc, cfg)
+	})
+	if err != nil {
+		return fmt.Errorf("the server committed the transcript and did not confirm the end of the session: %w", err)
+	}
+	return nil
 }
 
 // bufferedSink moves the actual delivery onto its own goroutine.

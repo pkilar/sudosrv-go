@@ -717,14 +717,21 @@ packaged and `make` builds are static and ignore them.
   `response_timeout` (the connect and TLS handshake by `connect_timeout`). A
   server that stops reading isa recording failure after that long, handled by
   `fail_closed` as below.
-- **Acknowledgement before anything is deleted.** A journal of a session with I/O
-  is removed once the server has committed all of it. The protocol has no
-  acknowledgement for a metadata-only session, so logsh ends its side of the
-  connection and removes the journal only if the server then closes it without
-  refusing, having taken everything sent. A server that replies with an error
-  leaves the journal as `.rejected`.
+- **Acknowledgement before anything is deleted.** A commit point shows that the
+  I/O of a session is stored, not that its exit is: the exit adds no session
+  time. So once the server has committed all of a session, logsh ends its side of
+  the connection and removes the journal only if the server then closes it
+  without refusing, within `response_timeout`. A metadata-only session is never
+  committed, and has only that close (within longer for a longer journal). A
+  server that replies with an error leaves the journal as `.rejected`; one that
+  resets the connection or says nothing more leaves it `.indeterminate`. A
+  streamed session has no journal, and the failure is reported instead. A server
+  therefore has to close the connection once it has stored the exit, as
+  `sudosrv` and `sudo_logsrvd` do (over TLS, with `close_notify`).
 - **`server shutting down` is not a refusal.** The journal stays and is sent
-  again. A streamed session is offered once more, to the other servers first.
+  again. A server that said so after committing the I/O may then hold the
+  session twice. A streamed session is offered once more where it can be: at its
+  start, or a metadata-only one as a whole.
 
 ### Hangups and termination signals
 
@@ -856,7 +863,7 @@ tell them apart:
 | `.indeterminate` | Transmitted, but no acknowledgement came back, the delivery was cut off part way, or the file grew while it was sent. **Do not blindly replay.** The server may already hold it, and the protocol carries no idempotency key, so a second attempt can store the same transcript under a different log id. Reconcile against the server first. |
 | `.incomplete` | The journal could not be completed: a gap that nothing marks, no exit record, or a failed sync. **Never delivered automatically**; read it with `wiredump` and decide. |
 | `.corrupt` | Failed to parse — truncated, bad framing, a record holding no message (the zeros a crash can leave), or no opening AcceptMessage. Never replayable; kept because whatever survived is still evidence. |
-| `.rejected` | The server parsed it and refused. It stored nothing, so there is no duplication risk and no point retrying. |
+| `.rejected` | The server parsed it and refused, so there is no point retrying. One that refused at the start stored nothing. One that refused at the end may hold the transcript without the exit. |
 
 A journal is named `logsh-<uuid>.v2.journal` followed by these suffixes. Where
 something else already has the name a journal is due, it takes one with 32 hex
