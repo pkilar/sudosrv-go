@@ -104,6 +104,11 @@ add_shell() {
 	_file="$(r "$SHELLS_FILE")"
 	[ -f "$_file" ] || : > "$_file"
 	if ! grep -qxF "$_path" "$_file"; then
+		# An unterminated last line would take the new entry onto its end,
+		# unregistering that shell. The substitution is empty for a newline.
+		if [ -n "$(tail -c 1 "$_file")" ]; then
+			printf '\n' >> "$_file"
+		fi
 		printf '%s\n' "$_path" >> "$_file"
 		note "registered $_path in $SHELLS_FILE"
 	fi

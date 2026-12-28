@@ -919,7 +919,26 @@ anything:
 packaging/logsh/logsh-install.sh uninstall
 ```
 
-Config and spooled journals are left in place deliberately.
+Every account whose shell leads to logsh is restored, to `/bin/sh` unless
+`FALLBACK_SHELL` names another, including one that spells the path through an
+alias (`/sbin/lbash`) or a symlink of your own. Config and spooled journals are
+left in place deliberately.
+
+`uninstall`, like `enable` and `disable`, changes shells with `usermod`, so
+`usermod` has to be installed. If any account cannot be restored, the script
+tries the rest, then stops and removes nothing:
+
+```
+logsh-install: could not restore: root alice; nothing removed
+```
+
+The usual cause is another program holding the password file lock: the script
+waits ten seconds for it in all. On Debian and RPM hosts the package removal
+fails too, and can be run again. **On Arch, pacman removes the package even
+though the removal script failed**, so the accounts named are left with a shell
+that no longer exists and cannot log in. After `pacman -R logsh`, look for that
+message before closing your root session, and give each account named a shell
+that exists with `usermod -s /bin/sh <user>`.
 
 ---
 
