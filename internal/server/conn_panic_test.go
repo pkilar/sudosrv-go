@@ -156,7 +156,7 @@ func ioAccept(command string) *pb.ClientMessage {
 		ExpectIobufs: true,
 		InfoMsgs: []*pb.InfoMessage{
 			info("submituser", "alice"), info("submithost", "host"),
-			info("runuser", "root"), info("command", command),
+			info("runuser", "root"), info("command", command), {Key: "runargv", Value: &pb.InfoMessage_Strlistval{Strlistval: &pb.InfoMessage_StringList{Strings: []string{command}}}},
 		},
 	}}}
 }

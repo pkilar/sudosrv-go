@@ -49,6 +49,7 @@ func eventTestAccept(command string) *pb.AcceptMessage {
 			{Key: "runuser", Value: &pb.InfoMessage_Strval{Strval: "root"}},
 			{Key: "ttyname", Value: &pb.InfoMessage_Strval{Strval: "/dev/pts/3"}},
 			{Key: "command", Value: &pb.InfoMessage_Strval{Strval: command}},
+			{Key: "runargv", Value: &pb.InfoMessage_Strlistval{Strlistval: &pb.InfoMessage_StringList{Strings: []string{command}}}},
 		},
 	}
 }
@@ -114,6 +115,7 @@ func TestEventLogRecordsRejectedCommand(t *testing.T) {
 			{Key: "submithost", Value: &pb.InfoMessage_Strval{Strval: "web01"}},
 			{Key: "runuser", Value: &pb.InfoMessage_Strval{Strval: "root"}},
 			{Key: "command", Value: &pb.InfoMessage_Strval{Strval: "/bin/sh"}},
+			{Key: "runargv", Value: &pb.InfoMessage_Strlistval{Strlistval: &pb.InfoMessage_StringList{Strings: []string{"/bin/sh"}}}},
 		},
 	}); err != nil {
 		t.Fatalf("handleReject: %v", err)

@@ -27,6 +27,7 @@ func createTestAcceptMessage() *pb.AcceptMessage {
 		InfoMsgs: []*pb.InfoMessage{
 			{Key: "submituser", Value: &pb.InfoMessage_Strval{Strval: "testuser"}},
 			{Key: "command", Value: &pb.InfoMessage_Strval{Strval: "/bin/ls"}},
+			{Key: "runargv", Value: &pb.InfoMessage_Strlistval{Strlistval: &pb.InfoMessage_StringList{Strings: []string{"/bin/ls"}}}},
 			{Key: "runuser", Value: &pb.InfoMessage_Strval{Strval: "root"}},
 			{Key: "ttyname", Value: &pb.InfoMessage_Strval{Strval: "/dev/pts/1"}},
 			{Key: "lines", Value: &pb.InfoMessage_Numval{Numval: 24}},
@@ -597,7 +598,7 @@ func TestStorageSession(t *testing.T) {
 						{Key: "submituser", Value: &pb.InfoMessage_Strval{Strval: "alice"}},
 						{Key: "submithost", Value: &pb.InfoMessage_Strval{Strval: "host"}},
 						{Key: "runuser", Value: &pb.InfoMessage_Strval{Strval: "root"}},
-						{Key: "command", Value: &pb.InfoMessage_Strval{Strval: "/bin/sh"}},
+						{Key: "runargv", Value: &pb.InfoMessage_Strlistval{Strlistval: &pb.InfoMessage_StringList{Strings: []string{"/bin/sh"}}}},
 						{Key: "command", Value: &pb.InfoMessage_Strval{Strval: "/usr/bin/rm -rf /"}},
 					},
 				},
@@ -650,10 +651,8 @@ func TestStorageSession(t *testing.T) {
 						{Key: "submituser", Value: &pb.InfoMessage_Strval{Strval: "alice"}},
 						{Key: "submithost", Value: &pb.InfoMessage_Strval{Strval: "host"}},
 						{Key: "runuser", Value: &pb.InfoMessage_Strval{Strval: "root"}},
-						{Key: "command", Value: &pb.InfoMessage_Strval{Strval: "/bin/sh"}},
+						{Key: "runargv", Value: &pb.InfoMessage_Strlistval{Strlistval: &pb.InfoMessage_StringList{Strings: []string{"/bin/sh"}}}},
 						{Key: "command", Value: &pb.InfoMessage_Strval{Strval: "/usr/bin/cat /etc/passwd"}},
-						{Key: "event_type", Value: &pb.InfoMessage_Strval{Strval: "reject"}},
-						{Key: "submit_time", Value: &pb.InfoMessage_Strval{Strval: "attacker time"}},
 					},
 				},
 			},
@@ -715,11 +714,8 @@ func TestStorageSession(t *testing.T) {
 						{Key: "submituser", Value: &pb.InfoMessage_Strval{Strval: "alice"}},
 						{Key: "submithost", Value: &pb.InfoMessage_Strval{Strval: "host"}},
 						{Key: "runuser", Value: &pb.InfoMessage_Strval{Strval: "root"}},
-						{Key: "command", Value: &pb.InfoMessage_Strval{Strval: "/bin/sh"}},
+						{Key: "runargv", Value: &pb.InfoMessage_Strlistval{Strlistval: &pb.InfoMessage_StringList{Strings: []string{"/bin/sh"}}}},
 						{Key: "command", Value: &pb.InfoMessage_Strval{Strval: "/usr/sbin/visudo"}},
-						{Key: "event_type", Value: &pb.InfoMessage_Strval{Strval: "accept"}},
-						{Key: "reason", Value: &pb.InfoMessage_Strval{Strval: "attacker override"}},
-						{Key: "submit_time", Value: &pb.InfoMessage_Strval{Strval: "attacker time"}},
 					},
 				},
 			},
@@ -781,7 +777,7 @@ func TestStorageSession(t *testing.T) {
 							{Key: "submituser", Value: &pb.InfoMessage_Strval{Strval: "alice"}},
 							{Key: "submithost", Value: &pb.InfoMessage_Strval{Strval: "host"}},
 							{Key: "runuser", Value: &pb.InfoMessage_Strval{Strval: "root"}},
-							{Key: "command", Value: &pb.InfoMessage_Strval{Strval: "/bin/sh"}},
+							{Key: "runargv", Value: &pb.InfoMessage_Strlistval{Strlistval: &pb.InfoMessage_StringList{Strings: []string{"/bin/sh"}}}},
 							{Key: "command", Value: &pb.InfoMessage_Strval{Strval: fmt.Sprintf("/bin/cmd%d", i)}},
 						},
 					},
@@ -1397,6 +1393,7 @@ func TestDefaultValuesForAbsentFields(t *testing.T) {
 		InfoMsgs: []*pb.InfoMessage{
 			{Key: "submituser", Value: &pb.InfoMessage_Strval{Strval: "testuser"}},
 			{Key: "command", Value: &pb.InfoMessage_Strval{Strval: "/bin/ls"}},
+			{Key: "runargv", Value: &pb.InfoMessage_Strlistval{Strlistval: &pb.InfoMessage_StringList{Strings: []string{"/bin/ls"}}}},
 			{Key: "runuser", Value: &pb.InfoMessage_Strval{Strval: "root"}},
 			{Key: "submithost", Value: &pb.InfoMessage_Strval{Strval: "testhost"}},
 			{Key: "lines", Value: &pb.InfoMessage_Numval{Numval: 24}},
@@ -1834,6 +1831,7 @@ func TestIologEscapeParity(t *testing.T) {
 			{Key: "runuser", Value: &pb.InfoMessage_Strval{Strval: "root"}},
 			{Key: "rungroup", Value: &pb.InfoMessage_Strval{Strval: "wheel"}},
 			{Key: "command", Value: &pb.InfoMessage_Strval{Strval: "/bin/ls"}},
+			{Key: "runargv", Value: &pb.InfoMessage_Strlistval{Strlistval: &pb.InfoMessage_StringList{Strings: []string{"/bin/ls"}}}},
 		},
 	}
 
@@ -2232,6 +2230,7 @@ func TestLogSummaryFileInjection(t *testing.T) {
 			{Key: "submithost", Value: &pb.InfoMessage_Strval{Strval: "host"}},
 			{Key: "runuser", Value: &pb.InfoMessage_Strval{Strval: "root:extra"}},
 			{Key: "command", Value: &pb.InfoMessage_Strval{Strval: "/bin/evil\n/bin/innocent"}},
+			{Key: "runargv", Value: &pb.InfoMessage_Strlistval{Strlistval: &pb.InfoMessage_StringList{Strings: []string{"/bin/evil\n/bin/innocent"}}}},
 		},
 	}
 
@@ -2325,6 +2324,7 @@ func TestIologEscapeValuesAreLiteral(t *testing.T) {
 					{Key: "submituser", Value: &pb.InfoMessage_Strval{Strval: tc.submitUser}},
 					{Key: "runuser", Value: &pb.InfoMessage_Strval{Strval: "root"}},
 					{Key: "command", Value: &pb.InfoMessage_Strval{Strval: "/bin/ls"}},
+					{Key: "runargv", Value: &pb.InfoMessage_Strlistval{Strlistval: &pb.InfoMessage_StringList{Strings: []string{"/bin/ls"}}}},
 				},
 			}
 
@@ -2527,6 +2527,7 @@ func TestBuildSessionPathEscapedBraceIsLiteral(t *testing.T) {
 			{Key: "submituser", Value: &pb.InfoMessage_Strval{Strval: "alice"}},
 			{Key: "runuser", Value: &pb.InfoMessage_Strval{Strval: "root"}},
 			{Key: "command", Value: &pb.InfoMessage_Strval{Strval: "/bin/ls"}},
+			{Key: "runargv", Value: &pb.InfoMessage_Strlistval{Strlistval: &pb.InfoMessage_StringList{Strings: []string{"/bin/ls"}}}},
 		},
 	}
 

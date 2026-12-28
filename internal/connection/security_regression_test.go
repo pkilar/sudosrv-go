@@ -116,7 +116,7 @@ func secInfo(override *pb.InfoMessage) []*pb.InfoMessage {
 		secStr("submituser", "alice"),
 		secStr("submithost", "web01"),
 		secStr("runuser", "root"),
-		secStr("command", "/bin/ls"),
+		secStr("command", "/bin/ls"), {Key: "runargv", Value: &pb.InfoMessage_Strlistval{Strlistval: &pb.InfoMessage_StringList{Strings: []string{"/bin/ls"}}}},
 	}
 	if override == nil {
 		return infos

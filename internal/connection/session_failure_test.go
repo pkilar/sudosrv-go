@@ -126,7 +126,7 @@ func acceptFrom(submitUser string, expectIobufs bool) *pb.ClientMessage {
 		ExpectIobufs: expectIobufs,
 		InfoMsgs: []*pb.InfoMessage{
 			info("submituser", submitUser), info("submithost", "host"),
-			info("runuser", "root"), info("command", "/bin/sh"),
+			info("runuser", "root"), info("command", "/bin/sh"), {Key: "runargv", Value: &pb.InfoMessage_Strlistval{Strlistval: &pb.InfoMessage_StringList{Strings: []string{"/bin/sh"}}}},
 		},
 	}}}
 }

@@ -496,8 +496,6 @@ func TestLogSummaryCannotBeForgedByAnyClientField(t *testing.T) {
 		{"runuser", "a??FORGED_b"},
 		{"rungroup", "a??FORGED_b"},
 		{"ttyname", "a??FORGED_b"},
-		{"lines", "a??FORGED_b"},
-		{"columns", "a??FORGED_b"},
 		{"submitcwd", "a??FORGED:b"},
 		{"command", "a??FORGED:b"},
 		{"runargv", "a??FORGED:b"},
@@ -506,9 +504,11 @@ func TestLogSummaryCannotBeForgedByAnyClientField(t *testing.T) {
 		t.Run(tc.field, func(t *testing.T) {
 			accept := createTestAcceptMessage()
 			if tc.field == "runargv" {
-				accept.InfoMsgs = append(accept.InfoMsgs, &pb.InfoMessage{Key: "runargv", Value: &pb.InfoMessage_Strlistval{
-					Strlistval: &pb.InfoMessage_StringList{Strings: []string{"ls", hostile}},
-				}})
+				for _, m := range accept.InfoMsgs {
+					if m.GetKey() == "runargv" {
+						m.Value = &pb.InfoMessage_Strlistval{Strlistval: &pb.InfoMessage_StringList{Strings: []string{"ls", hostile}}}
+					}
+				}
 			} else {
 				accept = acceptWith(map[string]string{tc.field: hostile})
 			}

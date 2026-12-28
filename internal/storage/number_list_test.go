@@ -177,43 +177,26 @@ func TestNumberListInfoValuesOfLaterEventsAreRecorded(t *testing.T) {
 
 // A list of numbers under a key sudo reads as text or as one number would make
 // sudoreplay refuse the whole log.json, and would displace the value the
-// session is identified by.
+// session is identified by. The message is refused and nothing is written.
 func TestNumberListCannotReplaceATypedMember(t *testing.T) {
-	cfg := eventTestConfig(t)
-	cfg.IologDir, cfg.IologFile = cfg.LogDirectory, "%{seq}"
-	var hostile []*pb.InfoMessage
 	for _, key := range []string{
 		"command", "submituser", "submithost", "submitcwd", "submitgroup", "runuser",
 		"runuid", "rungid", "runargv", "runenv", "submitenv", "lines", "columns",
-		"ttyname", "timestamp", "exit_value", "signal", "uuid", "iolog_path", "",
+		"ttyname", "timestamp", "exit_value", "signal", "uuid", "iolog_path",
 	} {
-		hostile = append(hostile, numListInfo(key, 1, 2))
-	}
-	s := startNumberListSession(t, cfg, numListAccept(hostile...))
-	mustHandle(t, s, ioMsg("ttyout", 100, "TYPED-OUTPUT\n"))
+		t.Run(key, func(t *testing.T) {
+			cfg := eventTestConfig(t)
+			accept := numListAccept()
+			accept.InfoMsgs = slices.DeleteFunc(accept.InfoMsgs, func(m *pb.InfoMessage) bool { return m.GetKey() == key })
+			accept.InfoMsgs = append(accept.InfoMsgs, numListInfo(key, 1, 2))
 
-	data, err := os.ReadFile(filepath.Join(s.sessionDir, fileLogJSON))
-	if err != nil {
-		t.Fatalf("read log.json: %v", err)
+			if s, err := NewSession(uuid.NewV4(), accept, cfg); err == nil {
+				t.Errorf("NewSession accepted a number list under %q", key)
+				_ = s.Close()
+			}
+			if entries, err := os.ReadDir(cfg.LogDirectory); err != nil || len(entries) != 0 {
+				t.Errorf("log directory holds %v (err %v), want nothing", entries, err)
+			}
+		})
 	}
-	var meta map[string]any
-	if err := json.Unmarshal(data, &meta); err != nil {
-		t.Fatalf("unmarshal log.json: %v", err)
-	}
-	for key, value := range meta {
-		if list, ok := value.([]any); ok && len(list) == 2 && list[0] == float64(1) {
-			t.Errorf("log.json %q holds the number list", key)
-		}
-	}
-	if meta["command"] != "/bin/ls" || meta["submituser"] != "testuser" || meta["submitgroup"] != "testuser" {
-		t.Errorf("command=%v submituser=%v submitgroup=%v, want the strings the client sent",
-			meta["command"], meta["submituser"], meta["submitgroup"])
-	}
-	// A resumed session reads log.json back, and a forged exit_value would end
-	// it.
-	if err := s.Close(); err != nil {
-		t.Fatalf("Close: %v", err)
-	}
-	restartNumberListSession(t, cfg, s.LogID())
-	assertSudoreplayReads(t, cfg.LogDirectory, s.sessionDir, "TYPED-OUTPUT")
 }

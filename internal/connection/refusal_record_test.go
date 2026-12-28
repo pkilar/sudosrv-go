@@ -69,7 +69,7 @@ func acceptWith(expectIobufs bool, replace map[string]string) *pb.ClientMessage 
 		"runuser": "root", "command": "/bin/sh",
 	}
 	maps.Copy(values, replace)
-	accept.InfoMsgs = nil
+	accept.InfoMsgs = []*pb.InfoMessage{listInfo("runargv", "sh")}
 	for k, v := range values {
 		if v != "" {
 			accept.InfoMsgs = append(accept.InfoMsgs,
@@ -295,12 +295,11 @@ func TestRefusalRecordCarriesTheArguments(t *testing.T) {
 
 	msg := acceptFrom("alice", false)
 	accept := msg.GetAcceptMsg()
-	accept.InfoMsgs = append(accept.InfoMsgs, &pb.InfoMessage{
-		Key: "runargv",
-		Value: &pb.InfoMessage_Strlistval{Strlistval: &pb.InfoMessage_StringList{
-			Strings: []string{"sh", "-c", "rm -rf /var/log/audit/" + string([]byte{0xff})},
-		}},
-	})
+	for _, info := range accept.InfoMsgs {
+		if info.GetKey() == "runargv" {
+			info.Value = listInfo("runargv", "sh", "-c", "rm -rf /var/log/audit/"+string([]byte{0xff})).Value
+		}
+	}
 	lh.send(t, msg)
 	if lh.reply(t).GetError() == "" {
 		t.Fatal("no error reply")

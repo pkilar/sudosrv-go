@@ -71,25 +71,14 @@ func StringList(l *pb.InfoMessage_StringList) []string {
 	return []string{}
 }
 
-// typedInfoKeys are the members of log.json that sudo reads as something other
-// than a list of numbers (lib/eventlog/parse_json.c, evlog_json_keys).
-var typedInfoKeys = map[string]bool{
-	"columns": true, "command": true, "dumped_core": true, "exit_value": true,
-	"iolog_file": true, "iolog_offset": true, "iolog_path": true, "lines": true,
-	"peeraddr": true, "run_time": true, "runargv": true, "runchroot": true,
-	"runcwd": true, "runenv": true, "runenv_override": true, "rungid": true,
-	"rungroup": true, "runuid": true, "runuser": true, "signal": true,
-	"source": true, "submitcwd": true, "submitenv": true, "submitgroup": true,
-	"submithost": true, "submituser": true, "timestamp": true, "ttyname": true,
-	"uuid": true,
-}
-
 // TakesNumberList reports whether a list of numbers sent under key can be
 // recorded. It cannot under a key sudo reads as another type: sudoreplay
 // refuses a whole log.json over one such member, and the list would displace
-// the value the session is identified by. C ignores it there too.
+// the value the session is identified by. ValidateClientMessage refuses such a
+// message; this keeps the list out of a record built from one that was not
+// validated.
 func TakesNumberList(key string) bool {
-	return key != "" && !typedInfoKeys[key]
+	return key != "" && infoTypes[key] == anyInfo && !serverInfoKeys[key]
 }
 
 // NumberList returns a list value that is never nil, and that the caller owns,

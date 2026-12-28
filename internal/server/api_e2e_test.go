@@ -87,7 +87,7 @@ func TestAPI_EndToEnd(t *testing.T) {
 			strInfo("submituser", "alice"),
 			strInfo("submithost", "host01"),
 			strInfo("runuser", "root"),
-			strInfo("command", "/usr/bin/vim"),
+			strInfo("command", "/usr/bin/vim"), {Key: "runargv", Value: &pb.InfoMessage_Strlistval{Strlistval: &pb.InfoMessage_StringList{Strings: []string{"/usr/bin/vim"}}}},
 			strInfo("ttyname", "/dev/pts/3"),
 			strInfo("submitcwd", "/home/alice"),
 		},
@@ -226,7 +226,7 @@ func TestAPI_RelayVisibleDuringFlush(t *testing.T) {
 			strInfo("submituser", "alice"),
 			strInfo("submithost", "host01"),
 			strInfo("runuser", "root"),
-			strInfo("command", "/usr/bin/vim"),
+			strInfo("command", "/usr/bin/vim"), {Key: "runargv", Value: &pb.InfoMessage_Strlistval{Strlistval: &pb.InfoMessage_StringList{Strings: []string{"/usr/bin/vim"}}}},
 			strInfo("submitcwd", "/home/alice"),
 		},
 	}

@@ -122,6 +122,7 @@ func TestConnectionHandler(t *testing.T) {
 				{Key: "submithost", Value: &pb.InfoMessage_Strval{Strval: "testhost"}},
 				{Key: "runuser", Value: &pb.InfoMessage_Strval{Strval: "root"}},
 				{Key: "command", Value: &pb.InfoMessage_Strval{Strval: "/bin/ls"}},
+				{Key: "runargv", Value: &pb.InfoMessage_Strlistval{Strlistval: &pb.InfoMessage_StringList{Strings: []string{"/bin/ls"}}}},
 			},
 		}}}
 		clientProc.WriteClientMessage(acceptMsg)
@@ -441,12 +442,10 @@ func TestPreSessionRejectEventLogging(t *testing.T) {
 				Reason:     "command not allowed",
 				InfoMsgs: []*pb.InfoMessage{
 					{Key: "command", Value: &pb.InfoMessage_Strval{Strval: "/usr/sbin/reboot"}},
+					{Key: "runargv", Value: &pb.InfoMessage_Strlistval{Strlistval: &pb.InfoMessage_StringList{Strings: []string{"/usr/sbin/reboot"}}}},
 					{Key: "submituser", Value: &pb.InfoMessage_Strval{Strval: "eviluser"}},
 					{Key: "submithost", Value: &pb.InfoMessage_Strval{Strval: "evilhost"}},
 					{Key: "runuser", Value: &pb.InfoMessage_Strval{Strval: "root"}},
-					{Key: "event_type", Value: &pb.InfoMessage_Strval{Strval: "accept"}},
-					{Key: "reason", Value: &pb.InfoMessage_Strval{Strval: "attacker override"}},
-					{Key: "submit_time", Value: &pb.InfoMessage_Strval{Strval: "attacker time"}},
 				},
 			},
 		},
@@ -543,6 +542,7 @@ func TestEventOnlyAcceptLocalLogging(t *testing.T) {
 					{Key: "submithost", Value: &pb.InfoMessage_Strval{Strval: "testhost"}},
 					{Key: "runuser", Value: &pb.InfoMessage_Strval{Strval: "root"}},
 					{Key: "command", Value: &pb.InfoMessage_Strval{Strval: "/bin/id"}},
+					{Key: "runargv", Value: &pb.InfoMessage_Strlistval{Strlistval: &pb.InfoMessage_StringList{Strings: []string{"/bin/id"}}}},
 				},
 			},
 		},
@@ -633,6 +633,7 @@ func TestEventOnlyAcceptRelayRoutesExitWithoutLogIDResponse(t *testing.T) {
 					{Key: "submithost", Value: &pb.InfoMessage_Strval{Strval: "testhost"}},
 					{Key: "runuser", Value: &pb.InfoMessage_Strval{Strval: "root"}},
 					{Key: "command", Value: &pb.InfoMessage_Strval{Strval: "/bin/id"}},
+					{Key: "runargv", Value: &pb.InfoMessage_Strlistval{Strlistval: &pb.InfoMessage_StringList{Strings: []string{"/bin/id"}}}},
 				},
 			},
 		},
@@ -774,6 +775,7 @@ func TestSubCommandRoutingToActiveSession(t *testing.T) {
 			{Key: "submithost", Value: &pb.InfoMessage_Strval{Strval: "testhost"}},
 			{Key: "runuser", Value: &pb.InfoMessage_Strval{Strval: "root"}},
 			{Key: "command", Value: &pb.InfoMessage_Strval{Strval: "/bin/ls"}},
+			{Key: "runargv", Value: &pb.InfoMessage_Strlistval{Strlistval: &pb.InfoMessage_StringList{Strings: []string{"/bin/ls"}}}},
 		},
 	}}}
 	clientProc.WriteClientMessage(acceptMsg)
@@ -1025,6 +1027,7 @@ func TestRequiredFieldValidation(t *testing.T) {
 						{Key: "submithost", Value: &pb.InfoMessage_Strval{Strval: "testhost"}},
 						{Key: "runuser", Value: &pb.InfoMessage_Strval{Strval: "root"}},
 						{Key: "command", Value: &pb.InfoMessage_Strval{Strval: "/bin/ls"}},
+						{Key: "runargv", Value: &pb.InfoMessage_Strlistval{Strlistval: &pb.InfoMessage_StringList{Strings: []string{"/bin/ls"}}}},
 					},
 				},
 			},
@@ -1135,6 +1138,7 @@ func TestRelay_DoneBeforeRegisterDoesNotOrphan(t *testing.T) {
 					{Key: "submithost", Value: &pb.InfoMessage_Strval{Strval: "host01"}},
 					{Key: "runuser", Value: &pb.InfoMessage_Strval{Strval: "root"}},
 					{Key: "command", Value: &pb.InfoMessage_Strval{Strval: "/bin/id"}},
+					{Key: "runargv", Value: &pb.InfoMessage_Strlistval{Strlistval: &pb.InfoMessage_StringList{Strings: []string{"/bin/id"}}}},
 				},
 			},
 		},
@@ -1313,6 +1317,7 @@ func TestNoMessagesAcceptedAfterExit(t *testing.T) {
 			{Key: "submithost", Value: &pb.InfoMessage_Strval{Strval: "h"}},
 			{Key: "runuser", Value: &pb.InfoMessage_Strval{Strval: "root"}},
 			{Key: "command", Value: &pb.InfoMessage_Strval{Strval: "/bin/ls"}},
+			{Key: "runargv", Value: &pb.InfoMessage_Strlistval{Strlistval: &pb.InfoMessage_StringList{Strings: []string{"/bin/ls"}}}},
 		},
 	}}}); err != nil {
 		t.Fatalf("accept: %v", err)
@@ -1532,6 +1537,7 @@ func startIoBufferSession(t *testing.T) (protocol.Processor, string, <-chan stru
 			{Key: "submithost", Value: &pb.InfoMessage_Strval{Strval: "h"}},
 			{Key: "runuser", Value: &pb.InfoMessage_Strval{Strval: "root"}},
 			{Key: "command", Value: &pb.InfoMessage_Strval{Strval: "/bin/ls"}},
+			{Key: "runargv", Value: &pb.InfoMessage_Strlistval{Strlistval: &pb.InfoMessage_StringList{Strings: []string{"/bin/ls"}}}},
 		},
 	}}}); err != nil {
 		t.Fatalf("accept: %v", err)
@@ -1705,6 +1711,7 @@ func TestOutOfOrderMessageIsFatal(t *testing.T) {
 				{Key: "submithost", Value: &pb.InfoMessage_Strval{Strval: "h"}},
 				{Key: "runuser", Value: &pb.InfoMessage_Strval{Strval: "root"}},
 				{Key: "command", Value: &pb.InfoMessage_Strval{Strval: "/bin/ls"}},
+				{Key: "runargv", Value: &pb.InfoMessage_Strlistval{Strlistval: &pb.InfoMessage_StringList{Strings: []string{"/bin/ls"}}}},
 			},
 		}}}); err != nil {
 			t.Fatalf("accept: %v", err)
@@ -1900,6 +1907,7 @@ func TestEvlogBoundsApplyOnEveryPath(t *testing.T) {
 			{Key: "submithost", Value: &pb.InfoMessage_Strval{Strval: "host"}},
 			{Key: "runuser", Value: &pb.InfoMessage_Strval{Strval: "root"}},
 			{Key: "command", Value: &pb.InfoMessage_Strval{Strval: "/bin/ls"}},
+			{Key: "runargv", Value: &pb.InfoMessage_Strlistval{Strlistval: &pb.InfoMessage_StringList{Strings: []string{"/bin/ls"}}}},
 		}
 	}
 	acceptMsg := func() *pb.ClientMessage {

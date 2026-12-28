@@ -1251,7 +1251,7 @@
    "status": "PARTIAL",
    "severity": "low",
    "go_source": "internal/connection/handler.go:717-728; internal/storage/se…",
-   "notes": "A hand-built or replayed Accept missing one of the four keys is refused with \"Internal Server Error\" instead of being stored; sudo and sudo_sendlog on live logs are unaffected."
+   "notes": "A hand-built or replayed Accept missing one of the four keys is refused with \"Internal Server Error\" instead of being stored; sudo and sudo_sendlog on live logs are unaffected. An AcceptMessage that opens an I/O session (expect_iobufs) without a runargv key is also refused, in both modes: released sudo_logsrvd 1.9.17p2 dies of a segmentation fault on one, which C does not do by design, and a relay that journalled it would take its upstream down and then resend it for ever. An empty runargv list, an event-only accept and a sub-command accept without the key are stored, as they do not crash it. sudo and sudo_sendlog always send it."
   },
   {
    "id": "PROTO-015",
@@ -1514,24 +1514,24 @@
   },
   {
    "id": "PROTO-052",
-   "status": "PARTIAL",
+   "status": "INTENTIONAL",
    "severity": "low",
-   "go_source": "internal/protocol/infomsg.go; internal/storage/session.go",
-   "notes": "int64 lists (rungids, submitgids) are written to log.json and events.jsonl as arrays of numbers, except under a key sudo reads as another type, which C ignores too. The json event log still leaves them out where C includes them. A NULL value is skipped at Debug level where C warns."
+   "go_source": "internal/protocol/validate.go (ValidateInfoBounds); internal/protocol/infomsg.go",
+   "notes": "Stricter than C on the info list of an Accept, Reject or Alert. C skips a bad entry or writes it as it came; this server refuses the whole message, in both modes, with nothing stored or journalled, when a key is sent twice, contains a NUL, or is one the server writes itself (C's reserved keys, which it skips, plus dumped_core, event_type, exit_value, expect_iobufs, iolog_file, received_at, run_time, server_log_id, signal, timestamp and type), or when a key that is read by name carries another value type (C's type_matches warns and ignores it). sudoreplay drops a session from its list over one such member of log.json. Unknown keys keep any value: int64 lists (rungids, submitgids) are written to log.json and events.jsonl as arrays of numbers. The json event log still leaves them out where C includes them."
   },
   {
    "id": "PROTO-053",
-   "status": "MATCH",
-   "severity": "none",
-   "go_source": "pkg/sudosrv_proto/sudo_logsrv.proto:42-45; internal/storage…",
-   "notes": ""
+   "status": "INTENTIONAL",
+   "severity": "low",
+   "go_source": "internal/protocol/validate.go (checkEventTime, validTimeSpec)",
+   "notes": "The field types match. Unlike C, which checks no range on submit_time or alert_time, both must be normalised and non-negative like every other TimeSpec; a message that fails is refused."
   },
   {
    "id": "PROTO-054",
-   "status": "MATCH",
+   "status": "INTENTIONAL",
    "severity": "low",
-   "go_source": "internal/connection/handler.go:468,956-990",
-   "notes": "Ported from upstream 5e3b8b04a. Limits are inclusive (255 user/group, 1023 host, 4095 path) and runuid/rungid must be 0 <= id < 4294967295, matching C exactly: submituid/submitgid are left unchecked and unknown keys are unbounded. Applied to Accept, Reject and Alert from a single chokepoint at the top of processMessage (468), so the bounds also cover the sub-command Accept/Reject and the Alert that arrive mid-session -- C validates those too, since handle_accept gates only on EXITED/FINISHED before calling cms->accept. Covered by TestValidateEvlogInfo and TestEvlogBoundsApplyOnEveryPath."
+   "go_source": "internal/protocol/validate.go (ValidateInfoBounds)",
+   "notes": "The string and run-as ID limits match upstream 5e3b8b04a and are inclusive (255 user/group, 1023 host, 4095 path; 0 <= runuid/rungid < 4294967295); submituid/submitgid are left unchecked. Additionally, where C is bounded only by the message size, an info list is limited to 1024 entries and a key to 255 bytes; and lines and columns must be 1..INT_MAX, which sudoreplay requires, where C ignores the value and keeps 24x80. A message outside any limit is refused. Applied to Accept, Reject and Alert in every session state."
   },
   {
    "id": "RELAY-001",

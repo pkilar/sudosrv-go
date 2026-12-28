@@ -9,19 +9,19 @@
 | Subsystem | Reqs | MATCH | INTENTIONAL | PARTIAL | DIVERGENT | ABSENT | NA |
 |---|--:|--:|--:|--:|--:|--:|--:|
 | [Daemon Architecture & Connection Lifecycle](01-architecture.md) | 45 | 14 | 2 | 16 | 5 | 6 | 2 |
-| [Wire Protocol & Message State Machine](02-protocol.md) | 54 | 27 | 1 | 17 | 6 | 1 | 2 |
+| [Wire Protocol & Message State Machine](02-protocol.md) | 54 | 25 | 4 | 16 | 6 | 1 | 2 |
 | [Configuration Surface & Defaults](03-configuration.md) | 69 | 16 | 17 | 10 | 8 | 13 | 5 |
 | [Local I/O Log Storage Format](04-local-storage.md) | 51 | 24 | 5 | 12 | 8 | 2 | 0 |
 | [Relay Mode & Store-and-Forward](05-relay.md) | 54 | 24 | 10 | 8 | 6 | 1 | 5 |
 | [TLS, Authentication & Security Posture](06-tls-and-security.md) | 41 | 12 | 2 | 15 | 3 | 8 | 1 |
 | [Producer-Side Recording & Timing](07-producer.md) | 8 | 7 | 0 | 0 | 1 | 0 | 0 |
-| **Total** | **322** | **124** | **37** | **78** | **37** | **31** | **15** |
+| **Total** | **322** | **122** | **40** | **77** | **37** | **31** | **15** |
 
-Severity of the 183 requirements that are not `MATCH`/`NA`:
+Severity of the 185 requirements that are not `MATCH`/`NA`:
 
 | breaking | high | medium | low | informational |
 |--:|--:|--:|--:|--:|
-| 0 | 0 | 0 | 145 | 38 |
+| 0 | 0 | 0 | 147 | 38 |
 
 ## Priority findings
 
@@ -102,7 +102,7 @@ Spec: [`02-protocol.md`](02-protocol.md)
 | `PROTO-011` | ClientHello is optional, valid only in `INITIAL`, and does… | PARTIAL | low | `internal/connection/handler.go:359-364; internal/storage/se…` | Unreachable from any shipped client; the relay-replay half is the loop scored under PROTO-042. |
 | `PROTO-012` | Six connection states; a new connection starts in `INITIAL` | PARTIAL | informational | `internal/connection/handler.go:351-401` | none — implementation-structure note, not a wire contract. |
 | `PROTO-013` | AcceptMessage is rejected in `EXITED` and `FINISHED`, allow… | MATCH | none | `internal/connection/handler.go (dispatchMessage)` | — |
-| `PROTO-014` | AcceptMessage requires `submit_time` and at least one `Info… | PARTIAL | low | `internal/connection/handler.go:717-728; internal/storage/se…` | A hand-built or replayed Accept missing one of the four keys is refused with "Internal Server Error" instead of being stored; sudo and sudo_sendlog on live logs are unaffected. |
+| `PROTO-014` | AcceptMessage requires `submit_time` and at least one `Info… | PARTIAL | low | `internal/connection/handler.go:717-728; internal/storage/se…` | A hand-built or replayed Accept missing one of the four keys is refused with "Internal Server Error" instead of being stored; sudo and sudo_sendlog on live logs are unaffected. An AcceptMes… |
 | `PROTO-015` | Only the first Accept sets `log_io` and moves `INITIAL` → `… | MATCH | none | `internal/relay/session.go` | — |
 | `PROTO-016` | A `log_id` is sent after the first Accept with `expect_iobu… | PARTIAL | low | `internal/storage/session.go:918-921,1337; internal/connecti…` | Extra log_id messages a strict protocol validator would flag; the shipped client ignores them (handle_log_id stores only the first). |
 | `PROTO-017` | Local-mode `log_id` is base64(16-byte UUID ‖ iolog path rel… | MATCH | none | `internal/storage/session.go:315-340,350-351` | — |
@@ -140,9 +140,9 @@ Spec: [`02-protocol.md`](02-protocol.md)
 | `PROTO-049` | EOF from the client closes the connection; it is only "expe… | PARTIAL | low | `internal/connection/handler.go:238-249,184-186` | At the default info level a session truncated mid-command is indistinguishable from a clean one in the server log — only the generic "Connection closed" line appears. |
 | `PROTO-050` | Writes carry the server timeout; reads have none | MATCH | none | `internal/connection/handler.go:231-236,304-348; internal/co…` | — |
 | `PROTO-051` | On shutdown, I/O-logging connections get one last commit po… | ABSENT | low | `internal/server/server.go:278-340; internal/connection/hand…` | An active I/O session is dropped with no last commit point and shutdown takes the full 30s. For a real sudo client the end result is the same either way — C's commit point is immediately fo… |
-| `PROTO-052` | `InfoMessage` values may be int64, string, string list, or… | PARTIAL | low | `internal/protocol/infomsg.go; internal/storage/session.go` | int64 lists (rungids, submitgids) are written to log.json and events.jsonl as arrays of numbers, except under a key sudo reads as another type, which C ignores too. The json event log still… |
-| `PROTO-053` | `TimeSpec.tv_sec` is int64 and `tv_nsec` is int32 | MATCH | none | `pkg/sudosrv_proto/sudo_logsrv.proto:42-45; internal/storage…` | — |
-| `PROTO-054` | `AcceptMessage`, `RejectMessage` and `AlertMessage` info va… | MATCH | none | `internal/connection/handler.go:468,956-990` | — |
+| `PROTO-052` | `InfoMessage` values may be int64, string, string list, or… | INTENTIONAL | low | `internal/protocol/validate.go (ValidateInfoBounds); interna…` | Stricter than C on the info list of an Accept, Reject or Alert. C skips a bad entry or writes it as it came; this server refuses the whole message, in both modes, with nothing stored or jou… |
+| `PROTO-053` | `TimeSpec.tv_sec` is int64 and `tv_nsec` is int32 | INTENTIONAL | low | `internal/protocol/validate.go (checkEventTime, validTimeSpe…` | The field types match. Unlike C, which checks no range on submit_time or alert_time, both must be normalised and non-negative like every other TimeSpec; a message that fails is refused. |
+| `PROTO-054` | `AcceptMessage`, `RejectMessage` and `AlertMessage` info va… | INTENTIONAL | low | `internal/protocol/validate.go (ValidateInfoBounds)` | The string and run-as ID limits match upstream 5e3b8b04a and are inclusive (255 user/group, 1023 host, 4095 path; 0 <= runuid/rungid < 4294967295); submituid/submitgid are left unchecked. A… |
 
 ### Configuration Surface & Defaults
 

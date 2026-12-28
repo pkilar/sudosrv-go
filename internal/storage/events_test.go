@@ -175,10 +175,21 @@ func outputMsg(data string) *pb.ClientMessage {
 // identified returns the info values every sub-command record has to carry,
 // followed by info, whose entries win where a key repeats.
 func identified(info ...*pb.InfoMessage) []*pb.InfoMessage {
-	return append([]*pb.InfoMessage{
+	msgs := []*pb.InfoMessage{
 		strInfoMsg("submituser", "alice"), strInfoMsg("submithost", "host"),
 		strInfoMsg("runuser", "root"), strInfoMsg("command", "/bin/sh"),
-	}, info...)
+	}
+	for _, m := range info {
+		if i := slices.IndexFunc(msgs, func(have *pb.InfoMessage) bool { return have.GetKey() == m.GetKey() }); i >= 0 {
+			msgs[i] = m
+		} else {
+			msgs = append(msgs, m)
+		}
+	}
+	if !slices.ContainsFunc(msgs, func(m *pb.InfoMessage) bool { return m.GetKey() == "runargv" }) {
+		msgs = append(msgs, &pb.InfoMessage{Key: "runargv", Value: &pb.InfoMessage_Strlistval{Strlistval: &pb.InfoMessage_StringList{Strings: []string{"sh"}}}})
+	}
+	return msgs
 }
 
 func alertClientMsg(reason string, info ...*pb.InfoMessage) *pb.ClientMessage {
@@ -257,11 +268,8 @@ func TestEventSidecarRecordsEventsInOrder(t *testing.T) {
 	send(t, s, outputMsg("x"))
 	started := time.Now().Add(-time.Second)
 
-	// A client's own "type" and "received_at" must not pass for the server's,
-	// and a newline in a value must not start a new record.
+	// A newline in a value must not start a new record.
 	forged := []*pb.InfoMessage{
-		strInfoMsg("type", eventRestart),
-		strInfoMsg("received_at", "1970-01-01T00:00:00Z"),
 		strInfoMsg("command", "/bin/a\n{\"type\":\"restart\"}"),
 	}
 	send(t, s, alertClientMsg("line one\nline two", identified(forged...)...))
@@ -288,8 +296,8 @@ func TestEventSidecarRecordsEventsInOrder(t *testing.T) {
 	if alert["reason"] != "line one\nline two" || alert["alert_time"] != "2023-11-14T22:13:20Z" {
 		t.Errorf("alert = %v", alert)
 	}
-	if info, ok := alert["info"].(map[string]any); !ok || info["type"] != eventRestart {
-		t.Errorf("alert info = %v, want the client's keys kept", alert["info"])
+	if info, ok := alert["info"].(map[string]any); !ok || info["command"] != "/bin/a\n{\"type\":\"restart\"}" {
+		t.Errorf("alert info = %v, want the client's command kept", alert["info"])
 	}
 	if accept["event_type"] != "accept" || accept["submit_time"] != "2023-11-14T22:13:21Z" ||
 		accept["command"] != "/bin/a\n{\"type\":\"restart\"}" {

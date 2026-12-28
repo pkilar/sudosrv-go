@@ -37,7 +37,7 @@ const (
 func validInfo(extra ...*pb.InfoMessage) []*pb.InfoMessage {
 	return append([]*pb.InfoMessage{
 		strInfo("submituser", "alice"), strInfo("submithost", "web1"),
-		strInfo("runuser", "root"), strInfo("command", "/bin/sh"),
+		strInfo("runuser", "root"), strInfo("command", "/bin/sh"), listInfo("runargv", "/bin/sh"),
 	}, extra...)
 }
 
@@ -138,6 +138,7 @@ func invalidMessages() map[string]validationCase {
 		"winsize in an event session":   {eventOpen, winsizeOf(&pb.TimeSpec{}, 1, 1)},
 		"suspend in an event session":   {eventOpen, suspendOf(&pb.TimeSpec{}, "STOP")},
 	}
+	maps.Copy(cases, infoRuleCases())
 	return cases
 }
 
@@ -146,7 +147,7 @@ func validMessages() map[string]validationCase {
 	return map[string]validationCase{
 		"accept at every bound": {nothingOpen, acceptOf(&pb.TimeSpec{}, true, []*pb.InfoMessage{
 			strInfo("submituser", long(protocol.LoginNameMax)), strInfo("submithost", long(protocol.HostNameMax)),
-			strInfo("runuser", "root"), strInfo("command", "/"+long(protocol.PathMax-1)),
+			strInfo("runuser", "root"), strInfo("command", "/"+long(protocol.PathMax-1)), listInfo("runargv", "/"+long(protocol.PathMax-1)),
 			numInfo("runuid", 0), numInfo("rungid", math.MaxUint32-1),
 		})},
 		"accept with dots inside names": {nothingOpen, acceptOf(at, true, infoWith("submituser", strInfo("submituser", "..a..")))},

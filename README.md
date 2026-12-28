@@ -639,10 +639,36 @@ releases keep those keys as they are, including after a restart, and
 
 The lists a client sends about a command are written to `log.json` and
 `events.jsonl` as JSON arrays, the number lists `rungids` and `submitgids`
-included. A list of numbers under a key `sudoreplay` reads as something else,
-such as `command` or `runuid`, is left out with a warning in the daemon's log,
-since it would stop `sudoreplay` from reading the session. The `json` event log
-does not carry the number lists.
+included. The `json` event log does not carry the number lists.
+
+### Messages That Are Refused
+
+In both modes, an accept, reject or alert is answered with an error, and nothing
+of it is stored or relayed, when it could not be recorded as it was sent:
+
+- an info key appears twice, contains a NUL byte, or is longer than 255 bytes,
+  or there are more than 1024 entries;
+- the client sends a key the server writes itself: `alert_time`, `dumped_core`,
+  `event_type`, `exit_value`, `expect_iobufs`, `iolog_file`, `iolog_offset`,
+  `iolog_path`, `peeraddr`, `reason`, `received_at`, `run_time`,
+  `server_log_id`, `server_time`, `signal`, `submit_time`, `timestamp`, `type`
+  or `uuid`;
+- a key sudo knows has another type: `columns`, `lines`, `runuid` and `rungid`
+  are numbers; `runargv`, `runenv`, `runenv_override` and `submitenv` are string
+  lists; `command`, `runchroot`, `runcwd`, `rungroup`, `runuser`, `source`,
+  `submitcwd`, `submitgroup`, `submithost`, `submituser` and `ttyname` are
+  strings;
+- `lines` or `columns` is outside 1 to 2147483647, or a value is over its
+  length or ID limit;
+- `submit_time` or `alert_time` is negative or not normalised;
+- an accept that starts an I/O session has no `runargv`. Released
+  `sudo_logsrvd` 1.9.17p2 crashes on one.
+
+Any other key may carry any value. `sudo` and `logsh` send nothing on this list.
+`sudo_logsrvd` ignores or stores most of these instead, and `sudoreplay` then
+drops some such sessions from its list. A relay applies these rules itself, but
+cannot promise what another version of the upstream accepts: when upgrading, do
+the relays first, so that they stop taking what the upstream now refuses.
 
 ### Strings That Are Not UTF-8
 

@@ -31,6 +31,7 @@ func createTestAcceptMessage() *pb.AcceptMessage {
 		InfoMsgs: identified(
 			&pb.InfoMessage{Key: "submituser", Value: &pb.InfoMessage_Strval{Strval: "relayuser"}},
 			&pb.InfoMessage{Key: "command", Value: &pb.InfoMessage_Strval{Strval: "/usr/bin/top"}},
+			&pb.InfoMessage{Key: "runargv", Value: &pb.InfoMessage_Strlistval{Strlistval: &pb.InfoMessage_StringList{Strings: []string{"/usr/bin/top"}}}},
 		),
 	}
 }
