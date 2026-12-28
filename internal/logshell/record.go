@@ -847,7 +847,10 @@ func (r *Recorder) Exit(ctx context.Context, code int, signal string, coreDumped
 	r.mu.Lock()
 	elapsed := r.elapsed
 	r.mu.Unlock()
-	err := r.sink.Finish(ctx, elapsed)
+	// What ends ctx here is the certificate running out, which ends the shell
+	// and not the record of it: the session is still closed and delivered,
+	// within the bounds delivery always has.
+	err := r.sink.Finish(context.WithoutCancel(ctx), elapsed)
 	// Delivery that failed leaves the record whole. A journal that may not be
 	// on disk does not.
 	if errors.Is(err, ErrRecordNotDurable) {

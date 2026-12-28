@@ -145,6 +145,10 @@ server:
   # session records normally and is delivered afterwards.
   #
   # When empty (or unwritable), logsh streams straight to the server instead.
+  # A directory that another account could change the journals in -- one owned by
+  # neither root nor the recorded user, or writable by a group or everybody
+  # without the sticky bit -- is not used and not streamed past either: the
+  # session is a recording failure (see fail_closed).
   # Leave it empty with the loopback topology above: the local relay already
   # spools, as root, and adding a second spool here only duplicates the job.
   #
@@ -154,10 +158,10 @@ server:
   # filenames are visible.
   #
   # Undelivered journals are parked as *.journal.undelivered and NEVER pruned:
-  # each is the only copy of a session that never reached the server. Run
-  # "logsh -deliver-spool" as root on a timer (the deployment guide has the
-  # units), and never point logrotate at this directory. A journal that
-  # recording could not finish is parked as *.journal.incomplete: delivery
+  # each is the only copy of a session that never reached the server. The
+  # package's logsh-deliver.timer sends them; enable it where the package has not
+  # (systemctl enable --now logsh-deliver.timer), and never point logrotate at
+  # this directory. A journal that recording could not finish is parked as *.journal.incomplete: delivery
   # leaves those, and someone has to look at them.
   journal_directory: ""
 

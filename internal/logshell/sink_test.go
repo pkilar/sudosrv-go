@@ -24,10 +24,9 @@ import (
 func TestBoundedStreamSinkReleasesStalledRecording(t *testing.T) {
 	local, remote := net.Pipe()
 	defer func() { _ = local.Close(); _ = remote.Close() }()
-	ctx, cancel := context.WithTimeout(t.Context(), 50*time.Millisecond)
-	defer cancel()
 	sink := newBufferedSink(&streamSink{
-		proc: protocol.NewProcessorWithCloser(local, local, local), lifetime: ctx,
+		proc: protocol.NewProcessorWithCloser(local, local, local),
+		cfg:  logsrvclient.Config{ResponseTimeout: 50 * time.Millisecond},
 	})
 	defer func() { _ = sink.Close() }()
 	if err := sink.Send(acceptFor(t)); err != nil {
@@ -38,11 +37,11 @@ func TestBoundedStreamSinkReleasesStalledRecording(t *testing.T) {
 	select {
 	case err := <-done:
 		if !errors.Is(err, context.DeadlineExceeded) {
-			t.Fatalf("Finish error = %v, want recording deadline", err)
+			t.Fatalf("Finish error = %v, want the response timeout", err)
 		}
 	case <-time.After(2 * time.Second):
 		_ = local.Close()
-		t.Fatal("recording drain remained blocked after deadline")
+		t.Fatal("recording drain remained blocked after the response timeout")
 	}
 }
 

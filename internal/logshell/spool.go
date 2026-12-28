@@ -316,8 +316,25 @@ func inTurn(entries []spoolEntry) []spoolEntry {
 	return entries
 }
 
+// untrustedSpool is checkSpool's finding against a spool, as opposed to its
+// failure to look at one.
+type untrustedSpool struct{ error }
+
+// spoolCaller is a variable so that tests can be somebody else.
+var spoolCaller = os.Geteuid
+
+// CheckSpoolTrust reports why recording and delivery would not use the spool at
+// dir. One that does not exist yet has nothing to be said against it.
+func CheckSpoolTrust(dir string) error {
+	if err := checkSpool(dir); !errors.Is(err, fs.ErrNotExist) {
+		return err
+	}
+	return nil
+}
+
 // checkSpool refuses a directory in which another account than root or the
-// caller could swap one journal for another.
+// caller could swap one journal for another. Recording asks before it makes a
+// journal, and delivery before it reads one.
 func checkSpool(dir string) error {
 	info, err := os.Stat(dir)
 	if err != nil {
@@ -326,13 +343,13 @@ func checkSpool(dir string) error {
 	st, ok := info.Sys().(*syscall.Stat_t)
 	switch {
 	case !info.IsDir():
-		return fmt.Errorf("spool %s is not a directory", dir)
+		return untrustedSpool{fmt.Errorf("spool %s is not a directory", dir)}
 	case !ok:
-		return fmt.Errorf("cannot determine the owner of spool %s", dir)
-	case st.Uid != 0 && int(st.Uid) != os.Geteuid():
-		return fmt.Errorf("spool %s is owned by uid %d, which could replace the journals in it", dir, st.Uid)
+		return untrustedSpool{fmt.Errorf("cannot determine the owner of spool %s", dir)}
+	case st.Uid != 0 && int(st.Uid) != spoolCaller():
+		return untrustedSpool{fmt.Errorf("spool %s is owned by uid %d, which could replace the journals in it", dir, st.Uid)}
 	case info.Mode().Perm()&0o022 != 0 && info.Mode()&fs.ModeSticky == 0:
-		return fmt.Errorf("spool %s is writable by others and has no sticky bit (mode %v)", dir, info.Mode())
+		return untrustedSpool{fmt.Errorf("spool %s is writable by others and has no sticky bit (mode %v)", dir, info.Mode())}
 	}
 	return nil
 }

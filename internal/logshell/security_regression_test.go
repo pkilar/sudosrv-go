@@ -342,6 +342,10 @@ func TestJournalFileIsPrivateAndRandomlyNamed(t *testing.T) {
 	t.Cleanup(func() { syscall.Umask(old) })
 
 	dir := t.TempDir()
+	// A shared spool, which has to be sticky to be journalled into.
+	if err := os.Chmod(dir, os.ModeSticky|0o777); err != nil {
+		t.Fatal(err)
+	}
 	hostile := acceptFor(t)
 	for _, key := range []string{"submituser", "runuser", "command", "ttyname", "submithost"} {
 		hostile.GetAcceptMsg().InfoMsgs = append(hostile.GetAcceptMsg().InfoMsgs,

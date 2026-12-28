@@ -424,6 +424,17 @@ func runSelftest(path string) int {
 		fmt.Fprintf(os.Stderr, "warn  %s\n", w)
 	}
 
+	// Sessions are not recorded into a spool that fails this, so enabling must
+	// not get past one.
+	if dir := cfg.Server.JournalDirectory; dir != "" {
+		if err := logshell.CheckSpoolTrust(dir); err != nil {
+			fmt.Fprintf(os.Stderr, "FAIL  journal_directory: %v\n", err)
+			failed = true
+		} else {
+			fmt.Printf("ok    journal_directory: %s\n", dir)
+		}
+	}
+
 	// A mapping that does not resolve is only FATAL when an account is actually
 	// using it. Failing on any absent shell would make this unusable as a
 	// package postinst check: the shipped map lists lksh and lfish among others,

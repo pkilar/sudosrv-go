@@ -100,9 +100,10 @@ var (
 
 // OpenSink chooses how this session will be recorded.
 //
-//	journal_directory usable?  -> journal, forward when the session ends
+//	journal_directory untrusted? -> ErrRecordingUnavailable (see checkSpool)
+//	journal_directory usable?    -> journal, forward when the session ends
 //	otherwise, server reachable? -> stream live
-//	neither                     -> ErrRecordingUnavailable
+//	neither                      -> ErrRecordingUnavailable
 //
 // Journalling FIRST when a spool is configured is deliberate. It keeps the
 // network out of the keystroke path entirely, so a slow or distant log server
@@ -121,6 +122,12 @@ func OpenSink(ctx context.Context, cfg *Config) (Sink, error) {
 		s, err := newJournalSink(dir, cfg)
 		if err == nil {
 			return newBufferedSink(wrapSink(s)), nil
+		}
+		// A spool that cannot be trusted is not one that merely cannot be used:
+		// the session is not recorded some other way, and fail_closed decides
+		// what becomes of it.
+		if _, untrusted := errors.AsType[untrustedSpool](err); untrusted {
+			return nil, err
 		}
 		journalErr = err
 		slog.Warn("logsh journal unavailable, trying the log server directly", "dir", dir, "error", err)
@@ -144,12 +151,6 @@ func OpenSink(ctx context.Context, cfg *Config) (Sink, error) {
 		proc, chosen, err := connectAny(ctx, cfgs)
 		if err == nil {
 			s := &streamSink{proc: proc, cfg: chosen, servers: cfgs}
-			// Only a context marked by recordingContext is a session lifetime. Any
-			// other deadline belongs to the caller's connect/accept step, and
-			// keeping it would silently fail every later Send once it lapsed.
-			if ctx.Value(recordingLifetimeKey{}) == true {
-				s.lifetime = ctx
-			}
 			return newBufferedSink(wrapSink(s)), nil
 		}
 		streamErr = err
@@ -209,11 +210,8 @@ func connectAny(ctx context.Context, cfgs []logsrvclient.Config) (protocol.Proce
 
 // streamSink sends messages to the log server as they are produced.
 type streamSink struct {
-	// lifetime bounds sends and finalization for a supervised certificate session.
-	// Nil retains the ordinary unbounded streaming write path.
-	lifetime context.Context
-	proc     protocol.Processor
-	cfg      logsrvclient.Config
+	proc protocol.Processor
+	cfg  logsrvclient.Config
 	// expectAck records whether this session will be acknowledged at all. An
 	// I/O session gets a log id and, at the end, a commit point. An event-only
 	// session gets NEITHER: the server's EventSession returns no ServerMessage
@@ -319,12 +317,10 @@ func (s *streamSink) write(ctx context.Context, msg *pb.ClientMessage) error {
 	return err
 }
 
+// Send is bounded by the response timeout alone, as Finish is: see
+// Recorder.Exit.
 func (s *streamSink) Send(msg *pb.ClientMessage) error {
-	ctx := s.lifetime
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	err := s.write(ctx, msg)
+	err := s.write(context.Background(), msg)
 	if err == nil && !s.expectAck {
 		s.kept = append(s.kept, msg)
 	}
@@ -336,9 +332,6 @@ func (s *streamSink) Send(msg *pb.ClientMessage) error {
 // sshd tear the connection down -- while the session was still only in the
 // server's memory.
 func (s *streamSink) Finish(ctx context.Context, elapsed time.Duration) error {
-	if s.lifetime != nil {
-		ctx = s.lifetime
-	}
 	if s.expectAck {
 		return logsrvclient.ReadCommitAtLeast(ctx, s.proc, s.cfg, elapsed)
 	}
@@ -389,6 +382,10 @@ func newJournalSink(dir string, cfg *Config) (*journalSink, error) {
 	}
 	if err := os.MkdirAll(dir, 0o700); err != nil && !os.IsExist(err) {
 		return nil, fmt.Errorf("create journal directory %s: %w", dir, err)
+	}
+	// A journal that another account can replace or remove is not a record.
+	if err := checkSpool(dir); err != nil {
+		return nil, err
 	}
 	path := filepath.Join(dir, JournalPrefix+uuid.NewV4().String()+journalLockedSuffix)
 	// Made under another name and locked before it takes its own, so that a

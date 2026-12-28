@@ -168,7 +168,8 @@ With `ExposeAuthInfo yes`, logsh reads the extension and the certificate's
 it stops and then sends `SIGKILL` to the supervised shell or command and every
 process in its Linux session, including separate job-control groups and
 children forked while the session is being torn down, closes its relay, and
-allows up to five seconds to finalize the recording. This applies to
+closes and delivers the record within the same time limits as for any other
+session, so logsh can stay for a while after the shell has gone. This applies to
 interactive shells, remote commands and routed file transfers.
 
 Processes that outlive the shell (`nohup job &` followed by logging out) stay

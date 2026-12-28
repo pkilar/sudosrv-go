@@ -54,7 +54,7 @@ program if you want it to stay that way, and never to one for a shell or
 **A configuration from an earlier release may switch this off.** The example
 `logsh.yaml` used to set `log_stdin`, `log_stdout` and `log_stderr` to `false`, and
 an upgrade does not replace your file. Those lines keep their meaning, so a shell
-with no terminal stays unrecorded until you delete them. `logsh -validate` warns
+with no terminal stays unrecorded until you deletethem. `logsh -validate` warns
 while they are there. Before deleting them, check the log store has room.
 
 **Does not record:**
@@ -102,7 +102,7 @@ Alongside the identity, tty and command fields sudo also sends, each session's
 **`runenv` is deliberately not the whole environment.** sudo can be configured
 to log it, and doing so here would be a privacy regression rather than a
 feature: an interactive login environment routinely carries API tokens, agent
-sockets and proxy credentials, and the transcript is written to a log store with
+sockets and proxycredentials, and the transcript is written to a log store with
 a wider audience than the session had. TZ is there because without it every
 timestamp in a replay renders in whatever timezone the person replaying it
 happens to be in, which is a real problem when reconstructing an incident across
@@ -232,7 +232,7 @@ what replaces it:
 
 **The package upgrade does not stop for this.** `%post` / `postinst` /
 `post_upgrade` all run `logsh-install.sh verify` (`-validate` and
-`-selftest`) against whatever config is already on disk and print a loud
+`-selftest`) against whatever configis already on disk and print a loud
 warning naming every offending key above and its replacement -- but the
 scriptlet only warns. It does not fail the transaction, so `dnf upgrade`,
 `apt upgrade` and `pacman -Syu` all report success regardless, and an
@@ -604,10 +604,21 @@ deploy time rather than discovered later.
 Recording is refused only when **both** paths fail:
 
 ```
+journal_directory untrusted?  -> session REFUSED (fail_closed: true)
 journal_directory usable?     -> journal, forward at logout
 otherwise, server reachable?  -> stream live
 neither                       -> session REFUSED (fail_closed: true)
 ```
+
+A spool is **untrusted** when another account could replace or remove a journal
+in it: it is owned by neither root nor the recorded user, or a group or everybody
+may write it and it has no sticky bit. logsh then journals nothing there and does
+not stream the session instead. It is a recording failure at the start of the
+session, handled by `fail_closed` like any other (refused, or run unrecorded),
+and the alert names the directory and what is wrong with it. `logsh -selftest`
+fails on such a spool, so `enable` does too, and `logsh -deliver-spool` will not
+read it. Only the spool directory itself is examined: keep the directories above
+it writable by root alone.
 
 A network blip alone never refuses a session — that is what the journal absorbs.
 Were it otherwise, one outage would lock every recorded account out of the whole
@@ -620,6 +631,9 @@ power loses at most the last seconds of a session. A sync that fails is a
 recording failure like any other (below). A spool that recorded accounts may
 write but not list (mode 1733), or a filesystem that cannot sync a directory,
 leaves the name to the filesystem, and says so in syslog at `info`.
+
+Certificate expiry ends the shell, not the record of it: the session it ended is
+closed and delivered within the same time limits as any other.
 
 Once the shell has already run, a delivery failure is **not** treated as a
 refusable session. The audit gap has happened and cannot be undone by refusing;
@@ -642,7 +656,7 @@ status.
   `ServerHello` is not used; the next one in `log_servers` is tried.
 - **Progress.** Every read and write on the connection is bounded by
   `response_timeout` (the connect and TLS handshake by `connect_timeout`). A
-  server that stops reading is a recording failure after that long, handled by
+  server that stops reading isa recording failure after that long, handled by
   `fail_closed` as below.
 - **Acknowledgement before anything is deleted.** A journal of a session with I/O
   is removed once the server has committed all of it. The protocol has no
@@ -697,7 +711,7 @@ process and can send either; the journal is then left as `*.v2.journal`, for
 ### Recording that fails during a session
 
 A session does not carry on unnoticed once part of it could not be recorded: a
-write to the journal fails (a full or broken spool), or the connection of a
+write to the journalfails (a full or broken spool), or the connection of a
 streamed session does.
 
 | `fail_closed` | What happens |
@@ -788,11 +802,10 @@ directory.**
 
 ### Delivering what sessions left behind
 
-Nothing sends a kept journal by itself. Run this as root on a timer:
-
-```sh
-logsh -deliver-spool
-```
+The `logsh` packages ship two units for this: `logsh-deliver.service` runs
+`logsh -deliver-spool` as root, and `logsh-deliver.timer` starts it five minutes
+after boot and every five minutes after that. The command can also be run by
+hand, as root.
 
 It sends every `*.undelivered` journal, and every `*.v2.journal` whose `logsh`
 has gone without finishing it, and removes one only when the server has
@@ -813,32 +826,30 @@ A run does not let one journal keep the others waiting:
   its own budget, so a run takes at most the two added together.
 - Each owner's first journal is sent before anybody's second, whatever the names.
 
-```ini
-# /etc/systemd/system/logsh-deliver.service
-[Unit]
-Description=Deliver logsh journals left in the spool
-Wants=network-online.target
-After=network-online.target
-
-[Service]
-Type=oneshot
-ExecStart=/usr/sbin/logsh -deliver-spool
-
-# /etc/systemd/system/logsh-deliver.timer
-[Unit]
-Description=Deliver logsh journals left in the spool
-
-[Timer]
-OnBootSec=5min
-OnUnitActiveSec=15min
-
-[Install]
-WantedBy=timers.target
-```
+Debian enables and starts the timer. On RHEL, Fedora and Arch enable it (RPM
+follows systemd presets, a stock host has none for it, and an upgrade never
+enables it; Arch leaves it disabled):
 
 ```sh
-systemctl daemon-reload && systemctl enable --now logsh-deliver.timer
+systemctl enable --now logsh-deliver.timer
 ```
+
+- The service skips its run when `logsh.yaml` names no
+  `server.journal_directory`.
+- A run that could not deliver something leaves the unit failed:
+  `systemctl status logsh-deliver.service` shows it, and the journal of the unit
+  says why.
+- The service can write only to `/var/spool/logsh`. A spool elsewhere needs a
+  drop-in (`systemctl edit logsh-deliver.service`), and must not be under
+  `/tmp`, `/var/tmp` or `/home`, which the unit does not see:
+
+  ```ini
+  [Service]
+  ReadWritePaths=/srv/logsh-spool
+  ```
+
+- Units of the same names made by hand under `/etc/systemd/system` override the
+  packaged ones. Delete them, and run `systemctl daemon-reload`.
 
 Without systemd, a line in `/etc/cron.d` does the same:
 `*/15 * * * * root /usr/sbin/logsh -deliver-spool`. On Arch the binary is in
@@ -857,7 +868,8 @@ In a spool that recorded accounts can write (mode 1777), every byte and every
 file name is the writer's choice. Delivery, which runs as root, therefore holds
 them to this:
 
-- The spool is owned by root and has the sticky bit, or delivery refuses it.
+- The spool is owned by root and, being writable by others, has the sticky bit,
+  or neither recording nor delivery uses it.
 - A journal is a regular file with one name (link count 1).
 - A journal that root does not own must name its owner's uid as `submituid`,
   must not name another uid later, and must hold only what `logsh` writes. A

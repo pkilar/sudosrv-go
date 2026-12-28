@@ -167,8 +167,14 @@ Send the journals that sessions left in
 to the log server, and exit: those parked as
 .IR *.undelivered ,
 and those of a logsh that ended without finishing them. A journal is removed only
-once the server has acknowledged it. Run it as root from a timer or cron; the
-exit status is not 0 if a journal could not be delivered or was not reached.
+once the server has acknowledged it. Run it as root: the packaged
+.B logsh\-deliver.service
+does, started by
+.B logsh\-deliver.timer
+five minutes after boot and every five minutes after that (on distributions
+whose package does not enable it, run
+.BR "systemctl enable \-\-now logsh\-deliver.timer" ).
+The exit status is not 0 if a journal could not be delivered or was not reached.
 Each journal has
 .I server.delivery_journal_timeout
 (10m), and no new one is started after
