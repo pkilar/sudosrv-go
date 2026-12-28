@@ -153,6 +153,12 @@ type ServerConfig struct {
 	// by default would reject every existing client at the handshake.
 	// Conformance: docs/logsrvd-reference/ TLS-015, CONF-035.
 	TLSCheckPeer bool `yaml:"tls_check_peer"`
+	// TLSCheckSubmitHost refuses an accept whose submithost is not a DNS name
+	// or IP address of the client's verified certificate. It needs
+	// TLSCheckPeer. C has no equivalent. Default false: sudo sends the short
+	// host name unless sudoers sets fqdn, and behind a relay the certificate
+	// is the relay's, so it belongs on the server that sudo clients connect to.
+	TLSCheckSubmitHost bool `yaml:"tls_check_submithost"`
 	// TLSCACertFile is the CA bundle used to verify client certificates when
 	// TLSCheckPeer is set, and the pool the relay uses to verify an upstream.
 	// Empty means the system trust store, matching C's fallback to
@@ -669,6 +675,10 @@ func Validate(cfg *Config) error {
 	// Conformance: docs/logsrvd-reference/ TLS-015.
 	if cfg.Server.TLSCheckPeer && cfg.Server.ListenAddressTLS == "" {
 		return fmt.Errorf("server.tls_check_peer requires a TLS listener; set listen_address_tls")
+	}
+	if cfg.Server.TLSCheckSubmitHost && !cfg.Server.TLSCheckPeer {
+		return fmt.Errorf("server.tls_check_submithost requires tls_check_peer: " +
+			"without a verified client certificate every command would be refused")
 	}
 	// The plaintext listener asks for no certificate at all, so next to
 	// tls_check_peer it is a way round it. From the network that is refused; on

@@ -558,7 +558,7 @@
    "status": "INTENTIONAL",
    "severity": "informational",
    "go_source": "internal/config/config.go TLSCheckPeer",
-   "notes": "Stricter than C: tls_check_peer with a plaintext listener off loopback is refused, and one on loopback is warned about, since it admits clients with no certificate."
+   "notes": "Stricter than C: tls_check_peer with a plaintext listener off loopback is refused, and one on loopback is warned about, since it admits clients with no certificate. Extension with no C equivalent: tls_check_submithost (off by default) refuses an accept whose submithost is not a DNS name or IP address of the verified client certificate."
   },
   {
    "id": "CONF-036",
@@ -1097,7 +1097,7 @@
    "status": "PARTIAL",
    "severity": "low",
    "go_source": "internal/storage/session.go:1551-1558",
-   "notes": "none beyond IOLOG-020's mixed-tree case. The security-relevant half (a caller cannot resume a directory whose UUID it does not already hold) is intact."
+   "notes": "none beyond IOLOG-020's mixed-tree case. The security-relevant half (a caller cannot resume a directory whose UUID it does not already hold) is intact. Beyond C, the client's address and verified certificate identity are stored with each session (log.json server_peer; beside the journal in relay mode), and a session opened with a client certificate is resumed only by a client presenting the same subject and subject alternative names. C accepts the restart from any client holding the log_id."
   },
   {
    "id": "IOLOG-044",

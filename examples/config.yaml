@@ -16,6 +16,9 @@ server:
   # session the user's shell is killed, not just its log truncated.
   # idle_timeout: 30m
   # tls_check_peer: false       # true = require and verify a client certificate
+  # tls_check_submithost: false # true = refuse an accept whose submithost is not a
+  #                             # DNS name or IP of that certificate (needs
+  #                             # tls_check_peer; not for a server behind a relay)
   # tls_cacert_file: "/etc/sudosrv/ca.pem"   # CA bundle for client certs; empty = system trust store
   # tls_ciphers_v12:            # TLS 1.2 suites by IANA name; unset = Go's default
   #   - "TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384"

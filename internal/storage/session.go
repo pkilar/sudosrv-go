@@ -519,7 +519,7 @@ func generateLogID(sessionUUID uuid.UUID, relativePath string) string {
 }
 
 // NewSession creates a new local storage session handler.
-func NewSession(sessionUUID uuid.UUID, acceptMsg *pb.AcceptMessage, cfg *config.LocalStorageConfig) (_ *Session, retErr error) {
+func NewSession(sessionUUID uuid.UUID, acceptMsg *pb.AcceptMessage, cfg *config.LocalStorageConfig, opts ...Option) (_ *Session, retErr error) {
 	// Nothing is created for a message that may not be stored.
 	if err := validateAccept(acceptMsg); err != nil {
 		return nil, err
@@ -568,6 +568,7 @@ func NewSession(sessionUUID uuid.UUID, acceptMsg *pb.AcceptMessage, cfg *config.
 		logMeta:     make(map[string]any),
 		events:      eventSidecar{root: root, perm: os.FileMode(cfg.EffectiveFileMode())},
 	}
+	applyOptions(opts).stamp(session.logMeta)
 
 	// Initialize password filter if enabled
 	if cfg.PasswordFilter {
@@ -612,7 +613,7 @@ var _ sessions.MetadataProvider = (*EventSession)(nil)
 
 // NewEventSession creates a local metadata-only session for an accepted command
 // where ExpectIobufs is false.
-func NewEventSession(sessionUUID uuid.UUID, acceptMsg *pb.AcceptMessage, cfg *config.LocalStorageConfig) (_ *EventSession, retErr error) {
+func NewEventSession(sessionUUID uuid.UUID, acceptMsg *pb.AcceptMessage, cfg *config.LocalStorageConfig, opts ...Option) (_ *EventSession, retErr error) {
 	if err := validateAccept(acceptMsg); err != nil {
 		return nil, err
 	}
@@ -656,6 +657,7 @@ func NewEventSession(sessionUUID uuid.UUID, acceptMsg *pb.AcceptMessage, cfg *co
 	}
 	maps.Copy(event.logMeta, protocol.InfoMsgsToMap(acceptMsg.GetInfoMsgs()))
 	event.logMeta["event_type"] = "accept"
+	applyOptions(opts).stamp(event.logMeta)
 	event.logMeta["server_log_id"] = logID
 	event.logMeta["expect_iobufs"] = false
 	submitTime := time.Unix(acceptMsg.SubmitTime.TvSec, int64(acceptMsg.SubmitTime.TvNsec))
@@ -2169,7 +2171,7 @@ func removeStaleCuts(root *os.Root) error {
 // and that has not recorded its exit. Holding the log_id is not enough, since
 // it is visible to more than the client the session belongs to. A refused
 // restart changes nothing on disk.
-func NewRestartSession(restartMsg *pb.RestartMessage, cfg *config.LocalStorageConfig) (_ *Session, retErr error) {
+func NewRestartSession(restartMsg *pb.RestartMessage, cfg *config.LocalStorageConfig, opts ...Option) (_ *Session, retErr error) {
 	sessionUUID, relativePath, err := DecodeLogID(restartMsg.GetLogId())
 	if err != nil {
 		return nil, fmt.Errorf("invalid log_id in RestartMessage: %w", err)
@@ -2292,6 +2294,11 @@ func NewRestartSession(restartMsg *pb.RestartMessage, cfg *config.LocalStorageCo
 	if err != nil {
 		return nil, err
 	}
+	// Before anything in the session is changed.
+	o := applyOptions(opts)
+	if err := o.mayResume(logMeta); err != nil {
+		return nil, fmt.Errorf("cannot restart %s: %w", restartMsg.GetLogId(), err)
+	}
 	// The exit is recorded before timing is made read-only, so it marks the
 	// session complete even if that chmod failed or never ran.
 	if _, exited := logMeta["exit_value"]; exited {
@@ -2387,11 +2394,13 @@ func NewRestartSession(restartMsg *pb.RestartMessage, cfg *config.LocalStorageCo
 
 	// Last, so that only a restart which is otherwise going ahead is recorded,
 	// and refused if it cannot be.
-	if err := session.events.append(eventRestart, map[string]any{
+	record := map[string]any{
 		"time":              time.Now().UTC().Format(time.RFC3339Nano),
 		"resume_point_sec":  restartMsg.GetResumePoint().GetTvSec(),
 		"resume_point_nsec": restartMsg.GetResumePoint().GetTvNsec(),
-	}); err != nil {
+	}
+	o.stamp(record)
+	if err := session.events.append(eventRestart, record); err != nil {
 		return nil, fmt.Errorf("cannot restart %s: %w", restartMsg.GetLogId(), err)
 	}
 

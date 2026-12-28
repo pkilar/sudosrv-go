@@ -175,7 +175,7 @@ func TestServerOwnedInfoKeysAreRefused(t *testing.T) {
 	for _, key := range []string{
 		"alert_time", "dumped_core", "event_type", "exit_value", "expect_iobufs",
 		"iolog_file", "iolog_offset", "iolog_path", "peeraddr", "reason",
-		"received_at", "run_time", "server_log_id", "server_time", "signal",
+		"received_at", "run_time", "server_log_id", "server_peer", "server_time", "signal",
 		"submit_time", "timestamp", "type", "uuid",
 	} {
 		for kind, value := range map[string]*pb.InfoMessage{

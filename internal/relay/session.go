@@ -194,11 +194,11 @@ func (s *Session) IsDone() bool { return s.done.Load() }
 // command from a server fault.
 var ErrUpstreamUnreachable = errors.New("relay upstream is unreachable and require_upstream is set")
 
-func NewSession(ctx context.Context, sessionUUID uuid.UUID, acceptMsg *pb.AcceptMessage, cfg *config.RelayConfig, onDone func()) (*Session, error) {
+func NewSession(ctx context.Context, sessionUUID uuid.UUID, acceptMsg *pb.AcceptMessage, cfg *config.RelayConfig, onDone func(), opts ...Option) (*Session, error) {
 	// The AcceptMessage opens the journal, before the session is admitted: a
 	// journal that cannot take it refuses the command.
 	first := &pb.ClientMessage{Type: &pb.ClientMessage_AcceptMsg{AcceptMsg: acceptMsg}}
-	s, err := openSession(ctx, sessionUUID, first, cfg, onDone)
+	s, err := openSession(ctx, sessionUUID, first, cfg, onDone, opts...)
 	if err != nil {
 		return nil, err
 	}
@@ -228,7 +228,7 @@ func NewSession(ctx context.Context, sessionUUID uuid.UUID, acceptMsg *pb.Accept
 // record, and returns a session that owns it and has no goroutine yet. With
 // require_upstream set it refuses, before anything is created, when the
 // upstream cannot be reached.
-func openSession(ctx context.Context, sessionUUID uuid.UUID, first *pb.ClientMessage, cfg *config.RelayConfig, onDone func()) (*Session, error) {
+func openSession(ctx context.Context, sessionUUID uuid.UUID, first *pb.ClientMessage, cfg *config.RelayConfig, onDone func(), opts ...Option) (*Session, error) {
 	// Refused before the upstream is tried or anything is written: the server
 	// at the other end would refuse it after it had been acknowledged.
 	if err := protocol.ValidateClientMessage(first, protocol.NoSession); err != nil {
@@ -244,7 +244,7 @@ func openSession(ctx context.Context, sessionUUID uuid.UUID, first *pb.ClientMes
 			return nil, err
 		}
 	}
-	return createSession(ctx, sessionUUID, first, cfg, onDone)
+	return createSession(ctx, sessionUUID, first, cfg, onDone, opts...)
 }
 
 // probeUpstream reports, with an error matching ErrUpstreamUnreachable, that no
@@ -262,7 +262,7 @@ func probeUpstream(ctx context.Context, cfg *config.RelayConfig) error {
 }
 
 // createSession journals first, which the caller has validated.
-func createSession(ctx context.Context, sessionUUID uuid.UUID, first *pb.ClientMessage, cfg *config.RelayConfig, onDone func()) (*Session, error) {
+func createSession(ctx context.Context, sessionUUID uuid.UUID, first *pb.ClientMessage, cfg *config.RelayConfig, onDone func(), opts ...Option) (*Session, error) {
 	// 0700: cache files and the directory carry raw sudo I/O (keystrokes,
 	// command output, sometimes passwords — the storage password filter
 	// does not apply to the relay cache writer). Group/other must not read.
@@ -283,6 +283,13 @@ func createSession(ctx context.Context, sessionUUID uuid.UUID, first *pb.ClientM
 	}
 	j, err := startJournal(cacheFileName, first)
 	if err != nil {
+		claim.release()
+		return nil, err
+	}
+	// A session that cannot say who sent it is not admitted. Nothing has been
+	// acknowledged and no client holds its log_id, so the journal goes.
+	if err := applyOptions(opts).recordPeer(cacheFileName, peerOpened); err != nil {
+		err = errors.Join(err, os.Remove(cacheFileName), j.close())
 		claim.release()
 		return nil, err
 	}
@@ -332,7 +339,7 @@ func createSession(ctx context.Context, sessionUUID uuid.UUID, first *pb.ClientM
 // flushed, then re-sent by the client) is appended, so the overlap region can
 // be duplicated — the same narrow window that exists whenever a client resends
 // already-stored I/O.
-func NewRestartSession(ctx context.Context, restartMsg *pb.RestartMessage, cfg *config.RelayConfig, onDone func()) (*Session, error) {
+func NewRestartSession(ctx context.Context, restartMsg *pb.RestartMessage, cfg *config.RelayConfig, onDone func(), opts ...Option) (*Session, error) {
 	decoded, err := base64.StdEncoding.DecodeString(restartMsg.GetLogId())
 	if err != nil || len(decoded) < 16 {
 		return nil, fmt.Errorf("relay restart: invalid log_id %q", restartMsg.GetLogId())
@@ -367,12 +374,22 @@ func NewRestartSession(ctx context.Context, restartMsg *pb.RestartMessage, cfg *
 	// I/O is appended to it and the upstream receives one continuous session.
 	// A torn record is dropped only once nothing else refuses the restart.
 	var j *journal
+	o := applyOptions(opts)
+	if err := o.mayResume(cacheFileName); err != nil {
+		claim.release()
+		return nil, fmt.Errorf("relay restart: log_id %s: %w", restartMsg.GetLogId(), err)
+	}
 	end, err := checkResumable(claim.file, resumePoint)
 	if err == nil {
 		err = dropTornTail(claim.file, end, restartMsg.GetLogId())
 	}
 	if err == nil {
 		j, err = openJournal(cacheFileName, os.O_APPEND|os.O_WRONLY)
+	}
+	if err == nil {
+		if err = o.recordPeer(cacheFileName, peerResumed); err != nil {
+			err = errors.Join(err, j.close())
+		}
 	}
 	if err != nil {
 		claim.release()
@@ -930,6 +947,7 @@ func FlushOrphanedFile(ctx context.Context, filePath string, cfg *config.RelayCo
 func retireCacheFile(filePath string) {
 	err := os.Remove(filePath)
 	if err == nil {
+		removePeer(filePath)
 		forgetWaiting(filePath)
 		return
 	}
@@ -943,6 +961,7 @@ func retireCacheFile(filePath string) {
 		)
 		return
 	}
+	removePeer(filePath)
 	forgetWaiting(filePath)
 	slog.Warn(
 		"Could not remove flushed cache file; renamed to sentinel to prevent re-flush",

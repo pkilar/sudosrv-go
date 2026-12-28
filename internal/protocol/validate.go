@@ -143,7 +143,7 @@ var serverInfoKeys = map[string]bool{
 	"dumped_core": true, "event_type": true, "exit_value": true,
 	"expect_iobufs": true, "iolog_file": true, "iolog_offset": true,
 	"iolog_path": true, "peeraddr": true, "reason": true, "run_time": true,
-	"server_log_id": true, "server_time": true, "signal": true,
+	"server_log_id": true, "server_peer": true, "server_time": true, "signal": true,
 	"submit_time": true, "timestamp": true, "uuid": true,
 	// events.jsonl
 	"alert_time": true, "received_at": true, "type": true,

@@ -262,6 +262,54 @@ error** rather than a fallback to the system store. That is deliberate: a typo i
 path would otherwise leave you trusting the entire public web PKI instead of the one CA
 you meant, and nothing would look wrong.
 
+#### Who sent a session
+
+The submituser and submithost of a session are what the client claims. Beside
+them the server records what it can see for itself: the client's address and,
+with mutual TLS, the subject and subject alternative names (DNS, IP, email, URI)
+of its verified certificate. A certificate with neither is recorded by its
+SHA-256 fingerprint. `sudo_logsrvd` records neither the address of a restarting
+client nor any certificate.
+
+- **Local mode**: the `server_peer` object in `log.json`, also in the records of
+  rejected commands. Each restart adds its own `server_peer` to its line in
+  `events.jsonl`. Clients cannot send a value under that name, and
+  `sudoreplay` ignores it.
+- **Relay mode**: `<uuid>.peer.jsonl` in `relay_cache_directory`, one line for
+  the client that opened the session and one for each restart. What is sent
+  upstream does not change, so the upstream knows the session as the relay's.
+  The file stays beside a parked journal and is removed once the journal is
+  delivered; after that the daemon log is the only record of the client.
+- **Daemon log**: every session, record and restart logs
+  `Recorded client identity` at info level.
+
+A session opened with a verified certificate can only be resumed by a client
+whose certificate has the same subject and the same names, so a renewed
+certificate still resumes it, and any two certificates that agree on all of
+those count as the same client. A session opened without a certificate
+(plaintext, or TLS without `tls_check_peer`) is not tied to its address, which a
+client may legitimately change: it can be resumed from anywhere, and the new
+client is recorded. Sessions stored by earlier releases carry no record and
+behave the same way.
+
+#### Matching submithost against the certificate
+
+`server.tls_check_submithost: true` refuses any accept, including a sub-command
+accept, whose `submithost` is not a DNS name or IP address among the subject
+alternative names of the client's certificate (wildcards as in TLS; the common
+name is not used). The client gets the error
+`submithost does not match the client certificate` and the command is written to
+the event log as an alert. It is off by default and needs `tls_check_peer`;
+every accept over the plaintext listener is refused too.
+
+Before turning it on:
+
+- sudo sends the short host name unless sudoers sets `fqdn`, so certificates
+  must list the name sudo actually sends.
+- Turn it on only where sudo clients connect directly. A server receiving from
+  a relay sees the relay's certificate and would refuse every session.
+- Rejects and alerts are recorded whatever host they name.
+
 #### The relay side
 
 A relay talking to an upstream that requires client certificates needs to present one.
@@ -651,8 +699,8 @@ of it is stored or relayed, when it could not be recorded as it was sent:
 - the client sends a key the server writes itself: `alert_time`, `dumped_core`,
   `event_type`, `exit_value`, `expect_iobufs`, `iolog_file`, `iolog_offset`,
   `iolog_path`, `peeraddr`, `reason`, `received_at`, `run_time`,
-  `server_log_id`, `server_time`, `signal`, `submit_time`, `timestamp`, `type`
-  or `uuid`;
+  `server_log_id`, `server_peer`, `server_time`, `signal`, `submit_time`,
+  `timestamp`, `type` or `uuid`;
 - a key sudo knows has another type: `columns`, `lines`, `runuid` and `rungid`
   are numbers; `runargv`, `runenv`, `runenv_override` and `submitenv` are string
   lists; `command`, `runchroot`, `runcwd`, `rungroup`, `runuser`, `source`,
@@ -729,7 +777,10 @@ session
   read-only;
 - is asked to resume at a `resume_point` that is missing, malformed, or not
   exactly on a record boundary of the stored `timing` file;
-- was recorded compressed, even if `compress` has been turned off since.
+- was recorded compressed, even if `compress` has been turned off since;
+- was opened with a verified client certificate, and the client asking presents
+  a different identity or none (see [Who sent a session](#who-sent-a-session),
+  which applies to relay mode too).
 
 Before the first resumed record is written, `timing` and the stream files are
 cut at the resume point, so that nothing of an older, longer record is left
@@ -745,8 +796,9 @@ input is masked until the next newline. `sudo_logsrvd` starts a restarted
 session with nothing armed.
 
 A refused restart changes nothing on disk. The `log_id` is not a secret, and
-anyone who holds it can still resume a session while it is interrupted, so
-restrict access to the event log and the management API accordingly.
+anyone who holds it can still resume an interrupted session that was opened
+without a client certificate, so restrict access to the event log and the
+management API accordingly, or require client certificates.
 
 ## Management API
 

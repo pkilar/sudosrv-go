@@ -186,10 +186,10 @@ func NewHandlerWithContext(ctx context.Context, conn net.Conn, cfg *config.Confi
 	// Each passes its result through asSessionHandler: a constructor's nil
 	// pointer must never reach a SessionHandler.
 	h.sessionFactories.newLocalStorageSession = func(sessionUUID uuid.UUID, acceptMsg *pb.AcceptMessage, localCfg *config.LocalStorageConfig) (SessionHandler, error) {
-		return asSessionHandler(storage.NewSession(sessionUUID, acceptMsg, localCfg))
+		return asSessionHandler(storage.NewSession(sessionUUID, acceptMsg, localCfg, storage.WithPeer(h.peer())))
 	}
 	h.sessionFactories.newLocalEventSession = func(sessionUUID uuid.UUID, acceptMsg *pb.AcceptMessage, localCfg *config.LocalStorageConfig) (SessionHandler, error) {
-		return asSessionHandler(storage.NewEventSession(sessionUUID, acceptMsg, localCfg))
+		return asSessionHandler(storage.NewEventSession(sessionUUID, acceptMsg, localCfg, storage.WithPeer(h.peer())))
 	}
 	h.sessionFactories.newRelaySession = func(sessionUUID uuid.UUID, acceptMsg *pb.AcceptMessage, relayCfg *config.RelayConfig) (SessionHandler, error) {
 		// onDone is invoked from the relay's background runner goroutine
@@ -206,10 +206,10 @@ func NewHandlerWithContext(ctx context.Context, conn net.Conn, cfg *config.Confi
 			h.registry.Deregister(sid)
 			metrics.Global.DecrementActiveSessions()
 		}
-		return asSessionHandler(relay.NewSession(h.ctx, sessionUUID, acceptMsg, relayCfg, onDone))
+		return asSessionHandler(relay.NewSession(h.ctx, sessionUUID, acceptMsg, relayCfg, onDone, relay.WithPeer(h.peer())))
 	}
 	h.sessionFactories.newLocalRestartSession = func(restartMsg *pb.RestartMessage, localCfg *config.LocalStorageConfig) (SessionHandler, error) {
-		return asSessionHandler(storage.NewRestartSession(restartMsg, localCfg))
+		return asSessionHandler(storage.NewRestartSession(restartMsg, localCfg, storage.WithPeer(h.peer())))
 	}
 	h.sessionFactories.newRelayRestartSession = func(restartMsg *pb.RestartMessage, relayCfg *config.RelayConfig) (SessionHandler, error) {
 		// Like newRelaySession, the relay restart session self-deregisters when
@@ -222,7 +222,7 @@ func NewHandlerWithContext(ctx context.Context, conn net.Conn, cfg *config.Confi
 			}
 			metrics.Global.DecrementActiveSessions()
 		}
-		return asSessionHandler(relay.NewRestartSession(h.ctx, restartMsg, relayCfg, onDone))
+		return asSessionHandler(relay.NewRestartSession(h.ctx, restartMsg, relayCfg, onDone, relay.WithPeer(h.peer())))
 	}
 	return h
 }
@@ -630,6 +630,11 @@ func (h *Handler) dispatchMessage(clientMsg *pb.ClientMessage) (*pb.ServerMessag
 		if err := protocol.ValidateClientMessage(clientMsg, open); err != nil {
 			return nil, err
 		}
+		if accept := clientMsg.GetAcceptMsg(); accept != nil {
+			if err := h.checkSubmitHost(accept); err != nil {
+				return h.refuseSubmitHost(err), nil
+			}
+		}
 		return h.storeInSession(clientMsg)
 	}
 
@@ -652,6 +657,9 @@ func (h *Handler) dispatchMessage(clientMsg *pb.ClientMessage) (*pb.ServerMessag
 
 	case *pb.ClientMessage_AcceptMsg:
 		slog.Info("Received AcceptMessage", "expect_io", event.AcceptMsg.ExpectIobufs, "remote_addr", h.conn.RemoteAddr())
+		if err := h.checkSubmitHost(event.AcceptMsg); err != nil {
+			return h.refuseSubmitHost(err), nil
+		}
 		return h.handleAccept(event.AcceptMsg)
 
 	case *pb.ClientMessage_AlertMsg:
@@ -1069,8 +1077,9 @@ func (h *Handler) handleReject(rejectMsg *pb.RejectMessage) (*pb.ServerMessage, 
 
 	// Build the event record
 	eventRecord := map[string]any{
-		"event_type": "reject",
-		"reason":     rejectMsg.GetReason(),
+		"event_type":  "reject",
+		"reason":      rejectMsg.GetReason(),
+		"server_peer": h.peer(),
 	}
 	if st := rejectMsg.GetSubmitTime(); st != nil {
 		eventRecord["submit_time"] = time.Unix(st.TvSec, int64(st.TvNsec)).UTC().Format(time.RFC3339Nano)
@@ -1108,7 +1117,11 @@ func (h *Handler) handleReject(rejectMsg *pb.RejectMessage) (*pb.ServerMessage, 
 // response is nil unless require_upstream refuses the record, as it would an
 // accept.
 func (h *Handler) forwardRecord(msg *pb.ClientMessage) (*pb.ServerMessage, error) {
-	_, err := relay.ForwardRecord(h.ctx, h.newRecordID(), msg, &h.config.Relay)
+	record, err := relay.ForwardRecord(h.ctx, h.newRecordID(), msg, &h.config.Relay)
+	if record != nil {
+		// Journalled. The upstream will know it as coming from this relay.
+		h.logPeer(record.LogID())
+	}
 	if errors.Is(err, relay.ErrUpstreamUnreachable) {
 		return h.refuseUnauditable(), nil
 	}
@@ -1121,12 +1134,14 @@ func (h *Handler) handleRestart(restartMsg *pb.RestartMessage) (*pb.ServerMessag
 	case "local":
 		session, err := h.sessionFactories.newLocalRestartSession(restartMsg, &h.config.LocalStorage)
 		if err != nil {
+			h.reportRefusedResume(restartMsg, err)
 			return nil, fmt.Errorf("failed to create restart session: %w", err)
 		}
 		h.session = session
 		h.logID = restartMsg.GetLogId()
 		h.recallAccept()
 		h.registerRestartSession(restartMsg, "local")
+		h.logPeer(h.logID)
 		metrics.Global.IncrementSessions()
 		metrics.Global.IncrementLocalSessions()
 		slog.Info("Resumed local storage session via restart",
@@ -1140,12 +1155,14 @@ func (h *Handler) handleRestart(restartMsg *pb.RestartMessage) (*pb.ServerMessag
 		// session and the client holds a relay-local log_id.
 		session, err := h.sessionFactories.newRelayRestartSession(restartMsg, &h.config.Relay)
 		if err != nil {
+			h.reportRefusedResume(restartMsg, err)
 			return nil, fmt.Errorf("failed to resume relay session: %w", err)
 		}
 		h.session = session
 		h.logID = restartMsg.GetLogId()
 		h.recallAccept()
 		h.registerRestartSession(restartMsg, "relay")
+		h.logPeer(h.logID)
 		metrics.Global.IncrementSessions()
 		metrics.Global.IncrementRelaySessions()
 		slog.Info("Resumed relay session via restart",
@@ -1206,6 +1223,7 @@ func (h *Handler) handleAccept(acceptMsg *pb.AcceptMessage) (*pb.ServerMessage, 
 		h.session = session
 		h.refreshLogIDFromSession()
 		h.registerSession(sessionUUID, "local", acceptMsg)
+		h.logPeer(h.logID)
 		metrics.Global.IncrementSessions()
 		metrics.Global.IncrementLocalSessions()
 		slog.Info("Started local storage session", "log_id", h.logID,
@@ -1226,6 +1244,7 @@ func (h *Handler) handleAccept(acceptMsg *pb.AcceptMessage) (*pb.ServerMessage, 
 		h.session = session
 		h.refreshLogIDFromSession()
 		h.registerSession(sessionUUID, "relay", acceptMsg)
+		h.logPeer(h.logID)
 		metrics.Global.IncrementSessions()
 		metrics.Global.IncrementRelaySessions()
 		slog.Info("Started relay session", "log_id", h.logID, "upstream", h.config.Relay.UpstreamHost,
@@ -1262,6 +1281,7 @@ func (h *Handler) handleEventOnlyAccept(sessionUUID uuid.UUID, acceptMsg *pb.Acc
 		h.session = session
 		h.refreshLogIDFromSession()
 		h.registerSession(sessionUUID, "local", acceptMsg)
+		h.logPeer(h.logID)
 		metrics.Global.IncrementSessions()
 		metrics.Global.IncrementLocalSessions()
 		slog.Info("Started local event-only session", "log_id", h.logID,
@@ -1281,6 +1301,7 @@ func (h *Handler) handleEventOnlyAccept(sessionUUID uuid.UUID, acceptMsg *pb.Acc
 		h.session = session
 		h.refreshLogIDFromSession()
 		h.registerSession(sessionUUID, "relay", acceptMsg)
+		h.logPeer(h.logID)
 		metrics.Global.IncrementSessions()
 		metrics.Global.IncrementRelaySessions()
 		slog.Info("Started relay event-only session", "log_id", h.logID, "upstream", h.config.Relay.UpstreamHost,

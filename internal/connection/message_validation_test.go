@@ -563,7 +563,7 @@ func TestClientCannotGetAJournalRejectedUpstream(t *testing.T) {
 			if err := relay.RecoverOrphans(t.Context(), &cfg.Relay); err != nil {
 				t.Fatalf("RecoverOrphans: %v", err)
 			}
-			for _, entry := range cacheEntries(t, cache) {
+			for _, entry := range journalFiles(cacheEntries(t, cache)) {
 				if !strings.HasSuffix(entry, relay.IncompleteSuffix) {
 					t.Errorf("journal left as %s, want it delivered as far as it goes", entry)
 				}
