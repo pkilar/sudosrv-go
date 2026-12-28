@@ -9,19 +9,19 @@
 | Subsystem | Reqs | MATCH | INTENTIONAL | PARTIAL | DIVERGENT | ABSENT | NA |
 |---|--:|--:|--:|--:|--:|--:|--:|
 | [Daemon Architecture & Connection Lifecycle](01-architecture.md) | 45 | 14 | 2 | 16 | 5 | 6 | 2 |
-| [Wire Protocol & Message State Machine](02-protocol.md) | 54 | 26 | 4 | 15 | 6 | 1 | 2 |
+| [Wire Protocol & Message State Machine](02-protocol.md) | 54 | 30 | 4 | 11 | 6 | 1 | 2 |
 | [Configuration Surface & Defaults](03-configuration.md) | 69 | 16 | 17 | 10 | 8 | 13 | 5 |
 | [Local I/O Log Storage Format](04-local-storage.md) | 51 | 26 | 5 | 11 | 7 | 2 | 0 |
 | [Relay Mode & Store-and-Forward](05-relay.md) | 54 | 24 | 10 | 8 | 6 | 1 | 5 |
 | [TLS, Authentication & Security Posture](06-tls-and-security.md) | 41 | 13 | 2 | 14 | 3 | 8 | 1 |
 | [Producer-Side Recording & Timing](07-producer.md) | 8 | 7 | 0 | 0 | 1 | 0 | 0 |
-| **Total** | **322** | **126** | **40** | **74** | **36** | **31** | **15** |
+| **Total** | **322** | **130** | **40** | **70** | **36** | **31** | **15** |
 
-Severity of the 181 requirements that are not `MATCH`/`NA`:
+Severity of the 177 requirements that are not `MATCH`/`NA`:
 
 | breaking | high | medium | low | informational |
 |--:|--:|--:|--:|--:|
-| 0 | 0 | 0 | 143 | 38 |
+| 0 | 0 | 0 | 139 | 38 |
 
 ## Priority findings
 
@@ -72,7 +72,7 @@ Spec: [`01-architecture.md`](01-architecture.md)
 | `ARCH-033` | TLS read/write cross-dispatch | NA | none | `—` | crypto/tls resolves WANT_READ/WANT_WRITE inversion inside a single blocking Read or Write over the netpoller; there is no application-visible half-handshake to re-dispatch, no temporary_wri… |
 | `ARCH-034` | Periodic commit timer: 10 s, one-shot, re-armed by I/O | PARTIAL | low | `internal/storage/session.go:1219-1224, internal/storage/ses…` | Restart accuracy only: after an abrupt disconnect during a quiet period the client resumes from a slightly older commit point and re-sends a little more I/O. No shipped client blocks on int… |
 | `ARCH-035` | `ExitMessage` handling: final commit point, or immediate fi… | MATCH | none | `internal/protocol/validate.go (validateExit)` | — |
-| `ARCH-036` | State admissibility per message type | PARTIAL | low | `internal/connection/handler.go:351-401, internal/storage/se…` | No effect on any conforming client and no data-integrity impact; an out-of-order ClientHello/Restart mid-session is dropped rather than answered with an error and a close. |
+| `ARCH-036` | State admissibility per message type | PARTIAL | low | `internal/connection/handler.go (dispatchMessage, Handle)` | Every message type gets C's answer in every state it is read in, "protocol error" in a session without an I/O log included. Nothing is processed after the ExitMessage, where C still works t… |
 | `ARCH-037` | State transitions on Accept/Reject/Restart | PARTIAL | low | `internal/connection/handler.go:713-784, internal/connection…` | After a denied command the socket lingers until the client closes it — which the stock client does. Only a non-stock peer leaks a slot, and now that idle_timeout defaults to off it leaks in… |
 | `ARCH-038` | Error reporting shuts down reads and closes after the error… | PARTIAL | low | `internal/connection/handler.go:261-270, internal/connection…` | sudo shows the user 'Internal Server Error' for every server-side failure, so client-side diagnosis requires correlating with the server's own log. |
 | `ARCH-039` | Graceful shutdown on `SIGINT`/`SIGTERM` | PARTIAL | low | `internal/server/server.go:278-340, internal/connection/hand…` | On SIGTERM with an open idle session: no final commit_point (so a reconnecting client resends more I/O than after sudo_logsrvd's shutdown), shutdown always burns the full 30s failsafe, and… |
@@ -94,12 +94,12 @@ Spec: [`02-protocol.md`](02-protocol.md)
 | `PROTO-003` | An oversized client frame yields an `error` message, then c… | DIVERGENT | low | `internal/protocol/processor.go:177-179; internal/connection…` | A peer that overruns the 2 MiB frame limit sees a bare FIN instead of "client message too large", and at the shipped info log level the server prints only "Connection closed". Diagnosabilit… |
 | `PROTO-004` | Multiple messages per read are drained in one pass; partial… | MATCH | none | `internal/protocol/processor.go:167-190; internal/connection…` | — |
 | `PROTO-005` | Read buffer starts at 64 KiB and grows by power-of-two roun… | NA | none | `internal/protocol/processor.go:168,181` | Allocation strategy with no external contract, as the requirement itself states. Go allocates a right-sized []byte per frame instead of a 64 KiB power-of-two-grown buffer; like C it never r… |
-| `PROTO-006` | A zero-length or type-less ClientMessage is a protocol error | PARTIAL | low | `internal/connection/handler.go:395-400; internal/storage/se…` | A zero-length frame is answered but not fatal, so C's one-error-then-close contract is broken; the relay consequence is the retry loop scored under PROTO-042. No stock client sends one. |
+| `PROTO-006` | A zero-length or type-less ClientMessage is a protocol error | MATCH | none | `internal/connection/handler.go (dispatchMessage)` | — |
 | `PROTO-007` | An unparseable ClientMessage closes the connection with a g… | DIVERGENT | low | `internal/protocol/processor.go:206-208; internal/connection…` | A client with an encoding bug gets an unexplained disconnect instead of "invalid ClientMessage", and the server-side record is invisible at the default log level. |
 | `PROTO-008` | ServerHello is sent unsolicited as the first server message | DIVERGENT | low | `internal/connection/handler.go:194-238,359-364,487-493` | None for sudo, sudo_sendlog or a C relay. Only a third-party client that legitimately omits ClientHello (legal per PROTO-011) would block in its hello read until its own timeout. |
 | `PROTO-009` | ServerHello carries a non-empty `server_id` and `subcommand… | PARTIAL | low | `internal/connection/handler.go:487-493; internal/config/con…` | Operator foot-gun only — with server_id explicitly emptied every sudo client fails the hello and (ignore_iolog_errors being false) the command is killed. C cannot hit this because server_id… |
 | `PROTO-010` | `redirect` and `servers` are never populated by the C daemon | MATCH | none | `internal/connection/handler.go:488-492` | — |
-| `PROTO-011` | ClientHello is optional, valid only in `INITIAL`, and does… | PARTIAL | low | `internal/connection/handler.go:359-364; internal/storage/se…` | Unreachable from any shipped client; the relay-replay half is the loop scored under PROTO-042. |
+| `PROTO-011` | ClientHello is optional, valid only in `INITIAL`, and does… | MATCH | none | `internal/connection/handler.go (dispatchMessage); internal/…` | — |
 | `PROTO-012` | Six connection states; a new connection starts in `INITIAL` | PARTIAL | informational | `internal/connection/handler.go:351-401` | none — implementation-structure note, not a wire contract. |
 | `PROTO-013` | AcceptMessage is rejected in `EXITED` and `FINISHED`, allow… | MATCH | none | `internal/connection/handler.go (dispatchMessage)` | — |
 | `PROTO-014` | AcceptMessage requires `submit_time` and at least one `Info… | PARTIAL | low | `internal/connection/handler.go:717-728; internal/storage/se…` | A hand-built or replayed Accept missing one of the four keys is refused with "Internal Server Error" instead of being stored; sudo and sudo_sendlog on live logs are unaffected. An AcceptMes… |
@@ -128,10 +128,10 @@ Spec: [`02-protocol.md`](02-protocol.md)
 | `PROTO-037` | The client requires the final commit point to equal its own… | MATCH | none | `internal/storage/session.go:1238-1246,944-952; internal/rel…` | — |
 | `PROTO-038` | `sudo_sendlog` accepts a matching commit point in any state… | MATCH | none | `internal/storage/session.go:944-952; internal/relay/session…` | — |
 | `PROTO-039` | After an ExitMessage the server stops reading from the clie… | MATCH | none | `internal/connection/handler.go:281-300` | — |
-| `PROTO-040` | ExitMessage is valid only in `RUNNING`; `run_time` is optio… | PARTIAL | low | `internal/connection/handler.go; internal/protocol/validate.…` | A pre-Accept Exit gets a silent close instead of "state machine error". |
+| `PROTO-040` | ExitMessage is valid only in `RUNNING`; `run_time` is optio… | MATCH | none | `internal/connection/handler.go; internal/protocol/validate.…` | — |
 | `PROTO-041` | AlertMessage has no state restriction | MATCH | none | `internal/protocol/validate.go (validateAlert)` | — |
 | `PROTO-042` | An out-of-order message produces `"state machine error"` an… | MATCH | none | `internal/connection/handler.go` | — |
-| `PROTO-043` | Errors are sent at most once, and reads stop the moment one… | PARTIAL | low | `internal/connection/handler.go:261-270,395-400` | Repeated error messages on a still-usable connection instead of exactly one followed by a close; rate-limited to 100 msg/s by waitForRateToken. Same root cause as PROTO-042. |
+| `PROTO-043` | Errors are sent at most once, and reads stop the moment one… | MATCH | none | `internal/connection/handler.go (Handle)` | — |
 | `PROTO-044` | `sudo_logsrvd` never sends an `abort` message | MATCH | none | `internal/connection/handler.go:267,399,762-764` | — |
 | `PROTO-045` | A relay converts an upstream `abort` into a downstream `err… | PARTIAL | low | `internal/relay/session.go:930-957,903-913` | An upstream that rejects a session cannot tell the user's sudo session — it already reported success. The only symptom is a retry loop and a cache file that never drains. |
 | `PROTO-046` | In relay mode the server generates no commit points of its… | INTENTIONAL | informational | `internal/relay/session.go:556-586,818-844` | The client's commit point asserts local cache durability rather than upstream storage — the identical trade C's store_first mode makes. |

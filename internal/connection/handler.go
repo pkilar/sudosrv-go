@@ -390,13 +390,13 @@ func (h *Handler) Handle() {
 
 		serverMsg, err := h.processMessage(clientMsg)
 		if err != nil {
-			// Attempt to send a fatal error to the client. A state-machine
+			// Attempt to send a fatal error to the client. A protocol
 			// violation carries C's own wire text so the peer is told what it
 			// did wrong instead of being blamed for a server fault; anything
 			// else is an internal failure.
 			errText := "Internal Server Error"
-			if _, ok := errors.AsType[*stateMachineViolation](err); ok {
-				errText = stateMachineErrorText
+			if violation, ok := errors.AsType[*protocolViolation](err); ok {
+				errText = violation.reply
 			} else if errors.Is(err, errRejectNotStored) {
 				errText = errRejectNotStored.Error()
 			} else if errors.Is(err, errAlertNotStored) {
@@ -556,16 +556,21 @@ func (h *Handler) handshakeTLS() error {
 	return tlsConn.HandshakeContext(ctx)
 }
 
-// stateMachineErrorText is the error string C sudo_logsrvd puts on the wire for
-// every state-guard failure (logsrvd/logsrvd.c:525, :562, :595, :667, :746,
-// :794, :830, :875).
-const stateMachineErrorText = "state machine error"
+// The error strings C sudo_logsrvd puts on the wire for a message that the
+// connection's state does not allow (logsrvd/logsrvd.c): the guard at the top
+// of each handler, handle_iobuf, handle_winsize and handle_suspend in a session
+// without an I/O log, and the default of handle_client_message.
+const (
+	stateMachineErrorText   = "state machine error"
+	protocolErrorText       = "protocol error"
+	unrecognizedMessageText = "unrecognized ClientMessage type"
+)
 
-// stateMachineViolation marks a message that arrived in a state where the
-// protocol does not allow it. It is fatal: Handle sends exactly one error
-// message and closes the connection, mirroring C, where the failing handler
-// sets closure->errstr and client_msg_cb jumps to send_error, which stops
-// reading and closes the connection once the error has been written
+// protocolViolation marks a message that the state of the connection does not
+// allow, and carries what the client is told. It is fatal: Handle sends exactly
+// one error message and closes the connection, mirroring C, where the failing
+// handler sets closure->errstr and client_msg_cb jumps to send_error, which
+// stops reading and closes the connection once the error has been written
 // (logsrvd/logsrvd.c:1274-1280, :473-508).
 //
 // Answering and reading on is not a harmless nicety. In relay mode the
@@ -577,9 +582,9 @@ const stateMachineErrorText = "state machine error"
 //
 // Conformance: docs/logsrvd-reference/ PROTO-042, PROTO-043.
 // Guarded by TestOutOfOrderMessageIsFatal.
-type stateMachineViolation struct{ detail string }
+type protocolViolation struct{ reply, detail string }
 
-func (e *stateMachineViolation) Error() string { return e.detail }
+func (e *protocolViolation) Error() string { return e.detail }
 
 // processMessage runs one client message through the state machine. An
 // AcceptMessage that comes back with an error is put on record here, the one
@@ -600,11 +605,18 @@ func (h *Handler) processMessage(clientMsg *pb.ClientMessage) (*pb.ServerMessage
 
 // dispatchMessage contains the main state machine for the protocol.
 func (h *Handler) dispatchMessage(clientMsg *pb.ClientMessage) (*pb.ServerMessage, error) {
+	// A message of no known type is refused as such in every state, as by C's
+	// handle_client_message.
+	if clientMsg.Type == nil {
+		return nil, &protocolViolation{reply: unrecognizedMessageText, detail: "ClientMessage with no type"}
+	}
+
 	// Nothing follows a reject or alert that opened no session, as in C
 	// (logsrvd/logsrvd.c, FINISHED). Without this one connection could store
 	// records without end. The state is checked before the message, as C does.
 	if h.finished {
-		return nil, &stateMachineViolation{
+		return nil, &protocolViolation{
+			reply:  stateMachineErrorText,
 			detail: fmt.Sprintf("%T received after the exchange finished", clientMsg.Type),
 		}
 	}
@@ -618,8 +630,19 @@ func (h *Handler) dispatchMessage(clientMsg *pb.ClientMessage) (*pb.ServerMessag
 		// means being cached and replayed upstream forever.
 		switch clientMsg.Type.(type) {
 		case *pb.ClientMessage_HelloMsg, *pb.ClientMessage_RestartMsg:
-			return nil, &stateMachineViolation{
+			return nil, &protocolViolation{
+				reply:  stateMachineErrorText,
 				detail: fmt.Sprintf("%T received during an active session", clientMsg.Type),
+			}
+		case *pb.ClientMessage_TtyinBuf, *pb.ClientMessage_TtyoutBuf, *pb.ClientMessage_StdinBuf,
+			*pb.ClientMessage_StdoutBuf, *pb.ClientMessage_StderrBuf,
+			*pb.ClientMessage_WinsizeEvent, *pb.ClientMessage_SuspendEvent:
+			// C refuses these by the session's kind before it looks at them.
+			if h.eventOnly {
+				return nil, &protocolViolation{
+					reply:  protocolErrorText,
+					detail: fmt.Sprintf("%T received in a session without an I/O log", clientMsg.Type),
+				}
 			}
 		}
 		// Before the event log or the store sees it. Accept, Reject and Alert
@@ -701,18 +724,15 @@ func (h *Handler) dispatchMessage(clientMsg *pb.ClientMessage) (*pb.ServerMessag
 		slog.Info("Received RestartMessage", "log_id", eventlog.EscapeInvalidUTF8(event.RestartMsg.GetLogId()), "remote_addr", h.conn.RemoteAddr())
 		return h.handleRestart(event.RestartMsg)
 
-	case *pb.ClientMessage_ExitMsg:
-		// This can happen if a command is run without I/O logging.
-		slog.Info("Received ExitMessage for a non-I/O-logged session", "remote_addr", h.conn.RemoteAddr())
-		return nil, nil
-
 	default:
-		// I/O buffers, window-size and suspend events are valid only in
-		// RUNNING, so before any Accept they are state-machine errors. C
-		// answers with one error and closes (logsrvd/logsrvd.c:744-748,
-		// :794-796, :830-832 → :1274-1280); so must we, or an unauthenticated
+		// ExitMessage, I/O buffers, window-size and suspend events are valid
+		// only in RUNNING, so before any Accept they are state-machine errors.
+		// A command run without I/O logging still has its Accept first. C
+		// answers with one error and closes (handle_exit, handle_iobuf,
+		// handle_winsize, handle_suspend); so must we, or an unauthenticated
 		// peer keeps a connection slot and can keep provoking error replies.
-		return nil, &stateMachineViolation{
+		return nil, &protocolViolation{
+			reply:  stateMachineErrorText,
 			detail: fmt.Sprintf("%T received before session start", event),
 		}
 	}

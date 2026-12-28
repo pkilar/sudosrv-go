@@ -249,8 +249,8 @@
    "id": "ARCH-036",
    "status": "PARTIAL",
    "severity": "low",
-   "go_source": "internal/connection/handler.go:351-401, internal/storage/se…",
-   "notes": "No effect on any conforming client and no data-integrity impact; an out-of-order ClientHello/Restart mid-session is dropped rather than answered with an error and a close."
+   "go_source": "internal/connection/handler.go (dispatchMessage, Handle)",
+   "notes": "Every message type gets C's answer in every state it is read in, \"protocol error\" in a session without an I/O log included. Nothing is processed after the ExitMessage, where C still works through what arrived in the same read (an AlertMessage is recorded there, anything else refused). No stock client sends anything after it."
   },
   {
    "id": "ARCH-037",
@@ -1192,10 +1192,10 @@
   },
   {
    "id": "PROTO-006",
-   "status": "PARTIAL",
-   "severity": "low",
-   "go_source": "internal/connection/handler.go:395-400; internal/storage/se…",
-   "notes": "A zero-length frame is answered but not fatal, so C's one-error-then-close contract is broken; the relay consequence is the retry loop scored under PROTO-042. No stock client sends one."
+   "status": "MATCH",
+   "severity": "none",
+   "go_source": "internal/connection/handler.go (dispatchMessage)",
+   "notes": "A zero-length or type-less frame gets \"unrecognized ClientMessage type\" in every state and the connection is closed."
   },
   {
    "id": "PROTO-007",
@@ -1227,10 +1227,10 @@
   },
   {
    "id": "PROTO-011",
-   "status": "PARTIAL",
-   "severity": "low",
-   "go_source": "internal/connection/handler.go:359-364; internal/storage/se…",
-   "notes": "Unreachable from any shipped client; the relay-replay half is the loop scored under PROTO-042."
+   "status": "MATCH",
+   "severity": "none",
+   "go_source": "internal/connection/handler.go (dispatchMessage); internal/protocol/validate.go",
+   "notes": "ClientHello is taken only before a session, any number of times, and needs a client_id. In any other state it gets \"state machine error\" and never reaches the store or the relay journal."
   },
   {
    "id": "PROTO-012",
@@ -1430,10 +1430,10 @@
   },
   {
    "id": "PROTO-040",
-   "status": "PARTIAL",
-   "severity": "low",
+   "status": "MATCH",
+   "severity": "none",
    "go_source": "internal/connection/handler.go; internal/protocol/validate.go (validateExit)",
-   "notes": "A pre-Accept Exit gets a silent close instead of \"state machine error\"."
+   "notes": "An ExitMessage outside RUNNING, before any accept included, gets \"state machine error\" and the connection is closed."
   },
   {
    "id": "PROTO-041",
@@ -1451,10 +1451,10 @@
   },
   {
    "id": "PROTO-043",
-   "status": "PARTIAL",
-   "severity": "low",
-   "go_source": "internal/connection/handler.go:261-270,395-400",
-   "notes": "Repeated error messages on a still-usable connection instead of exactly one followed by a close; rate-limited to 100 msg/s by waitForRateToken. Same root cause as PROTO-042."
+   "status": "MATCH",
+   "severity": "none",
+   "go_source": "internal/connection/handler.go (Handle)",
+   "notes": "Every refusal is one error message, after which nothing more is read and the connection is closed."
   },
   {
    "id": "PROTO-044",
