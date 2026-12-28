@@ -316,17 +316,36 @@ func (s *syslogSink) deliver(pri int, submitUser, line string, breakable bool, t
 		if !errors.Is(err, syscall.EMSGSIZE) {
 			return fmt.Errorf("syslog: event not delivered: %w", err)
 		}
-		notWhole = err
+		notWhole = fmt.Errorf("a record of %d bytes was sent split, not whole: %w", len(line), err)
 	}
-	parts := splitSyslogLine(submitUser, line, s.maxLen)
-	for i, part := range parts {
-		if err := s.send(pri, part, timeout); err != nil {
-			return fmt.Errorf("syslog: event not delivered, %d of %d messages sent: %w", i, len(parts), err)
+	prefix, limit := syslogPrefix(submitUser), s.maxLen
+	rest := line
+	for sent := 0; rest != ""; {
+		part, taken := nextSyslogPart(prefix, rest, limit)
+		err := s.send(pri, part, timeout)
+		// A datagram socket takes no message beyond its size, whatever maxlen
+		// says: try the rest in smaller ones, while there is room for any of
+		// the record beside its prefix.
+		if errors.Is(err, syscall.EMSGSIZE) {
+			if smaller := min(limit, len(part)) / 2; smaller > len(prefix) {
+				limit = smaller
+				notWhole = fmt.Errorf("syslog.maxlen %d is more than the syslog socket takes, "+
+					"and messages of at most %d bytes were sent: %w", s.maxLen, limit, err)
+				continue
+			}
 		}
+		if err != nil {
+			return fmt.Errorf("syslog: event not delivered, %d messages sent, %d of %d bytes left: %w",
+				sent, len(rest), len(line), err)
+		}
+		rest = rest[taken:]
+		if sent == 0 {
+			prefix += continuationMarker
+		}
+		sent++
 	}
 	if notWhole != nil {
-		return &deliveredError{fmt.Errorf("syslog: a record of %d bytes was sent split, not whole: %w",
-			len(line), notWhole)}
+		return &deliveredError{fmt.Errorf("syslog: %w", notWhole)}
 	}
 	return nil
 }
@@ -368,20 +387,27 @@ func syslogPrefix(submitUser string) string {
 func splitSyslogLine(submitUser, line string, maxLen int) []string {
 	prefix := syslogPrefix(submitUser)
 	var out []string
-	for len(line) > 0 {
-		cut := len(line)
-		if budget := maxLen - len(prefix); len(line) > budget {
-			if fits := cutPoint(line, budget); fits > 0 {
-				cut = fits
-			}
-		}
-		out = append(out, prefix+line[:cut])
-		line = line[cut:]
+	for line != "" {
+		part, taken := nextSyslogPart(prefix, line, maxLen)
+		out = append(out, part)
+		line = line[taken:]
 		if len(out) == 1 {
 			prefix += continuationMarker
 		}
 	}
 	return out
+}
+
+// nextSyslogPart returns the next message of a record of which line is left,
+// and how many bytes of line it takes.
+func nextSyslogPart(prefix, line string, maxLen int) (part string, taken int) {
+	taken = len(line)
+	if budget := maxLen - len(prefix); len(line) > budget {
+		if fits := cutPoint(line, budget); fits > 0 {
+			taken = fits
+		}
+	}
+	return prefix + line[:taken], taken
 }
 
 // cutPoint returns how many bytes of line the next message takes when it has
@@ -430,6 +456,10 @@ type fileSink struct {
 	mu     sync.Mutex
 	f      *os.File
 	locked time.Time // when the file lock was last had
+	// readable says that f can be read to see how the file ends, and torn
+	// that the last write here left a line unfinished.
+	readable bool
+	torn     bool
 }
 
 // errNotRegularFile refuses an event logfile that writes to which could block
@@ -445,8 +475,16 @@ func newFileSink(path, timeFormat string, mode os.FileMode) (*fileSink, error) {
 	// records into a file of an attacker's choosing.
 	// O_NONBLOCK: opening a FIFO nobody reads would otherwise block, before it
 	// could be seen to be one. It changes nothing for a regular file.
-	const flags = os.O_WRONLY | os.O_APPEND | os.O_CREATE | syscall.O_NOFOLLOW | syscall.O_NONBLOCK
-	f, err := os.OpenFile(path, flags, mode)
+	const flags = os.O_APPEND | os.O_CREATE | syscall.O_NOFOLLOW | syscall.O_NONBLOCK
+	// Read access, which C does not ask for, is for seeing whether the file
+	// ends part way through a line. A file that may only be written is used
+	// all the same.
+	readable := true
+	f, err := os.OpenFile(path, os.O_RDWR|flags, mode)
+	if errors.Is(err, os.ErrPermission) {
+		readable = false
+		f, err = os.OpenFile(path, os.O_WRONLY|flags, mode)
+	}
 	if errors.Is(err, syscall.ENXIO) { // the FIFO nobody reads, or a socket
 		return nil, fmt.Errorf("%w: %w", errNotRegularFile, err)
 	}
@@ -462,7 +500,27 @@ func newFileSink(path, timeFormat string, mode os.FileMode) (*fileSink, error) {
 		_ = f.Close()
 		return nil, err
 	}
-	return &fileSink{path: path, timeFormat: timeFormat, f: f}, nil
+	return &fileSink{path: path, timeFormat: timeFormat, f: f, readable: readable}, nil
+}
+
+// midLine reports whether the file ends part way through a line: a write that
+// did not finish, by this process or an earlier one, or by another writer.
+func (s *fileSink) midLine() bool {
+	if !s.readable {
+		return s.torn
+	}
+	info, err := s.f.Stat()
+	if err != nil {
+		return s.torn
+	}
+	if info.Size() == 0 {
+		return false
+	}
+	var last [1]byte
+	if _, err := s.f.ReadAt(last[:], info.Size()-1); err != nil {
+		return s.torn
+	}
+	return last[0] != '\n'
 }
 
 // flockRetryInterval is how often a lock held by another process is retried.
@@ -511,7 +569,19 @@ func (s *fileSink) write(_ int, submitUser, line string, when time.Time, _ bool,
 		defer func() { _ = syscall.Flock(int(s.f.Fd()), syscall.LOCK_UN) }()
 	}
 
-	if _, err := s.f.WriteString(record); err != nil {
+	// What is left of a record that was only partly written stays as it is;
+	// this one must not be read as its end.
+	if s.midLine() {
+		record = "\n" + record
+	}
+	n, err := s.f.WriteString(record)
+	if n > 0 {
+		s.torn = record[n-1] != '\n'
+	}
+	if err != nil {
+		if n > 0 {
+			return fmt.Errorf("logfile %s: event only partly written, %d of %d bytes: %w", s.path, n, len(record), err)
+		}
 		return fmt.Errorf("logfile %s: event not written: %w", s.path, err)
 	}
 	if lockErr != nil {

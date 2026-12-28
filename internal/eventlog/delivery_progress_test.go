@@ -75,7 +75,8 @@ func slowDaemon(t *testing.T, path string, delay time.Duration) (stop func() []s
 	received := make(chan []string, 1)
 	go func() {
 		var got []string
-		buf := make([]byte, 1<<16)
+		// Larger than any datagram the socket takes: a short read would cut one.
+		buf := make([]byte, 1<<20)
 		for {
 			n, err := conn.Read(buf)
 			if err != nil || string(buf[:n]) == end {

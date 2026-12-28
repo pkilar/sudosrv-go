@@ -688,6 +688,7 @@ func (s *Server) metricsAttrs() []any {
 		"message_errors", metrics.Global.GetMessageErrors(),
 		"connection_panics", metrics.Global.GetConnectionPanics(),
 		"background_panics", metrics.Global.GetBackgroundPanics(),
+		"eventlog_write_failures", eventlog.Global.WriteFailures(),
 	}
 	if s.config.Load().Server.Mode == "relay" {
 		journals := relay.CurrentJournalCounts()

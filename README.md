@@ -139,15 +139,31 @@ local_storage:
 # continued)"; removing each message's prefix and joining them gives the line
 # (short of the space at a break if the syslog daemon trims trailing spaces).
 # A json record is sent as one message, so raise your syslog daemon's maximum
-# message size to keep large ones whole.
+# message size (rsyslog's default is 8 KiB) to keep large ones whole. Its keys
+# come in a fixed order, what identifies the command (event, timestamp, tsid,
+# users, host, command) first and runargv, runenv and submitenv last, so that a
+# daemon that cuts a record cuts the client's lists. A message the syslog
+# socket itself will not take, json or sudo format, is split until it does.
 # Reloading the configuration loses no event: it waits for the ones being
 # written. A syslog daemon that is slow but still reading loses none either:
 # events wait their turn, and a reload or a shutdown waits for them. One that
 # has taken nothing for 10 seconds counts as stopped: the event being sent and
 # those waiting behind it are given up.
 # An event the destination does not take is written, with its record, at ERROR
-# in the daemon's own log. That log then holds what the event log would have,
-# for json including the environments, so restrict who reads it too.
+# in the daemon's own log, and counted in eventlog_write_failures on the
+# periodic metrics line. THE DAEMON'S OWN LOG CAN THEREFORE HOLD WHAT THE EVENT
+# LOG WOULD HAVE: commands with their arguments and, with log_format json, the
+# environments, with any secrets in them. Its permissions matter as much as the
+# event log's.
+# The event log is not synced to disk (nor is sudo_logsrvd's): a crash of the
+# host can lose the last events written.
+# A record that could only be partly written to the logfile, as on a full disk,
+# is reported like any other failure, and the next one starts on a line of its
+# own. To see how the file ends, it is opened for reading as well where its
+# permissions allow.
+# The sudo format writes control characters, C1 (U+0080 to U+009F) and DEL
+# included, as #ooo, and a semicolon in a value that would read as the " ; "
+# between fields as #073. COMMAND is last and keeps its semicolons.
 # The logfile must be a regular file (not a FIFO or a device). One that another
 # process keeps locked is written after 10 seconds without the lock.
 # On shutdown the event log is closed last, once the connections have finished.
@@ -765,7 +781,7 @@ releases keep those keys as they are, including after a restart, and
 
 The lists a client sends about a command are written to `log.json` and
 `events.jsonl` as JSON arrays, the number lists `rungids` and `submitgids`
-included. The `json` event log does not carry the number lists.
+included, and so are they in the `json` event log's accept and reject records.
 
 ### Messages That Are Refused
 
