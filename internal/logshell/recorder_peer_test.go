@@ -48,10 +48,21 @@ func TestRecorderAnswersOnlyItsOwnUser(t *testing.T) {
 		cmd := exec.CommandContext(ctx, argv[0], argv[1:]...)
 		cmd.ExtraFiles = []*os.File{self}
 		cmd.Dir = "/"
+		// An unshare that fails can leave a child holding the output open,
+		// which would be waited for forever.
+		cmd.WaitDelay = 5 * time.Second
 		if os.Getuid() == 0 {
 			cmd.SysProcAttr = &syscall.SysProcAttr{Credential: &syscall.Credential{Uid: 65534, Gid: 65534}}
 		}
 		return cmd
+	}
+	// Without --map-auto unshare forks nothing, so asking this first leaves
+	// no child behind where user namespaces are refused outright.
+	if os.Getuid() != 0 {
+		out, err := exec.CommandContext(ctx, "unshare", "--user", "--map-root-user", "true").CombinedOutput()
+		if err != nil {
+			t.Skipf("cannot create a user namespace: %v: %s", err, out)
+		}
 	}
 	if out, err := asOtherUser("-test.run=^$").CombinedOutput(); err != nil {
 		t.Skipf("cannot run as a second user: %v: %s", err, out)
