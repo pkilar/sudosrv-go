@@ -26,9 +26,10 @@ func openDescriptors(t *testing.T, path string) int {
 	return n
 }
 
-// A reload that fails after its event log was opened must close that file
-// again, however many times it is tried, and write nothing to it.
-func TestRejectedReload_ClosesThePreparedEventLog(t *testing.T) {
+// A reload that fails at the listeners never opens the event logfile it names,
+// however many times it is tried: none is created, and the one in force stays
+// the only one open.
+func TestRejectedReload_NeverOpensTheNewEventLog(t *testing.T) {
 	srv, addr, eventPath := startEventLogServer(t, "")
 	dir, err := filepath.EvalSymlinks(filepath.Dir(eventPath))
 	if err != nil {
@@ -36,8 +37,7 @@ func TestRejectedReload_ClosesThePreparedEventLog(t *testing.T) {
 	}
 	eventPath = filepath.Join(dir, filepath.Base(eventPath))
 	prepared := filepath.Join(dir, "prepared.log")
-	// The listeners are bound after the event log is opened, so an address in
-	// use fails the reload with the new file already open.
+	// An address in use fails the reload at the listeners.
 	broken := strings.NewReplacer("events.log", "prepared.log", addr, occupiedAddress(t)).
 		Replace(string(readFile(t, srv.configPath)))
 	writeFile(t, srv.configPath, []byte(broken))
@@ -51,18 +51,14 @@ func TestRejectedReload_ClosesThePreparedEventLog(t *testing.T) {
 		t.Fatalf("reload did not fail at the listeners:\n%s", output)
 	}
 	if n := openDescriptors(t, prepared); n != 0 {
-		t.Errorf("descriptors open on the discarded logfile = %d, want 0", n)
+		t.Errorf("descriptors open on the rejected logfile = %d, want 0", n)
 	}
 	// The count means something: the logfile in force is open exactly once.
 	if n := openDescriptors(t, eventPath); n != 1 {
 		t.Errorf("descriptors open on the logfile in force = %d, want 1", n)
 	}
-	logAccept("/bin/after-discard")
-	data, err := os.ReadFile(prepared)
-	if err != nil && !os.IsNotExist(err) {
-		t.Fatalf("read: %v", err)
-	}
-	if len(data) != 0 {
-		t.Errorf("discarded logfile holds %q", data)
+	logAccept("/bin/after-rejection")
+	if _, err := os.Lstat(prepared); !os.IsNotExist(err) {
+		t.Errorf("Lstat(%s) = %v, want it never created", prepared, err)
 	}
 }

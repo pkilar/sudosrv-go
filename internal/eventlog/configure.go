@@ -180,7 +180,8 @@ type Pending struct {
 }
 
 // Prepare validates s and opens its destination without changing where events
-// go. A logfile that does not exist yet is created.
+// go. A logfile that does not exist yet is created, and Discard leaves it, so a
+// caller prepares after everything else that may still fail.
 func (l *Logger) Prepare(s Settings) (*Pending, error) {
 	if err := Validate(s); err != nil {
 		return nil, err

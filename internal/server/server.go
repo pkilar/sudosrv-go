@@ -579,20 +579,22 @@ func (s *Server) prepareReload(cfg *config.Config) (*reloadPlan, error) {
 		}
 	}
 
-	eventLog, err := eventlog.Global.Prepare(eventlog.SettingsFrom(cfg))
-	if err != nil {
-		return nil, fmt.Errorf("event log could not be reconfigured: %w", err)
-	}
-	plan.eventLog = eventLog
-
-	// Bound last: a failure here has only the event log left to release.
 	// Conformance: docs/logsrvd-reference/ ARCH-019, CONF-019.
 	listeners, err := s.planListeners(cfg, plan.tlsProvider)
 	if err != nil {
-		eventLog.Discard()
 		return nil, fmt.Errorf("listeners could not be rebuilt: %w", err)
 	}
 	plan.listeners = listeners
+
+	// The event log last: preparing it can create the logfile, so nothing that
+	// can still reject the reload may follow. Binding, above, leaves nothing
+	// behind once released.
+	eventLog, err := eventlog.Global.Prepare(eventlog.SettingsFrom(cfg))
+	if err != nil {
+		listeners.discard()
+		return nil, fmt.Errorf("event log could not be reconfigured: %w", err)
+	}
+	plan.eventLog = eventLog
 
 	return plan, nil
 }

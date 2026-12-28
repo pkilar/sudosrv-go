@@ -359,8 +359,8 @@ address cannot be bound, the log level is unknown), the reload is rejected, the 
 logged and the whole previous configuration stays in force: listeners, TLS settings,
 event log and log level. The one thing a rejected reload still does is reopen the event
 logfile in force, so that logrotate's reload keeps working while the file holds a
-mistake. A logfile named by a rejected configuration may already have been created,
-empty. Replace a CA bundle atomically (write a new file, then rename it
+mistake. A logfile that only the rejected configuration names is not created.
+Replace a CA bundle atomically (write a new file, then rename it
 into place): a bundle cut short after its first certificate still parses.
 
 (A certificate and key renewed in place are also picked up without a signal, at the next
