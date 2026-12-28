@@ -250,7 +250,7 @@
    "status": "PARTIAL",
    "severity": "low",
    "go_source": "internal/connection/handler.go (dispatchMessage, Handle)",
-   "notes": "Every message type gets C's answer in every state it is read in, \"protocol error\" in a session without an I/O log included. Nothing is processed after the ExitMessage, where C still works through what arrived in the same read (an AlertMessage is recorded there, anything else refused). No stock client sends anything after it."
+   "notes": "Every message type gets C's answer in every state it is read in, \"protocol error\" in a session without an I/O log included. Nothing is processed after the ExitMessage, where C still works through what arrived in the same read (an AlertMessage is recorded there, anything else refused). No stock client sends anything after it. The text is that of sudo's current source: sudo 1.9.17 answers \"invalid ClientMessage\" for every refused message instead, and closes a connection finished by a reject without answering what follows."
   },
   {
    "id": "ARCH-037",
@@ -1195,7 +1195,7 @@
    "status": "MATCH",
    "severity": "none",
    "go_source": "internal/connection/handler.go (dispatchMessage)",
-   "notes": "A zero-length or type-less frame gets \"unrecognized ClientMessage type\" in every state and the connection is closed."
+   "notes": "A zero-length or type-less frame gets \"unrecognized ClientMessage type\" in every state and the connection is closed. The text is that of sudo's current source: sudo 1.9.17 answers \"invalid ClientMessage\" for every refused message instead, and closes a connection finished by a reject without answering what follows."
   },
   {
    "id": "PROTO-007",
@@ -1230,7 +1230,7 @@
    "status": "MATCH",
    "severity": "none",
    "go_source": "internal/connection/handler.go (dispatchMessage); internal/protocol/validate.go",
-   "notes": "ClientHello is taken only before a session, any number of times, and needs a client_id. In any other state it gets \"state machine error\" and never reaches the store or the relay journal."
+   "notes": "ClientHello is taken only before a session, any number of times, and needs a client_id. In any other state it gets \"state machine error\" and never reaches the store or the relay journal. The text is that of sudo's current source: sudo 1.9.17 answers \"invalid ClientMessage\" for every refused message instead, and closes a connection finished by a reject without answering what follows."
   },
   {
    "id": "PROTO-012",
@@ -1244,7 +1244,7 @@
    "status": "MATCH",
    "severity": "low",
    "go_source": "internal/connection/handler.go (dispatchMessage)",
-   "notes": "A RejectMessage or AlertMessage outside a session completes the exchange once stored, as in C: any further message, an AcceptMessage included, gets \"state machine error\" and the connection is closed. A connection that sends nothing more is closed after one second, where C closes at once."
+   "notes": "A RejectMessage or AlertMessage outside a session completes the exchange once stored, as in C: any further message, an AcceptMessage included, gets \"state machine error\" and the connection is closed. A connection that sends nothing more is closed after one second, where C closes at once. The text is that of sudo's current source: sudo 1.9.17 answers \"invalid ClientMessage\" for every refused message instead, and closes a connection finished by a reject without answering what follows."
   },
   {
    "id": "PROTO-014",
@@ -1433,7 +1433,7 @@
    "status": "MATCH",
    "severity": "none",
    "go_source": "internal/connection/handler.go; internal/protocol/validate.go (validateExit)",
-   "notes": "An ExitMessage outside RUNNING, before any accept included, gets \"state machine error\" and the connection is closed."
+   "notes": "An ExitMessage outside RUNNING, before any accept included, gets \"state machine error\" and the connection is closed. The text is that of sudo's current source: sudo 1.9.17 answers \"invalid ClientMessage\" for every refused message instead, and closes a connection finished by a reject without answering what follows."
   },
   {
    "id": "PROTO-041",
