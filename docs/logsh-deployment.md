@@ -955,14 +955,18 @@ A run does not let one journal keep the others waiting:
   be too large to send in that time.
 - `server.delivery_run_timeout` (default 1h) is how long a run goes on starting
   journals; the rest are reported and go next time. The one in progress still has
-  its own budget, so a run takes at most the two added together.
-- Journals no run has run out of time on are tried first. Among them each
-  owner's first goes before anybody's second, and within that the one that has
-  waited longest since it was written or last tried. So a journal that waits is
-  overtaken by none that appears after it in the same turn, however many
-  accounts somebody writes journals under, and a run too short for all of them
-  takes up the others next time. A delivery marks a journal it ran out of time on
-  by setting the sticky bit on the file.
+  its own budget, and one marked journal (below) is started afterwards if the run
+  has tried none, so a run takes at most the run timeout and two journal
+  budgets.
+- Journals no run has run out of time on are tried first, and then the marked
+  ones: those a delivery ran out of time on, which it marks by setting the sticky
+  bit on the file. In each of the two, every owner's first goes before anybody's
+  second, and within that the one that has waited longest since it was written or
+  last tried. So a journal that waits is overtaken by none that appears after it
+  in the same turn, however many accounts somebody writes journals under, and a
+  run too short for all of them takes up the others next time. Every run tries at
+  least one marked journal, where there is one that nobody holds, so a steady
+  supply of new journals does not keep the marked ones waiting for ever.
 
 Debian enables and starts the timer. On RHEL, Fedora and Arch enable it (RPM
 follows systemd presets, a stock host has none for it, and an upgrade never

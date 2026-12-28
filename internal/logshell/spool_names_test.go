@@ -610,22 +610,27 @@ func eventJournal(t *testing.T, dir, id string) string {
 }
 
 // What has waited longest goes first, and what has run out of its time goes
-// after what has not been tried, even where that appeared later.
+// after what has not been tried, even where that appeared later. A run that has
+// taken its time on those still tries one that ran out.
 func TestSpoolDeliveryTakesUpFirstWhatHasWaitedLongest(t *testing.T) {
 	dir := t.TempDir()
 	cfg := oneByOne(t, dir)
 	b, a, c := eventJournal(t, dir, "b"), eventJournal(t, dir, "a"), eventJournal(t, dir, "c")
 	waitedSince(t, c, a, b)
 
-	if got, want := tried(t, cfg, 2), []string{"c", "a"}; !slices.Equal(got[:2], want) {
-		t.Fatalf("tried %q, want %q first", got, want)
+	expect := func(want ...string) {
+		t.Helper()
+		if got := triedInRun(t, cfg); !slices.Equal(got, want) {
+			t.Fatalf("tried %q, want %q", got, want)
+		}
 	}
+	expect("c")
+	expect("a", "c")
 	eventJournal(t, dir, "d")
-	got := tried(t, cfg, 3)
-	// b has waited since before d appeared; c has had its turn and timed out.
-	if want := []string{"b", "d", "c"}; !slices.Equal(got, want) {
-		t.Errorf("then tried %q, want %q", got, want)
-	}
+	// b has waited since before d appeared; c and a have run out of time, and a
+	// has waited longer since.
+	expect("b", "a")
+	expect("d", "c")
 }
 
 // ownedByID gives journals an owner each, taken from the first letter of their
@@ -651,7 +656,8 @@ func TestSpoolDeliveryRunGivesEveryOwnerATurn(t *testing.T) {
 }
 
 // An account with subordinate uids owns journals under as many as it likes.
-// None of them is tried a second time before a journal that appeared after them.
+// None of them takes the turn of a journal that appeared after them: only the one
+// marked one a run tries besides is tried a second time first.
 func TestManyOwnersOfSlowJournalsDoNotStarveAnother(t *testing.T) {
 	ownedByID(t)
 	dir := t.TempDir()
@@ -662,9 +668,16 @@ func TestManyOwnersOfSlowJournalsDoNotStarveAnother(t *testing.T) {
 	}
 	waitedSince(t, append(slow, eventJournal(t, dir, "v"))...)
 
-	got := tried(t, cfg, 5)
+	var got []string
+	for range 5 {
+		ids := triedInRun(t, cfg)
+		if len(ids) == 0 || len(ids) > 2 {
+			t.Fatalf("a run tried %q", ids)
+		}
+		got = append(got, ids[0])
+	}
 	if want := []string{"a", "b", "c", "d", "v"}; !slices.Equal(got, want) {
-		t.Errorf("tried %q, want %q", got, want)
+		t.Errorf("tried first %q, want %q", got, want)
 	}
 }
 

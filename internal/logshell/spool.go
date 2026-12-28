@@ -186,8 +186,9 @@ type SpoolResult struct {
 // Whoever writes to a shared spool chooses what is in it, so what one journal
 // can cost the others is bounded: it is read only as far as it reached when it
 // was claimed and has DeliveryJournalTimeout. The run as a whole has
-// DeliveryRunTimeout, so a journal may have to wait for a later run; inTurn says
-// in what order they go. Ending ctx interrupts the delivery in progress. A
+// DeliveryRunTimeout, after which it starts only one journal marked slow, if it
+// has tried none. So a journal may have to wait for a later run; inTurn says in
+// what order they go. Ending ctx interrupts the delivery in progress. A
 // journal cut off before anything was sent is put back; one cut off later is
 // parked, as any delivery that broke off is.
 //
@@ -269,12 +270,16 @@ func DeliverSpool(ctx context.Context, cfg *Config, report func(string)) (SpoolR
 		}
 	}
 
+	slowTried := false
 	for _, entry := range inTurn(ready) {
 		if err := ctx.Err(); err != nil {
 			return res, err
 		}
 		name := entry.name
-		if time.Now().After(stopStarting) {
+		// One journal marked slow is tried in every run, however long those ahead
+		// of it took: otherwise a steady supply of new ones would hold the
+		// marked ones back for ever.
+		if time.Now().After(stopStarting) && (slowTried || !entry.slow) {
 			res.NotTried++
 			report("not tried, this run has taken its time: " + name)
 			continue
@@ -283,6 +288,10 @@ func DeliverSpool(ctx context.Context, cfg *Config, report func(string)) (SpoolR
 		journalCtx, cancel := context.WithTimeout(ctx, budget)
 		err := deliverJournal(journalCtx, path, cfg)
 		cancel()
+		// One that somebody holds, or that has gone, was not tried.
+		if entry.slow && !errors.Is(err, ErrJournalInUse) && !errors.Is(err, fs.ErrNotExist) {
+			slowTried = true
+		}
 		switch {
 		case err == nil:
 			res.Delivered++
@@ -324,9 +333,10 @@ var journalOwner = func(_ string, info fs.FileInfo) uint32 {
 
 // inTurn orders journals for delivery:
 //
-//   - those no delivery has run out of time on come first;
-//   - among them, every owner's first before anybody's second, since the names
-//     and the number of journals are the writer's to choose;
+//   - those no delivery has run out of time on come first, and then those marked
+//     slow;
+//   - in each of the two, every owner's first before anybody's second, since the
+//     names and the number of journals are the writer's to choose;
 //   - and within a turn the one that has waited longest since it was last
 //     written or tried. That time can only be moved later, so however many
 //     accounts somebody writes under, a journal that appears after another does
@@ -344,11 +354,18 @@ func inTurn(entries []spoolEntry) []spoolEntry {
 	slices.SortStableFunc(entries, func(a, b spoolEntry) int {
 		return cmp.Or(slowLast(a, b), a.changed.Compare(b.changed))
 	})
-	before := map[uint32]int{}
+	// Counted apart for the two: an owner's new journals must not put that
+	// owner's marked one behind everybody else's.
+	type queue struct {
+		owner uint32
+		slow  bool
+	}
+	before := map[queue]int{}
 	turn := make(map[string]int, len(entries))
 	for _, e := range entries {
-		turn[e.name] = before[e.owner]
-		before[e.owner]++
+		q := queue{e.owner, e.slow}
+		turn[e.name] = before[q]
+		before[q]++
 	}
 	slices.SortStableFunc(entries, func(a, b spoolEntry) int {
 		return cmp.Or(slowLast(a, b), cmp.Compare(turn[a.name], turn[b.name]))

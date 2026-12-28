@@ -226,8 +226,8 @@ type ServerConfig struct {
 	JournalDirectory string `yaml:"journal_directory"`
 
 	// DeliveryJournalTimeout bounds what -deliver-spool spends on one journal,
-	// and DeliveryRunTimeout how long a run goes on starting new ones. Zero
-	// means the default.
+	// and DeliveryRunTimeout how long a run goes on starting new ones; see
+	// DeliverSpool for the one it starts afterwards. Zero means the default.
 	DeliveryJournalTimeout time.Duration `yaml:"delivery_journal_timeout"`
 	DeliveryRunTimeout     time.Duration `yaml:"delivery_run_timeout"`
 }

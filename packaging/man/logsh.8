@@ -226,9 +226,10 @@ Each journal has
 .I server.delivery_journal_timeout
 (10m), and no new one is started after
 .I server.delivery_run_timeout
-(1h). A journal that root does not own is refused unless it names its owner as
+(1h), except that a run which has tried no journal
+marked as too slow by then still tries one. A journal that root does not own is refused unless it names its owner as
 the submitting uid. Journals that a run has not run out of time on are tried
-first, each owner's in turn, the longest waiting first. SIGTERM and SIGINT
+first, then those it has, each owner's in turn and the longest waiting first. SIGTERM and SIGINT
 interrupt the delivery in progress. The configuration file must pass the same
 ownership check as for a session.
 .PP
