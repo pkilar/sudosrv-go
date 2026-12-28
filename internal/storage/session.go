@@ -2053,7 +2053,9 @@ func parseTimingDelay(s string) (time.Duration, error) {
 	for len(nsecStr) < 9 {
 		nsecStr += "0"
 	}
-	nsec, err := strconv.ParseInt(nsecStr[:9], 10, 64)
+	// Nine digits fit 32 bits: asked for that many, ParseInt itself refuses
+	// what would not, and the conversion below has nothing to cut off.
+	nsec, err := strconv.ParseInt(nsecStr[:9], 10, 32)
 	if err != nil {
 		return 0, fmt.Errorf("bad nanoseconds in delay %q: %w", s, err)
 	}
