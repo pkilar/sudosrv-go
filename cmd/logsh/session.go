@@ -98,7 +98,7 @@ func runSession(s session) int {
 	deadline, err := logshell.SessionDeadline(s.Info.Auth, time.Now())
 	if err != nil {
 		logshell.Alertf(syslog.LOG_ERR, "SSH certificate session REFUSED: %v", err)
-		fmt.Fprintf(os.Stderr, "logsh: %v\n", err)
+		fmt.Fprintf(os.Stderr, "logsh: %s\n", logshell.Printable(err.Error()))
 		return exitRefused
 	}
 
@@ -121,7 +121,7 @@ func runSession(s session) int {
 		outcome, err := logshell.RunUnrecorded(spec)
 		if err != nil {
 			logshell.Alertf(syslog.LOG_ERR, "cannot run supervised session: %v", err)
-			fmt.Fprintf(os.Stderr, "logsh: %v\n", err)
+			fmt.Fprintf(os.Stderr, "logsh: %s\n", logshell.Printable(err.Error()))
 			return exitRefused
 		}
 		return outcome.ExitCode

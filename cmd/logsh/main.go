@@ -80,18 +80,30 @@ func main() {
 // in place. It still goes through runSession, which enforces certificate expiry
 // on an unrecorded session too.
 func run(inv logshell.Invocation, load func() (*logshell.Config, error), fallback *logshell.Config) int {
+	loadSystemTrust()
 	cfg, err := load()
 	unusable := ""
 	if err != nil {
 		cfg = fallback
-		unusable = fmt.Sprintf("configuration is unusable: %v (an administrator can check it "+
+		// A YAML error runs over several lines, and an alert is one.
+		unusable = fmt.Sprintf("configuration is unusable: %s (an administrator can check it "+
 			"with `logsh -validate`; until it is repaired, a root-owned %s, in a directory only "+
-			"root can write, lets sessions in unrecorded)", err, logshell.BreakGlassPath(fallback))
+			"root can write, lets sessions in unrecorded)",
+			strings.ReplaceAll(err.Error(), "\n", " "), logshell.BreakGlassPath(fallback))
 	}
 	if inv.IsEntry() {
 		return runForceCommand(cfg, unusable)
 	}
 	return runShell(cfg, inv, unusable)
+}
+
+// loadSystemTrust keeps the invoker's environment out of the trust store used
+// for the log server. A failure leaves no authority trusted, so it is reported
+// and the connection fails closed on its own.
+func loadSystemTrust() {
+	if err := logshell.LoadSystemTrust(); err != nil {
+		logshell.Alertf(syslog.LOG_ERR, "%v", err)
+	}
 }
 
 // runShell is the login-shell path. unusable says why cfg is the fallback, and
@@ -265,7 +277,7 @@ func runAdmin(inv logshell.Invocation) int {
 		}
 		_, err := logshell.RequestSessionExtension(socket)
 		if err != nil {
-			fmt.Fprintf(os.Stderr, "logsh: cannot extend session: %v\n", err)
+			fmt.Fprintf(os.Stderr, "logsh: cannot extend session: %s\n", logshell.Printable(err.Error()))
 			return exitGeneral
 		}
 		// The supervisor prints the accepted deadline in the configured timezone
@@ -293,6 +305,7 @@ func runAdmin(inv logshell.Invocation) int {
 	case *selftest:
 		return runSelftest(*configPath)
 	case *deliver:
+		loadSystemTrust()
 		// Held to the same ownership rule as a session: this run holds the
 		// host's credentials and removes records.
 		cfg, err := logshell.Load(*configPath)
@@ -320,12 +333,12 @@ func runAdmin(inv logshell.Invocation) int {
 // not fail every later run.
 func deliverSpool(ctx context.Context, cfg *logshell.Config) int {
 	res, err := logshell.DeliverSpool(ctx, cfg, func(line string) {
-		fmt.Fprintf(os.Stderr, "%s: %s\n", appName, line)
+		fmt.Fprintf(os.Stderr, "%s: %s\n", appName, logshell.Printable(line))
 	})
 	fmt.Printf("delivered %d, failed %d, not tried %d, waiting for a person %d, in use %d\n",
 		res.Delivered, res.Failed, res.NotTried, res.Waiting, res.InUse)
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "%s: %v\n", appName, err)
+		fmt.Fprintf(os.Stderr, "%s: %s\n", appName, logshell.Printable(err.Error()))
 		return exitGeneral
 	}
 	if res.Failed > 0 || res.NotTried > 0 {

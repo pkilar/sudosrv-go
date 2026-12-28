@@ -19,6 +19,7 @@ import (
 	"sudosrv/internal/protocol"
 	pb "sudosrv/pkg/sudosrv_proto"
 	"sync"
+	"syscall"
 	"time"
 
 	"uuid"
@@ -162,6 +163,17 @@ func OpenSink(ctx context.Context, cfg *Config) (Sink, error) {
 
 // wrapSink is the seam through which tests make a sink fail.
 var wrapSink = func(s Sink) Sink { return s }
+
+// fsyncJournal and fsyncSpool are the seams through which tests watch, and
+// fail, what is forced to disk.
+var (
+	fsyncJournal = (*os.File).Sync
+	fsyncSpool   = (*os.File).Sync
+)
+
+// journalSyncInterval is how long a written record may wait to be forced to
+// disk. It is sudo_logsrvd's commit point interval (ACK_FREQUENCY).
+var journalSyncInterval = 10 * time.Second
 
 // connectAny dials each configured log server in the order written and returns
 // the first connection that succeeds, together with the config it was made
@@ -364,7 +376,8 @@ type journalSink struct {
 	lock *os.File
 	cfg  *Config
 	// torn is set when a partial record could not be removed, after which
-	// anything appended would be unreadable.
+	// anything appended would be unreadable, or when the journal could not be
+	// forced to disk, after which nothing says what it holds.
 	torn error
 }
 
@@ -400,9 +413,10 @@ func newJournalSink(dir string, cfg *Config) (*journalSink, error) {
 	return &journalSink{path: path, file: f, lock: lock, cfg: cfg}, nil
 }
 
-// Start writes the AcceptMessage as the journal's first record. No log id exists
-// yet: the server assigns one when the journal is finally delivered, and nothing
-// in the session needs it before then.
+// Start writes the AcceptMessage as the journal's first record and forces it,
+// and the journal's name, to disk. No log id exists yet: the server assigns one
+// when the journal is finally delivered, and nothing in the session needs it
+// before then.
 func (j *journalSink) Start(_ context.Context, accept *pb.ClientMessage) (string, error) {
 	// A session is not begun that could not be closed. The 4 is the length
 	// prefix.
@@ -410,10 +424,53 @@ func (j *journalSink) Start(_ context.Context, accept *pb.ClientMessage) (string
 		// Nothing has been written, so there is no record to keep.
 		return "", errors.Join(err, os.Remove(j.path))
 	}
-	return "", j.append(accept)
+	if err := j.append(accept); err != nil {
+		return "", err
+	}
+	err := j.sync()
+	if err == nil {
+		err = syncSpool(filepath.Dir(j.path))
+	}
+	if err != nil {
+		// The session does not begin, so this journal is not one to deliver.
+		_, kept := j.abandon()
+		return "", errors.Join(err, kept)
+	}
+	return "", nil
 }
 
 func (j *journalSink) Send(msg *pb.ClientMessage) error { return j.append(msg) }
+
+// sync forces what has been written to disk. After a failure nothing says which
+// records got there, so nothing more is added to the journal and it is not
+// delivered.
+func (j *journalSink) sync() error {
+	if j.torn != nil || j.file == nil {
+		return j.torn
+	}
+	if err := fsyncJournal(j.file); err != nil {
+		j.torn = fmt.Errorf("journal %s may not have reached the disk: %w", j.path, err)
+	}
+	return j.torn
+}
+
+// syncSpool forces a journal's name to disk. A spool its writers may not list
+// cannot be opened, and a filesystem may not sync a directory at all: neither
+// is a reason to refuse the session, whose records are still synced.
+func syncSpool(dir string) error {
+	d, err := os.Open(dir) // #nosec G304 -- the configured spool
+	if err == nil {
+		err = errors.Join(fsyncSpool(d), d.Close())
+	}
+	if errors.Is(err, fs.ErrPermission) || errors.Is(err, errors.ErrUnsupported) || errors.Is(err, syscall.EINVAL) {
+		expiryAuditf(syslog.LOG_INFO, "cannot force the name of a journal in %s to disk: %v", dir, err)
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("sync spool %s: %w", dir, err)
+	}
+	return nil
+}
 
 // append writes one record whole or not at all. A journal that ends in half a
 // record cannot be read past it, or delivered.
@@ -485,7 +542,7 @@ func (j *journalSink) seal() error {
 	if j.file == nil {
 		return nil
 	}
-	syncErr := j.file.Sync()
+	syncErr := fsyncJournal(j.file)
 	closeErr := j.file.Close()
 	j.file = nil
 	if err := errors.Join(syncErr, closeErr); err != nil {
@@ -506,11 +563,8 @@ func (j *journalSink) abandon() (kept string, err error) {
 }
 
 func (j *journalSink) Close() error {
-	var err error
-	if j.file != nil {
-		err = j.file.Close()
-		j.file = nil
-	}
+	// A journal that was never finished is forced to disk as it stands.
+	err := j.seal()
 	if j.lock != nil {
 		err = errors.Join(err, j.lock.Close())
 		j.lock = nil
@@ -874,12 +928,32 @@ type queuedMessage struct {
 	done chan<- error
 }
 
+// run writes what is queued, and has a sink that holds it on this host force it
+// to disk within journalSyncInterval of being written.
 func (b *bufferedSink) run() {
 	defer b.wg.Done()
-	for q := range b.ch {
-		err := b.write(q.msg)
-		if q.done != nil {
-			q.done <- err
+	held, _ := b.inner.(interface{ sync() error })
+	var due <-chan time.Time
+	for {
+		select {
+		case q, ok := <-b.ch:
+			if !ok {
+				return
+			}
+			err := b.write(q.msg)
+			if q.done != nil {
+				q.done <- err
+			}
+			// Armed by the first write since the last sync, so that output
+			// that never pauses does not put it off.
+			if held != nil && due == nil {
+				due = time.After(journalSyncInterval)
+			}
+		case <-due:
+			due = nil
+			if err := held.sync(); err != nil {
+				b.fail(err)
+			}
 		}
 	}
 }
@@ -901,6 +975,13 @@ func (b *bufferedSink) write(msg *pb.ClientMessage) error {
 		b.exitKept = b.exitKept || msg.GetExitMsg() != nil
 		return nil
 	}
+	b.fail(err)
+	return err
+}
+
+// fail notes that the record could not be kept, and on the first such failure
+// puts the marker of the gap into it.
+func (b *bufferedSink) fail(err error) {
 	b.mu.Lock()
 	if b.sendErr == nil {
 		b.sendErr = err
@@ -915,7 +996,6 @@ func (b *bufferedSink) write(msg *pb.ClientMessage) error {
 		b.marker = failed(err)
 		b.mark()
 	}
-	return err
 }
 
 // mark puts the marker of the gap into the record, if it is not there yet, and

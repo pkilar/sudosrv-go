@@ -521,6 +521,14 @@ A network blip alone never refuses a session — that is what the journal absorb
 Were it otherwise, one outage would lock every recorded account out of the whole
 fleet at the same moment.
 
+The journal is forced to disk (`fsync`) when the session begins, together with
+its name in the spool, within 10 seconds of anything written to it (the interval
+at which `sudo_logsrvd` commits), and when the session ends. A host that loses
+power loses at most the last seconds of a session. A sync that fails is a
+recording failure like any other (below). A spool that recorded accounts may
+write but not list (mode 1733), or a filesystem that cannot sync a directory,
+leaves the name to the filesystem, and says so in syslog at `info`.
+
 Once the shell has already run, a delivery failure is **not** treated as a
 refusable session. The audit gap has happened and cannot be undone by refusing;
 logsh parks the journal, alerts at `crit`, and returns the user's real exit
@@ -528,6 +536,16 @@ status.
 
 ### What logsh expects of a log server
 
+- **A certificate the host trusts.** `server.ca_bundle`, when set, is the only
+  authority logsh accepts. Otherwise it uses the system store, and ignores
+  `SSL_CERT_FILE` and `SSL_CERT_DIR`: logsh runs with the environment of the
+  person it records, who must not choose which server it believes. A host that
+  relied on either variable (in `/etc/environment`, or in the delivery timer's
+  unit) has to name the file in `ca_bundle` instead. The user's shell and
+  commands still get both variables as they were. What a server says, like
+  everything else logsh quotes in an alert or a notice, is shown with control
+  characters written as `#ooo`, as in the command log; a message of several
+  lines is shown as one.
 - **A greeting.** A server that answers the opening message with anything but
   `ServerHello` is not used; the next one in `log_servers` is tried.
 - **Progress.** Every read and write on the connection is bounded by
@@ -607,8 +625,9 @@ In both cases:
   it holds the alert; a half-written record is removed first. If the alert still
   cannot be written, or a session with I/O has no exit record, the journal is not
   delivered: it is renamed to `*.journal.incomplete` and a second `crit` alert
-  says where it is. The same happens to a finished journal that cannot be synced
-  to disk.
+  says where it is. The same happens to a journal that cannot be synced to disk,
+  at whatever point of the session: nothing says which records got there, so
+  nothing more is added to it.
 - A streamed session keeps the alert and tries it again before sending the exit
   record. A broken stream cannot take either, so the server is left with a
   session that never exited.

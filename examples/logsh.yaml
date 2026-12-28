@@ -128,6 +128,8 @@ server:
   # Verifies the server certificate, like sudo's log_server_cabundle. Unset uses
   # the system trust store. It must be readable by the logging-in user, since
   # that is who logsh runs as -- `logsh -selftest` warns if it is not.
+  # SSL_CERT_FILE and SSL_CERT_DIR are ignored either way: they are the recorded
+  # user's to set. Name a private CA here.
   # ca_bundle: /etc/logsh/ca.pem
 
   # sudo's log_server_verify. Defaults to true; setting it false sends session

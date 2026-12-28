@@ -55,7 +55,7 @@ func guardRecording(rec *Recorder, cfg *Config, hung *hangup, beacon *recorderBe
 			message = "session recording failed, ending the session: " + rec.Err().Error()
 		}
 		recordingAlert(message)
-		tellUser(user, "\r\nlogsh: "+message+"\r\n")
+		tellUser(user, "\r\nlogsh: "+Printable(message)+"\r\n")
 		rec.markReported()
 	})
 	var once sync.Once

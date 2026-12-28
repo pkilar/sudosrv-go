@@ -118,7 +118,7 @@ func reportingWrites(w io.Writer, user io.Writer) func(string) {
 			once.Do(func() {
 				message := "command log write failed, commands may be missing from it: " + err.Error()
 				recordingAlert(message)
-				tellUser(user, "\r\nlogsh: "+message+"\r\n")
+				tellUser(user, "\r\nlogsh: "+Printable(message)+"\r\n")
 			})
 		}
 	}
@@ -194,23 +194,9 @@ func field(b *strings.Builder, key, val string) {
 var separatorEscaper = strings.NewReplacer("#", "#043", ";", "#073")
 
 // escapeValue writes val so that it can neither end its field, nor start a new
-// line, nor drive a terminal: "#ooo" for "#", ";", control characters and bytes
-// that are not UTF-8.
+// line, nor drive a terminal: Printable, with "#" and ";" written the same way.
 func escapeValue(val string) string {
-	val = eventlog.EscapeControl(separatorEscaper.Replace(val))
-	var b strings.Builder
-	for _, r := range val {
-		// The C1 controls and the Unicode line separators, which EscapeControl
-		// leaves alone, byte by byte.
-		if (r >= 0x80 && r <= 0x9f) || r == 0x2028 || r == 0x2029 {
-			for _, c := range []byte(string(r)) {
-				fmt.Fprintf(&b, "#%03o", c)
-			}
-			continue
-		}
-		b.WriteRune(r)
-	}
-	return b.String()
+	return Printable(separatorEscaper.Replace(val))
 }
 
 // shortTTY trims the /dev/ prefix the way sudo's logs do.

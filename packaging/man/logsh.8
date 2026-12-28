@@ -208,6 +208,20 @@ shell names resolve, and no
 .I force_command
 route applies. Without the marker such sessions are refused.
 .SH NOTES
+The log server is verified against
+.I server.ca_bundle
+alone when it is set, and otherwise against the system trust store.
+.B SSL_CERT_FILE
+and
+.B SSL_CERT_DIR
+are ignored: they come from the recorded user's environment. The user's shell
+still gets them.
+.PP
+A journal is forced to disk when its session begins, within ten seconds of
+anything written to it, and when the session ends. One that cannot be is a
+recording failure, and is kept as
+.IR *.journal.incomplete .
+.PP
 A session with no terminal, such as
 .B "ssh host bash"
 or

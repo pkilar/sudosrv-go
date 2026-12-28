@@ -25,7 +25,8 @@ const SyslogTag = "logsh"
 // the error path, and there is nowhere left to report to. The terminal message
 // still goes out.
 func Alertf(p syslog.Priority, format string, args ...any) {
-	msg := fmt.Sprintf(format, args...)
+	// What is reported quotes log servers and the files of other accounts.
+	msg := Printable(fmt.Sprintf(format, args...))
 	if w, err := syslog.New(p|syslog.LOG_AUTHPRIV, SyslogTag); err == nil {
 		_, _ = w.Write([]byte(msg))
 		_ = w.Close()
