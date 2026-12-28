@@ -16,6 +16,16 @@ import (
 // command this server would not record, so that operators can search for it.
 const refusalReasonPrefix = "session refused by log server: "
 
+const (
+	// incompleteRecordPrefix starts the reason of the alert that says a
+	// session's transcript stops short of what its command did.
+	incompleteRecordPrefix = "session record incomplete: "
+
+	// unsealedRecordPrefix starts the reason of the alert that says a session
+	// is stored in full but could not be marked as complete.
+	unsealedRecordPrefix = "session record not sealed: "
+)
+
 // recordRefusal writes the event-log record of an AcceptMessage that is being
 // answered with an error. Nothing else names the command then, and it may run
 // all the same: sudo sends an event-only accept without waiting for an answer
@@ -37,7 +47,8 @@ func (h *Handler) recordRefusal(acceptMsg *pb.AcceptMessage, inSession bool, cau
 // a session that could not be stored. Like a refused command it is an alert,
 // carrying the session's log ID and the cause. What the message said goes into
 // the reason, since it may now be recorded nowhere else. A sub-command's accept
-// is left to recordRefusal, and I/O has no event-log record.
+// is left to recordRefusal. I/O has no event-log record of its own, so it is
+// recordIncomplete that says the transcript lost some.
 func (h *Handler) recordUnstored(clientMsg *pb.ClientMessage, cause string) {
 	var (
 		info *eventInfo
@@ -55,10 +66,39 @@ func (h *Handler) recordUnstored(clientMsg *pb.ClientMessage, cause string) {
 		if signal := m.ExitMsg.GetSignal(); signal != "" {
 			what = "exit by signal " + signal
 		}
+	case *pb.ClientMessage_TtyinBuf, *pb.ClientMessage_TtyoutBuf, *pb.ClientMessage_StdinBuf,
+		*pb.ClientMessage_StdoutBuf, *pb.ClientMessage_StderrBuf,
+		*pb.ClientMessage_WinsizeEvent, *pb.ClientMessage_SuspendEvent:
+		h.recordIncomplete(cause)
+		return
 	default:
 		return
 	}
-	// An exit names nothing, and nor need an alert: the session's command does.
+	h.alertSession(info, refusalReasonPrefix+what+" not stored: "+cause)
+}
+
+// recordIncomplete writes the one alert that says a session stopped being
+// recorded: the first I/O, window size or suspend that could not be stored.
+// Without it the event log would hold the accept and nothing else, as it does
+// for a session still running.
+func (h *Handler) recordIncomplete(cause string) {
+	if h.reportedIncomplete {
+		return
+	}
+	h.reportedIncomplete = true
+	h.alertSession(nil, incompleteRecordPrefix+"I/O not stored: "+cause)
+}
+
+// recordUnsealed writes the alert that accompanies the exit of a session which
+// is stored but could not be marked as complete.
+func (h *Handler) recordUnsealed(cause string) {
+	h.alertSession(nil, unsealedRecordPrefix+"the session is stored, but a restart of it would be refused "+
+		"and its timing file is still writable: "+cause)
+}
+
+// alertSession writes an alert of the running session, naming its command where
+// info, what the message itself carried, names nothing.
+func (h *Handler) alertSession(info *eventInfo, reason string) {
 	incomplete := false
 	if info == nil || len(info.strings) == 0 {
 		info = newEventInfo(nil)
@@ -66,7 +106,6 @@ func (h *Handler) recordUnstored(clientMsg *pb.ClientMessage, cause string) {
 			info, incomplete = h.acceptInfo, h.acceptInfo.incomplete
 		}
 	}
-	reason := refusalReasonPrefix + what + " not stored: " + cause
 	if incomplete {
 		reason += "; " + incompleteEventReason
 	}

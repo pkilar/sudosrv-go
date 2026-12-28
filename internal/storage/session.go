@@ -102,6 +102,12 @@ type Session struct {
 // store something.
 var errSessionFailed = errors.New("session stopped after an earlier storage failure")
 
+// ErrNotSealed is wrapped by the error of an ExitMessage whose session is
+// stored in full, exit included, but whose timing file could not then be made
+// read-only. The session cannot be restarted, although timing is still
+// writable. A caller must not report the exit as lost.
+var ErrNotSealed = errors.New("session stored but not sealed")
+
 // Compile-time check that Session satisfies the sessions.MetadataProvider
 // contract consumed by the management API.
 var _ sessions.MetadataProvider = (*Session)(nil)
@@ -2486,7 +2492,7 @@ func (s *Session) finalize(exitMsg *pb.ExitMessage) (retErr error) {
 	// Mark the timing file read-only to indicate completion, per sudo spec.
 	slog.Debug("Setting timing file to read-only", "log_id", s.logID, "path", filepath.Join(s.sessionDir, fileTiming))
 	if err := s.root.Chmod(fileTiming, 0440); err != nil {
-		return fmt.Errorf("failed to make the timing file read-only: %w", err)
+		return fmt.Errorf("%w: failed to make the timing file read-only: %w", ErrNotSealed, err)
 	}
 	return nil
 }

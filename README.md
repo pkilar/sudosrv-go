@@ -588,11 +588,20 @@ does not wait for the answer, and by default it ignores log errors. The record
 follows `alert_priority`, so `none` there drops it.
 
 Inside a session, the event log gets a sub-command's accept or reject, an alert
-or the exit only once the session has stored it. A message that cannot be stored
-leaves the same kind of alert instead, with the session's log ID, so the event
-log never claims a record the server does not hold. The reason says what was
-lost, such as `exit status 1 not stored`, and why. An exit is reported this way
-even with `log_exit: false`.
+or the exit only once the session has stored it, so it never claims a record the
+server does not hold. What cannot be stored leaves an `alert` with the session's
+log ID and the cause instead:
+
+- A sub-command's reject, an alert or the exit: the reason starts `session
+  refused by log server: ` and says what was lost, such as `exit status 1 not
+  stored`. An exit is reported this way even with `log_exit: false`. A
+  sub-command's accept is reported as a refused command, as above.
+- Terminal I/O, a window size or a suspend: one alert per session, whose reason
+  starts `session record incomplete: `. The transcript stops there.
+
+In local mode, a session whose exit was stored but whose `timing` file could not
+then be made read-only gets both its `exit` record and an alert whose reason
+starts `session record not sealed: `. The client still gets an error.
 
 ### Messages the server refuses
 
@@ -764,7 +773,9 @@ writable and `log.json` has no `exit_value`, so it can be restarted once the
 cause is fixed (compressed sessions cannot be restarted). The one exception is
 a failure to make `timing` read-only: by then the whole session, exit included,
 is on disk, so it counts as complete and a restart is refused, although
-`timing` is still writable.
+`timing` is still writable. The event log says so (see
+[Commands the server does not record](#commands-the-server-does-not-record)
+for the alerts).
 
 ### One Writer per Session, and Restarts
 

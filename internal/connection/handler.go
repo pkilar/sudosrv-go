@@ -55,6 +55,9 @@ type Handler struct {
 	// finished is set once a reject or alert that opened no session has been
 	// stored: C's FINISHED state, in which every further message is refused.
 	finished bool
+	// reportedIncomplete is set once the event log has been told that the
+	// session's transcript could not be stored.
+	reportedIncomplete bool
 	// finishedLinger is how long a finished connection is still read, so that
 	// such a message gets its error. Replaced in tests.
 	finishedLinger time.Duration
@@ -728,7 +731,8 @@ func (h *Handler) emitEvent(t eventlog.EventType, info *eventInfo, reason string
 
 // storeInSession hands a message to the running session and only then writes
 // what it reports to the event log, which must not claim a record that is not
-// on disk. A message that could not be stored leaves an alert instead.
+// on disk. A message that could not be stored leaves an alert instead, and one
+// that was stored without the session being sealed leaves both.
 func (h *Handler) storeInSession(clientMsg *pb.ClientMessage) (*pb.ServerMessage, error) {
 	returned := false
 	defer func() {
@@ -745,6 +749,10 @@ func (h *Handler) storeInSession(clientMsg *pb.ClientMessage) (*pb.ServerMessage
 	resp, err := h.session.HandleClientMessage(clientMsg)
 	returned = true
 	switch {
+	case errors.Is(err, storage.ErrNotSealed):
+		// The message is stored, so the event log gets it as usual.
+		h.emitSessionEvent(clientMsg)
+		h.recordUnsealed(err.Error())
 	case err != nil:
 		h.recordUnstored(clientMsg, err.Error())
 	case resp.GetError() != "":
