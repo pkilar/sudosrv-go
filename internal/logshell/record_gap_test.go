@@ -389,14 +389,10 @@ func TestServerStoresTheGapMarker(t *testing.T) {
 	if left, _ := filepath.Glob(filepath.Join(cfg.Server.JournalDirectory, "*")); len(left) != 0 {
 		t.Fatalf("not delivered: %q", left)
 	}
-	// The client can have its final commit point, and drop the journal, before
-	// the server has written what came after the last buffer.
-	deadline := time.Now().Add(10 * time.Second)
-	for storedContaining(t, logDir, "this record is incomplete") == "" {
-		if time.Now().After(deadline) {
-			t.Fatal("the server stored no marker of the gap")
-		}
-		time.Sleep(10 * time.Millisecond)
+	// No waiting: the journal goes only once the server has closed the
+	// connection, and it closes after storing all that it was sent.
+	if got := storedContaining(t, logDir, "this record is incomplete"); got == "" {
+		t.Error("the server stored no marker of the gap")
 	}
 }
 
