@@ -10,8 +10,6 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
-	"os"
-	"os/signal"
 	"runtime/debug"
 	"sudosrv/internal/api"
 	"sudosrv/internal/config"
@@ -22,7 +20,6 @@ import (
 	"sudosrv/internal/sessions"
 	"sync"
 	"sync/atomic"
-	"syscall"
 	"time"
 )
 
@@ -31,7 +28,9 @@ type Server struct {
 	config     atomic.Pointer[config.Config]
 	configPath string
 	logLevel   *slog.LevelVar
-	waitGroup  sync.WaitGroup
+	// logLevelPinned keeps reload away from logLevel; see PinLogLevel.
+	logLevelPinned bool
+	waitGroup      sync.WaitGroup
 	// listeners is owned by Start and by reload. Both run before or inside
 	// Wait's signal loop, never concurrently, and accept loops hold their own
 	// net.Listener rather than reading this slice.
@@ -70,6 +69,13 @@ func NewServer(cfg *config.Config, configPath string, logLevel *slog.LevelVar) (
 		s.connSem = make(chan struct{}, maxConns)
 	}
 	return s, nil
+}
+
+// PinLogLevel makes the current log level outlast reloads. It is for a level
+// given on the command line, which overrides the configured one for as long as
+// the process runs. Call it before Wait.
+func (s *Server) PinLogLevel() {
+	s.logLevelPinned = true
 }
 
 // listenTCP binds a protocol listener whose accepted connections carry
@@ -372,34 +378,6 @@ func recoverConnection(conn net.Conn) {
 	}
 }
 
-// Wait blocks until the server is shut down.
-// SIGHUP triggers a config reload; SIGINT/SIGTERM trigger graceful shutdown.
-//
-// shutdownTimeout caps the time spent waiting for goroutines after shutdown is
-// signalled. A wedged handler (slow client, stuck syscall) cannot then block
-// the process from exiting; the timeout fires and we return with a warning so
-// the surrounding process supervisor can take over. Zero disables the cap and
-// blocks indefinitely.
-func (s *Server) Wait(shutdownTimeout time.Duration) {
-	sigChan := make(chan os.Signal, 1)
-	signal.Notify(sigChan, syscall.SIGINT, syscall.SIGTERM, syscall.SIGHUP)
-	defer signal.Stop(sigChan)
-
-	for sig := range sigChan {
-		if sig == syscall.SIGHUP {
-			slog.Info("SIGHUP received, reloading configuration...")
-			s.reload()
-			continue
-		}
-
-		// SIGINT or SIGTERM — initiate graceful shutdown
-		slog.Info("Shutdown signal received, closing listeners...", "signal", sig)
-		break
-	}
-
-	s.gracefulShutdown(shutdownTimeout)
-}
-
 // gracefulShutdown stops the server. The order matters: nothing new is taken
 // on, then what is running is told to stop and waited for, and only then is the
 // event log closed, because a connection records events until it is finished.
@@ -615,7 +593,12 @@ func (s *Server) commitReload(cfg *config.Config, plan *reloadPlan) {
 	// New connections use the new config from here on.
 	s.config.Store(cfg)
 
-	if s.logLevel != nil && s.logLevel.Level() != plan.logLevel {
+	switch {
+	case s.logLevel == nil || s.logLevel.Level() == plan.logLevel:
+	case s.logLevelPinned:
+		slog.Info("Config reload: the log level given on the command line stays in force",
+			"log_level", s.logLevel.Level().String(), "configured", plan.logLevel.String())
+	default:
 		oldLevel := s.logLevel.Level()
 		s.logLevel.Set(plan.logLevel)
 		slog.Info("Config reload: log level changed", "old", oldLevel.String(), "new", plan.logLevel.String())

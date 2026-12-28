@@ -117,6 +117,14 @@ func parseCommandLineFlags() *CommandLineFlags {
 
 // runApplication contains the main application logic with proper error handling
 func runApplication(flags *CommandLineFlags) error {
+	// Catch SIGHUP before anything else: its default action would kill a
+	// daemon that is still starting. A reload asked for now runs once startup
+	// is complete. The report-only modes are left to the default.
+	signals := server.NewSignals()
+	if !*flags.Validate && !*flags.DryRun {
+		signals.CatchReload()
+	}
+
 	// Load and validate configuration
 	cfg, err := loadAndValidateConfig(*flags.ConfigFile)
 	if err != nil {
@@ -161,7 +169,7 @@ func runApplication(flags *CommandLineFlags) error {
 	}
 
 	// Create and start the server with proper lifecycle management
-	return runServerWithGracefulShutdown(cfg, *flags.ConfigFile, logLevel)
+	return runServerWithGracefulShutdown(cfg, flags, logLevel, signals)
 }
 
 // loadAndValidateConfig loads configuration with enhanced error handling
@@ -268,12 +276,19 @@ func initializeRelayMode(cfg *config.Config) error {
 }
 
 // runServerWithGracefulShutdown manages server lifecycle with proper shutdown handling
-func runServerWithGracefulShutdown(cfg *config.Config, configPath string, logLevel *slog.LevelVar) error {
+func runServerWithGracefulShutdown(cfg *config.Config, flags *CommandLineFlags, logLevel *slog.LevelVar, signals *server.Signals) error {
 	// Create server instance
-	srv, err := server.NewServer(cfg, configPath, logLevel)
+	srv, err := server.NewServer(cfg, *flags.ConfigFile, logLevel)
 	if err != nil {
 		return &serverError{err: fmt.Errorf("failed to create server: %w", err)}
 	}
+	if *flags.LogLevel != "" {
+		srv.PinLogLevel()
+	}
+
+	// From the first listener on, a termination signal has to shut down
+	// cleanly. One that arrives during Start is acted on by Wait.
+	signals.CatchStop()
 
 	// Start server
 	if err := srv.Start(); err != nil {
@@ -285,7 +300,7 @@ func runServerWithGracefulShutdown(cfg *config.Config, configPath string, logLev
 	// Wait for shutdown signal and handle graceful shutdown.
 	// shutdownTimeout bounds how long we wait for goroutines after SIGTERM/SIGINT
 	// before logging and returning so the process can actually exit.
-	srv.Wait(shutdownTimeout)
+	srv.Wait(signals, shutdownTimeout)
 
 	slog.Info("Server shutdown completed")
 	return nil

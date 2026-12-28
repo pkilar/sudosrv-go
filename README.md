@@ -68,7 +68,8 @@ make run CONFIG=/etc/sudosrv/config.yaml
 
 ```
 -config=<path>       Path to configuration file (default: config.yaml)
--log-level=<level>   Log level: debug, info, warn, error
+-log-level=<level>   Log level: debug, info, warn, error (overrides the configured
+                     level, across reloads too)
 -version             Print version and exit
 -help                Print usage and exit
 -dry-run             Validate configuration and exit without starting
@@ -356,6 +357,9 @@ presenting any certificate and every flush would fail at the upstream handshake 
 local cache grew.
 
 ### Reloading the configuration (SIGHUP)
+
+A SIGHUP that arrives while the daemon is still starting is acted on once it has started.
+A level given with `-log-level` is not replaced by the configured one.
 
 Every SIGHUP reads the configuration file again and, when a TLS listener is configured,
 the TLS certificate, key and CA bundle as well, whether or not their paths changed. So

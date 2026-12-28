@@ -243,7 +243,7 @@ later change in this series closes the rest, or the row says what remains.
 | SRV-3 | E | A reload that fails late is partly applied: TLS parameters and log level are already swapped, so `tls_check_peer` can be off while the log says the previous configuration was kept | A7 | Medium | Fixed | `server.go:402-461` |
 | SRV-4 | D | The accept loop of a listener removed by reload spins forever on `net.ErrClosed` (about 864,000 error lines a day) | A7 | Medium | Fixed | `server.go:241-258` |
 | SRV-5 | E | `tls_check_peer` with no CA bundle accepts any publicly issued client certificate; the cipher allow-list admits CBC-SHA1 suites | A1 | Low | Partly fixed | `internal/server/capool.go:29-31`; `config.go:53-84` |
-| SRV-6 | D | A signal channel of capacity 1 can drop SIGTERM behind a queued SIGHUP; SIGHUP before `Start()` finishes kills the process | A7 | Low | Open · reasoned | `server.go:311-312` |
+| SRV-6 | D | A signal channel of capacity 1 can drop SIGTERM behind a queued SIGHUP; SIGHUP before `Start()` finishes kills the process | A7 | Low | Partly fixed | `server.go:311-312` |
 
 ### Configuration (CFG) and management API (API)
 

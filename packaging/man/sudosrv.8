@@ -43,7 +43,7 @@ Operational log level for the daemon's own logging:
 .BR debug ", " info ", " warn ", or " error .
 Overrides
 .I server.server_operational_log_level
-in the configuration file. This is the daemon's diagnostic log, distinct from
+in the configuration file, at startup and across reloads. This is the daemon's diagnostic log, distinct from
 the sudo event log and from the session transcripts.
 .TP
 .B \-validate
@@ -71,6 +71,8 @@ renewed in place need no signal at all; the key pair is re-read per handshake.
 Sent by
 .B systemctl reload sudosrv
 and by the shipped logrotate stanza.
+One that arrives while the daemon is still starting is acted on once it has
+started.
 .TP
 .BR SIGINT ", " SIGTERM
 Shut down gracefully: stop accepting new connections, let sessions in flight
