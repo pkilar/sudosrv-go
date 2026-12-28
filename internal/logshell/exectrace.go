@@ -67,8 +67,13 @@ const (
 	ptraceEventStop = 128
 )
 
-// attachRounds bounds the looks for processes started by one that was let go.
-const attachRounds = 5
+// The looks for processes started by one that was let go end after quietLooks
+// in a row show nothing new, or once attachDeadline has passed: the traced
+// session stands still meanwhile.
+const (
+	quietLooks     = 2
+	attachDeadline = time.Second
+)
 
 // waitAll matches Wait4 against every child, threads included.
 const waitAll = 0x40000000 // __WALL
@@ -79,27 +84,31 @@ type ExecEvent struct {
 	Exe  string   // resolved binary, from /proc/<pid>/exe
 	Argv []string // from /proc/<pid>/cmdline
 
-	// Unfollowed is set when the tracer released the process before this
-	// exec, and says why. Nothing the program does afterwards is reported.
+	// Unfollowed is set when the tracer does not follow the process from here
+	// on, and says so. On the record written as a process is let go for a
+	// set-id program it names that program, which is not known to have run.
 	Unfollowed string
-	// Unprivileged is set when a setuid program was executed while traced,
-	// and so ran without its privilege, and says which privilege it lost.
+	// Unprivileged is set when a setuid program was executed without its
+	// privilege, and says which privilege it lost and why.
 	Unprivileged string
-	// Failed is set when the tracer released the process for this exec and the
-	// exec failed, so the process is traced again, and says what it was.
+	// Failed is set when the exec a process was let go for is seen to have
+	// failed and the process is traced again, and says what it was.
 	Failed string
 	// Cut is set when Argv does not hold the whole argument vector, and says
 	// what is missing.
 	Cut string
-	// Instead is set when this runs where a released process was to execute a
-	// privileged program, which it names.
+	// Instead is set when a process let go for a privileged program, which it
+	// names, is seen running another one without any new privilege.
 	Instead string
-	// Unsure is set when the program named was never seen to run, only its
-	// path, which could be changed.
+	// Unsure is set when only the path of a program was read, and that could
+	// be changed.
 	Unsure string
 	// Missed is set when commands may have been run without being logged, and
 	// says which.
 	Missed string
+	// Summary is set on the last record of a session in which anything was
+	// let go, which holds nothing else.
+	Summary string
 }
 
 func ptraceRaw(req, pid int, addr, data uintptr) error {
@@ -155,7 +164,9 @@ func (t *tracedChild) Wait() Outcome { return <-t.outcome }
 // operations to come from the thread that attached, and a Go goroutine migrates
 // between threads freely, so without LockOSThread the loop fails with ESRCH the
 // first time the scheduler moves it.
-func startTraced(cmd *exec.Cmd, onExec func(ExecEvent), hooks ...childStartHooks) (*tracedChild, error) {
+//
+// setid is command_log_setid: with SetIDDeny nothing is ever let go.
+func startTraced(cmd *exec.Cmd, setid string, onExec func(ExecEvent), hooks ...childStartHooks) (*tracedChild, error) {
 	started := make(chan error, 1)
 	tc := &tracedChild{outcome: make(chan Outcome, 1)}
 
@@ -205,7 +216,7 @@ func startTraced(cmd *exec.Cmd, onExec func(ExecEvent), hooks ...childStartHooks
 		}
 		started <- nil
 
-		tc.outcome <- traceLoop(pid, onExec, func() {
+		tc.outcome <- traceLoop(pid, setid == SetIDDeny, onExec, func() {
 			for _, hook := range hooks {
 				if hook.exiting != nil {
 					hook.exiting(cmd)
@@ -267,12 +278,15 @@ func upgradeToSeize(pid int) error {
 }
 
 // traceLoop is the tracer. It returns once the top-level process has exited.
-func traceLoop(top int, onExec func(ExecEvent), beforeExit ...func()) Outcome {
+// With deny set it lets go of nothing.
+func traceLoop(top int, deny bool, onExec func(ExecEvent), beforeExit ...func()) Outcome {
 	tracked := map[int]bool{top: true}
 	var outcome Outcome
 	// A privileged tracer does not cost a setuid program anything, so it has
-	// no reason to stop at system calls.
-	release := os.Geteuid() != 0
+	// no reason to stop at system calls, and nor has one that lets go of
+	// nothing.
+	unprivileged := os.Geteuid() != 0
+	release := unprivileged && !deny
 	// free holds the processes resumed to their next event rather than their
 	// next system call. A process not listed is stopped at system calls.
 	free := map[int]bool{}
@@ -289,57 +303,95 @@ func traceLoop(top int, onExec func(ExecEvent), beforeExit ...func()) Outcome {
 	// been seized again and still wait for a SIGCONT.
 	released := map[int]*releasedExec{}
 	retaken := map[int]bool{}
+	// suspended holds, for a process started by vfork, the thread that waits
+	// for it.
+	suspended := map[int]int{}
 	// lost holds the processes recorded as impossible to trace.
 	lost := map[int]bool{}
+	// letGo counts the processes let go of, and back those traced again.
+	var letGo, back int
+	defer func() {
+		if letGo > 0 {
+			onExec(ExecEvent{Summary: fmt.Sprintf("processes let go for a set-id program: %d, "+
+				"of which traced again: %d. Commands may be missing from this log", letGo, back)})
+		}
+	}()
+	// take attaches to the threads of a process that nobody traces.
+	take := func(pid int, exe string) (seized bool) {
+		tasks, err := os.ReadDir("/proc/" + strconv.Itoa(pid) + "/task")
+		if err != nil {
+			return false // gone
+		}
+		for _, task := range tasks {
+			tid, err := strconv.Atoi(task.Name())
+			if err != nil || reseize(tid) != nil {
+				continue
+			}
+			seized = true
+			tracked[tid] = true
+			free[tid] = exe != "" && !isLauncher(exe)
+			_ = ptraceRaw(ptraceInterrupt, tid, 0, 0)
+		}
+		return seized
+	}
 	// attach takes up the processes a released one started, which were never
-	// traced. Each is recorded as it is found.
+	// traced. Each is recorded as it is found. It looks again for as long as a
+	// look shows something new, since a process found, or one already over,
+	// can have started another.
 	attach := func(r *releasedExec) {
-		// Until a look finds nothing new: one found can start another before
-		// it is attached to.
-		for range attachRounds {
-			attached := 0
-			for _, pid := range r.untraced(released) {
-				tasks, err := os.ReadDir("/proc/" + strconv.Itoa(pid) + "/task")
-				if err != nil {
-					continue // gone
-				}
+		ended := map[int]bool{}
+		deadline := time.Now().Add(attachDeadline)
+		for quiet := 0; quiet < quietLooks; {
+			found, over := r.untraced(released)
+			news := false
+			for _, pid := range found {
 				ev := readExecEvent(pid)
 				ev.Missed = foundUntraced
-				seized := false
-				for _, task := range tasks {
-					tid, err := strconv.Atoi(task.Name())
-					if err != nil || reseize(tid) != nil {
-						continue
-					}
-					seized = true
-					tracked[tid] = true
-					delete(free, tid)
-					if ev.Exe != "" && !isLauncher(ev.Exe) {
-						free[tid] = true
-					}
-					_ = ptraceRaw(ptraceInterrupt, tid, 0, 0)
-				}
-				switch {
-				case seized:
-					attached++
+				if take(pid, ev.Exe) {
+					news = true
 					onExec(ev)
+					continue
+				}
+				switch state := procStatus(pid, "State"); {
+				case state == "" || strings.HasPrefix(state, "Z"):
+					over = append(over, pid)
 				case !lost[pid] && ownCredentials(pid):
 					lost[pid] = true
 					ev.Missed = cannotBeTraced
 					onExec(ev)
 				}
 			}
-			if attached == 0 {
-				return
+			for _, pid := range over {
+				news = news || !ended[pid]
+				ended[pid] = true
 			}
+			if !news {
+				quiet++
+			} else if quiet = 0; time.Now().After(deadline) {
+				onExec(ExecEvent{PID: r.pid, Missed: stillUnfollowed})
+				break
+			}
+			time.Sleep(releasePollInterval)
+		}
+		if len(ended) > 0 {
+			onExec(ExecEvent{PID: r.pid, Missed: endedUntraced})
 		}
 	}
 	// report records what became of a release, and attaches again where no
 	// privileged program runs. It reports whether the process is traced again.
+	// Where a privileged one runs, or nothing shows what does, there is nothing
+	// to add to the record written when the process was let go.
 	report := func(r *releasedExec, result execResult) (traced bool) {
+		// Another thread's exec ended the one that was let go, or it returned.
+		// The process has been followed by its other threads all along.
+		if result == execEnded {
+			back++
+			r.resume()
+			attach(r)
+			return true
+		}
 		if result != execFailed && result != execOther {
 			r.resume()
-			onExec(r.event(result, r.pid == top))
 			// What was not seen may have started processes and gone.
 			if result == execUnknown && r.pid != top {
 				attach(r)
@@ -349,7 +401,7 @@ func traceLoop(top int, onExec func(ExecEvent), beforeExit ...func()) Outcome {
 		// Read before seizing, which changes it.
 		stopped := r.held && strings.HasPrefix(procStatus(r.tid, "State"), "T")
 		whole := r.heldThrough()
-		ev := r.event(result, r.pid == top)
+		ev := r.failed()
 		if result == execOther {
 			ev = r.instead()
 		}
@@ -357,11 +409,37 @@ func traceLoop(top int, onExec func(ExecEvent), beforeExit ...func()) Outcome {
 			ev.Missed = missedBeforeReattach
 		}
 		if err := reseize(r.tid); err != nil {
+			// One that has ended since is not there to be traced, and nothing
+			// is left to say of it.
+			if state := procStatus(r.tid, "State"); state == "" || strings.HasPrefix(state, "Z") {
+				r.resume()
+				if result == execOther {
+					onExec(ev)
+				}
+				// Another thread's exec can have ended this one since it was
+				// looked at.
+				if tracedThreadOf(r.pid) {
+					back++
+					attach(r)
+					return true
+				}
+				return false
+			}
 			Alertf(syslogWarning, "command log: process %d was let go for a %s program, did not get its privilege and cannot be traced again: %v",
 				r.pid, r.privilege, err)
 			r.resume()
-			onExec(r.event(execUnknown, r.pid == top))
+			// What it was seen to run is still worth its line.
+			if result == execOther {
+				onExec(ev)
+			}
+			onExec(r.untraceable())
 			return false
+		}
+		back++
+		if r.held && !stopped {
+			// Its stop may still be on the way, and would then be taken for one
+			// of the session's and left in force. SIGCONT discards it.
+			r.resume()
 		}
 		tracked[r.tid] = true
 		delete(free, r.tid)
@@ -387,7 +465,7 @@ func traceLoop(top int, onExec func(ExecEvent), beforeExit ...func()) Outcome {
 		}
 		for pid, r := range released {
 			delete(released, pid)
-			onExec(r.abandoned(pid == top))
+			onExec(r.abandoned())
 		}
 	}
 
@@ -451,12 +529,21 @@ func traceLoop(top int, onExec func(ExecEvent), beforeExit ...func()) Outcome {
 		sig := ws.StopSignal()
 		switch event := int(ws) >> 16; event {
 		case ptraceEventExec:
+			// An exec by a traced thread ends the other threads of its process,
+			// a released one among them.
+			if r := released[pid]; r != nil {
+				delete(released, pid)
+				back++
+				attach(r)
+			}
 			ev := readExecEvent(pid)
-			if release {
+			if unprivileged {
 				// Too late to release this one: either the process was not
 				// stopped before the exec, or the program is not one that is
-				// let go for.
-				ev.Unprivileged, _ = grantedBy("/proc/" + strconv.Itoa(pid) + "/exe")
+				// let go for, or nothing is.
+				if privilege, _ := grantedBy("/proc/" + strconv.Itoa(pid) + "/exe"); privilege != "" {
+					ev.Unprivileged = privilege + " program: executed while traced"
+				}
 			}
 			free[pid] = !isLauncher(ev.Exe)
 			onExec(ev)
@@ -467,6 +554,9 @@ func traceLoop(top int, onExec func(ExecEvent), beforeExit ...func()) Outcome {
 			// its initial stop has been consumed by this loop.
 			if child, err := syscall.PtraceGetEventMsg(pid); err == nil {
 				tracked[int(child)] = true
+				if event == ptraceEventVfork {
+					suspended[int(child)] = pid
+				}
 				// A thread runs the same program as its creator. A new
 				// process is stopped at system calls until it execs.
 				if event == ptraceEventClone && free[pid] && processID(pid) == processID(int(child)) {
@@ -478,6 +568,11 @@ func traceLoop(top int, onExec func(ExecEvent), beforeExit ...func()) Outcome {
 			resume(pid, 0)
 
 		case ptraceEventVforkDone:
+			for child, parent := range suspended {
+				if parent == pid {
+					delete(suspended, child)
+				}
+			}
 			resume(pid, 0)
 
 		case ptraceEventExit:
@@ -515,18 +610,30 @@ func traceLoop(top int, onExec func(ExecEvent), beforeExit ...func()) Outcome {
 
 		default:
 			if sig == syscall.SIGTRAP|0x80 {
-				r, err := releaseSetuidExec(pid, top)
+				r, err := privilegedExec(pid, suspended[pid])
 				if errors.Is(err, syscall.EIO) || errors.Is(err, syscall.EINVAL) {
 					// The kernel cannot say which system call this is.
 					release = false
 					Alertf(syslogWarning, "command log: this kernel cannot stop before a setuid program, "+
 						"which will run without its privilege: %v", err)
 				}
-				if r != nil {
-					delete(tracked, pid)
-					delete(free, pid)
-					released[r.pid] = r
-					continue
+				switch {
+				case r == nil:
+				case released[r.pid] != nil:
+					// One thread of a process is let go at a time: what became
+					// of its exec could not be told from another's.
+					onExec(r.kept())
+				default:
+					// Written first, so that it is there whatever happens to
+					// logsh once the process is let go.
+					onExec(r.letGo(r.pid == top))
+					if r.release(r.pid == top) {
+						letGo++
+						delete(tracked, pid)
+						delete(free, pid)
+						released[r.pid] = r
+						continue
+					}
 				}
 				resume(pid, 0)
 				continue

@@ -32,6 +32,9 @@ import (
 // nohup afterwards. Any other program that replaces itself with a setuid one is
 // not caught, and that one runs without its privilege.
 //
+// With command_log_setid: deny none of this is done: nothing is let go, and the
+// program runs without its privilege.
+//
 // Deciding later is not possible. The stops that show what an exec actually runs
 // come after the kernel has withheld the privilege, so the tracer has to decide
 // from the path, before. It resolves it as the process will (see resolveAs),

@@ -237,12 +237,11 @@ nested_sessions: record
 # commands run from scripts, from subshells and from inside editors, at these
 # costs:
 #
-#   * sudo, su and other setuid programs that root installed are released from
-#     the tracer as they start, so that they keep working. What they run is not
-#     logged. A set-id program owned by another account (at on Debian) is not
-#     released and runs WITHOUT its privilege.
-#   * For users other than root, shells are stopped at every system call to do
-#     that: shell loops that read line by line get much slower.
+#   * sudo, su and other set-id programs cannot keep their privilege while
+#     traced: see command_log_setid below. A set-id program owned by another
+#     account (at on Debian) runs WITHOUT its privilege whatever that says.
+#   * For users other than root, with command_log_setid: release, shells are
+#     stopped at every system call: loops that read line by line get much slower.
 #   * strace and gdb DO NOT WORK inside a recorded session. A process can have
 #     only one tracer. For an admin shell that is a genuine loss.
 #   * Every exec stops the process briefly. Unmeasurable interactively;
@@ -262,6 +261,18 @@ command_log:
   # setting logsh has no influence over can veto ptrace, and locking every
   # account out of a host over an audit add-on is a poor trade.
   required: false
+
+# What the command log does about set-id programs (sudo, su, passwd, ...). It
+# has no effect while command_log is off, or for an account that is root.
+#
+#   release  (default) The tracer lets go of a process just before it executes
+#            one, so that it works. What it and its children run is NOT in the
+#            command log; the log says where it let go, not that the program ran.
+#   deny     The tracer never lets go. Set-id programs run WITHOUT privilege, so
+#            sudo, su, passwd and the like FAIL for recorded users, and each has
+#            its record. Set command_log.required: true with it, or a session in
+#            which tracing cannot start has no log and working set-id programs.
+command_log_setid: release
 
 # Refuse a session that cannot be recorded.
 #

@@ -119,6 +119,21 @@ type Config struct {
 	// journalled, or not recorded at all.
 	CommandLog CommandLogConfig `yaml:"command_log"`
 
+	// CommandLogSetID decides what the command log does about a set-user-ID,
+	// set-group-ID or file-capability program, which the kernel denies its
+	// privilege while an unprivileged tracer is attached: release (the default)
+	// or deny. It applies only where command_log is enabled, and not to an
+	// account that is root, which keeps the privilege under a tracer.
+	//
+	// release lets go of the process before it executes one, so sudo, su and
+	// passwd work, and the command log does not hold what runs from then on
+	// unless the program turns out not to have run.
+	//
+	// deny never lets go: the program runs without its privilege, so sudo, su,
+	// passwd and the like fail for recorded accounts, and nothing is run that
+	// the tracer was told to stop following.
+	CommandLogSetID string `yaml:"command_log_setid"`
+
 	// ForceCommand configures the sshd ForceCommand entry point: which shell an
 	// interactive root SSH session runs, and what a client's requested command
 	// is routed to. Only consulted when logsh is invoked as EntryName.
@@ -268,8 +283,9 @@ func DefaultConfig() *Config {
 			MaxLen:         DefaultCommandLogMaxLen,
 			Required:       false,
 		},
-		NestedSessions: NestedModeRecord,
-		FailClosed:     true,
+		CommandLogSetID: SetIDRelease,
+		NestedSessions:  NestedModeRecord,
+		FailClosed:      true,
 		// ForceCommand is deliberately zero: no shell override (so the account's
 		// own passwd shell is used) and no routes (so every command reaches the
 		// default route). That is the correct posture for a host that has not
@@ -705,6 +721,11 @@ func (c *Config) Validate() error {
 	default:
 		return fmt.Errorf("nested_sessions: %q is not one of %q, %q, %q",
 			c.NestedSessions, NestedModeRecord, NestedModeMetadata, NestedModeSkip)
+	}
+	switch c.CommandLogSetID {
+	case "", SetIDRelease, SetIDDeny:
+	default:
+		return fmt.Errorf("command_log_setid: %q is not one of %q, %q", c.CommandLogSetID, SetIDRelease, SetIDDeny)
 	}
 	if c.CommandLog.Enabled {
 		if _, err := eventlog.ParseFacility(c.CommandLog.SyslogFacility); err != nil {

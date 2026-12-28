@@ -61,11 +61,17 @@ func (r tracedRun) ran(arg string) bool {
 
 func runTraced(t *testing.T, cmd *exec.Cmd) tracedRun {
 	t.Helper()
+	return runTracedSetID(t, SetIDRelease, cmd)
+}
+
+// runTracedSetID is runTraced under a value of command_log_setid.
+func runTracedSetID(t *testing.T, setid string, cmd *exec.Cmd) tracedRun {
+	t.Helper()
 	var out bytes.Buffer
 	cmd.Stdout, cmd.Stderr = &out, &out
 	var mu sync.Mutex
 	var run tracedRun
-	child, err := startTraced(cmd, func(e ExecEvent) {
+	child, err := startTraced(cmd, setid, func(e ExecEvent) {
 		mu.Lock()
 		defer mu.Unlock()
 		run.events = append(run.events, e)

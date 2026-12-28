@@ -404,7 +404,7 @@ func startChild(build func() *exec.Cmd, cfg *Config, cmdLog *CommandLog, hooks .
 		if err := check(); err != nil {
 			return nil, err
 		}
-		tc, err := startTraced(cmd, cmdLog.Exec, childStartHooks{started: started, exiting: exiting})
+		tc, err := startTraced(cmd, cfg.CommandLogSetID, cmdLog.Exec, childStartHooks{started: started, exiting: exiting})
 		if err == nil {
 			return tc, nil
 		}

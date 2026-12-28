@@ -145,6 +145,36 @@ document, an empty file, or a
 that is absent or has no value makes it unusable, and sessions are then refused.
 To record nobody on purpose, write
 .BR "record_users: []" .
+.PP
+With
+.B command_log.enabled
+logsh traces the session with
+.BR ptrace (2)
+and writes a syslog record for each program executed. It is best effort, not a
+control. The kernel withholds the privilege of a set-id or file-capability
+program from a traced process, and the top-level setting
+.B command_log_setid
+chooses what gives way, for accounts other than root.
+With
+.BR release ,
+the default, the tracer lets go just before such a program is executed, so that
+.BR sudo (8)
+and
+.BR su (1)
+work. The record says that the process was let go, not that the program ran, and
+what that process and its children run from then on is not in the log unless a
+later record shows it. A session in which anything was let go ends with a
+summary record.
+With
+.B deny
+nothing is let go: such programs run without privilege, so
+.BR sudo (8),
+.BR su (1),
+.BR passwd (1)
+and the like fail for recorded users. Set
+.B command_log.required
+with it, or a session in which tracing cannot start runs with no command log and
+working set-id programs.
 .SH OPTIONS
 These are accepted only when the binary is invoked under its own name.
 .TP
@@ -168,6 +198,9 @@ is named too, when the file can be read (run as root).
 An account allowed to use
 .BR chsh (1)
 can go back to such a shell.
+With the command log on, says which
+.B command_log_setid
+is in force.
 .TP
 .B \-selftest
 Check that this host can actually run logsh: the configuration loads, the

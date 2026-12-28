@@ -390,6 +390,9 @@ func runValidate(path string) int {
 		rc = exitConfig
 	} else {
 		fmt.Printf("ok    content: %s parses and validates\n", path)
+		if notice := cfg.SetIDNotice(); notice != "" {
+			fmt.Printf("info  %s\n", notice)
+		}
 		for _, w := range append(cfg.Warnings(), cfg.ForcedCommandWarnings(sshdConfigPath, passwdPath)...) {
 			fmt.Fprintf(os.Stderr, "warn  %s\n", w)
 		}

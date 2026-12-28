@@ -217,7 +217,9 @@ func TestAProgramSwappedInForAPrivilegedOneIsRecorded(t *testing.T) {
 			if !run.ran("after-the-swap") {
 				t.Errorf("not traced again:%s", run.dump())
 			}
-			if len(run.failed()) != 0 || len(run.unfollowed()) != 0 {
+			// That su was let go for is all that is said of it.
+			if len(run.failed()) != 0 || len(run.unfollowed()) != 1 ||
+				!strings.Contains(run.unfollowed()[0].Unfollowed, "Whether that ran is not recorded") {
 				t.Errorf("said of su what did not happen:%s", run.dump())
 			}
 		})
@@ -253,7 +255,8 @@ func TestAProgramSwappedInForAPrivilegedOneIsRecorded(t *testing.T) {
 		t.Cleanup(func() { releaseDetached = prev })
 		run := swapped(t, payload, func(x string) string { return "set -m; " + x + " SWAPPED; /bin/sleep 2" })
 		got := run.unfollowed()
-		if len(got) != 1 || !strings.Contains(got[0].Unfollowed, "whether it ran is not known") {
+		if len(got) != 1 || !strings.Contains(got[0].Unfollowed, "Whether that ran is not recorded") ||
+			len(run.failed()) != 0 {
 			t.Errorf("records:%s", run.dump())
 		}
 	})
@@ -433,7 +436,7 @@ func TestASetIDFileTheUserMadeIsTraced(t *testing.T) {
 	if !run.ran("from-the-users-own") || len(run.unfollowed()) != 0 {
 		t.Errorf("let go:%s", run.dump())
 	}
-	if got := run.ranAs(own); len(got) != 1 || got[0].Unprivileged != "setgid" {
+	if got := run.ranAs(own); len(got) != 1 || !strings.HasPrefix(got[0].Unprivileged, "setgid program") {
 		t.Errorf("the record does not say the program got no privilege:%s", run.dump())
 	}
 }
@@ -445,7 +448,8 @@ func TestCommandLogSaysWhatMayBeMissing(t *testing.T) {
 	cl.Exec(ExecEvent{PID: 2, Argv: []string{"su"}, Failed: "setuid program", Missed: missedBeforeReattach})
 	got := cl.records()
 	for i, want := range []string{
-		"EXEC=not the setuid program /usr/bin/su that was asked for: this ran in its place ; MISSED=" + missedBeforeReattach + " ; CMD=x",
+		"EXEC=seen after letting go for the setuid program /usr/bin/su: this runs without its privilege, " +
+			"and whether that program ran before is not recorded ; MISSED=" + missedBeforeReattach + " ; CMD=x",
 		"tracing resumed ; MISSED=" + missedBeforeReattach + " ; CMD=su",
 	} {
 		if !strings.Contains(got[i], want) {

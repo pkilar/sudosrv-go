@@ -531,7 +531,8 @@ Known ways a command runs without a record:
 - a program started with `clone(CLONE_UNTRACED)` is never traced;
 - a job left in the background when the session's shell exits is released, and
   what it runs afterwards is not logged;
-- anything run by a setuid, setgid or file-capability program (see below);
+- under `command_log_setid: release`, what a setuid, setgid or
+  file-capability program and its children run (see below);
 - a path swapped between two system setuid programs while the tracer lets go:
   the record names the other one, and says that it may (see below);
 - what a shell runs at once after a failed `exec` of a setuid program, if it
@@ -541,16 +542,50 @@ Known ways a command runs without a record:
   `cron`, a `tmux` server started elsewhere) runs it outside the session;
 - killing `logsh`, which the session user is allowed to do, ends the tracing.
 
-**`sudo`, `su` and other setuid programs.** The kernel withholds their privilege
-from a traced process, so the tracer lets go just before one is executed. The
-record says so, and nothing the program or its children do is logged here:
+### Set-id programs: `command_log_setid`
+
+The kernel withholds the privilege of a setuid, setgid or file-capability
+program from a process that an unprivileged tracer is attached to. An
+unprivileged recorder can therefore keep `sudo` working or follow everything a
+session runs, not both. The top-level setting `command_log_setid` chooses:
+
+| value | set-id programs | command log |
+|---|---|---|
+| `release` (default) | work | has a gap from where one is executed |
+| `deny` | run **without** privilege: `sudo`, `su`, `passwd` and the like fail for recorded users | nothing is ever let go |
+
+```yaml
+command_log:
+  enabled: true
+  required: true
+command_log_setid: deny
+```
+
+`logsh -validate` prints which is in force when `command_log` is on. Under
+`deny` each such program has its record, with `PRIVILEGE=lost`. Set
+`command_log.required: true` with it: where tracing cannot start and the setting
+is false, the session runs with no command log and with its privileged programs
+working. Neither value changes anything for an account that is root, which
+keeps privilege under a tracer. `deny` does not make the command log a control:
+the other ways past it, listed above, remain.
+
+**What `release` records.** The tracer lets go just before a set-id program is
+executed, and writes a record saying that and no more:
 
 ```
-SESSION=<uuid> ; USER=alice ; UID=1000 ; PID=4712 ; EXE=/usr/bin/sudo ; FOLLOW=no, setuid program: run without the tracer, what it does is not logged ; CMD=sudo -i
+SESSION=<uuid> ; USER=alice ; UID=1000 ; PID=4712 ; FOLLOW=let go before an exec of the setuid program /usr/bin/sudo. Whether that ran is not recorded, and what this process and its children run from here on is not in this log unless a later line shows it ; CMD=sudo -i
 ```
 
-If it replaces the session's shell itself (`exec sudo -i`, or
-`ssh host sudo cmd`), the command log of that session ends with that record.
+It is not a record that `sudo` ran: the `exec` can still fail. If the process
+is the session's own shell (`exec sudo -i`, or `ssh host sudo cmd`), the record
+adds that the command log ends there. A session in which anything was let go
+ends with one `EVENT=summary` record: how many processes were let go, how many
+were traced again, and that commands may be missing.
+
+Only one thread of a process is let go at a time. A second thread that executes
+a set-id program meanwhile does so traced, without privilege, and the record has
+`PRIVILEGE=lost`.
+
 An argument list too long to record whole is cut at 1024 arguments and 32 KiB
 an argument: the record then has a `CUT=` field with the true count and length,
 and a `...[truncated` mark where something is missing.
@@ -563,26 +598,33 @@ mounted `nosuid`. A set-id file that a user made, with a subordinate group from
 system account (`at` on Debian is owned by `daemon`): **it does not get its
 privilege in a session with the command log.**
 
-**What the record of a released program is worth.** The tracer has to decide
-before the `exec`, from the path, and the program it lets go cannot be looked
-at afterwards. It resolves the path as the process will, `/proc/self` and
-symbolic links included. Nothing stops the path from being changed before the
-kernel reads it, and that needs no race: a filesystem the user serves (FUSE)
-can answer the tracer and the kernel differently, and a symbolic link can be
-swapped. Where someone other than root could have changed what the path leads
-to, or the process had other threads that could rewrite it, the record has an
-`UNSURE=` field: the program is named from the path alone, and what ran may be
-another. A program run by its own path in a system directory has none.
+The tracer has to decide before the `exec`, from the path, and resolves it as
+the process will, `/proc/self` and symbolic links included. Nothing stops the
+path from being changed before the kernel reads it, and that needs no race: a
+filesystem the user serves (FUSE) can answer the tracer and the kernel
+differently, and a symbolic link can be swapped. The record has an `UNSURE=`
+field where someone other than root could have changed what the path leads to,
+or where the memory holding the path could be rewritten by another thread or by
+a process sharing it. It is a warning, not a proof: a process of the same user
+that writes into another's memory is not detected.
 
-**When the program did not run after all.** An `exec` can fail after the tracer
-has let go, with an oversized environment for one, and bash with
-`shopt -s execfail` carries on. The tracer compares the program image before and
-after. If it is the same one, the record has `EXEC=failed`. If another program
-runs without any new privilege, the record names that one, with `EXEC=not the
-... that was asked for`. In both cases the tracer attaches again, logs a warning,
-and takes up the processes started meanwhile, each recorded with `MISSED=started
-while its parent was not traced`. The recorder adopts orphans
-(`PR_SET_CHILD_SUBREAPER`) so that one whose parent has gone can still be found.
+**What the tracer adds later, and only when it sees it.** It watches the
+process for the privilege that the file grants. A change of credentials of
+another kind, a new user namespace for one, does not count.
+
+- The process still runs the program it ran before: `EXEC=failed`, and it is
+  traced again.
+- It runs something without that privilege: the record names what it runs, with
+  `EXEC=seen after letting go for the ...`, and it is traced again. Whether the
+  program it was let go for ran before is not recorded.
+- It has the privilege, or it is gone, or its image cannot be read: nothing is
+  added.
+
+Taking a process back is best effort. The processes it started meanwhile are
+looked for, each recorded with `MISSED=started while its parent was not traced`;
+the recorder adopts orphans (`PR_SET_CHILD_SUBREAPER`) so that one whose parent
+has gone can still be found. Where one has already ended, or new ones keep
+appearing for a second, a record says so.
 
 Until the tracer has attached again the shell runs nothing: it is stopped as
 `execve` returns. That stop is not used on a process that is a job of a shell
@@ -590,20 +632,16 @@ with job control, which would see its job stop, and it does not hold against the
 user, whose other processes can send `SIGCONT`. **In both cases commands run
 right after a failed `exec` are not logged if they are over before the tracer
 looks**, and the record has `MISSED=what it ran before it was traced again may
-not be logged`. Processes still running are attached to and named, without what
-they ran before. A user who sends `SIGCONT` and `SIGSTOP` in step with a second
+not be logged`. A user who sends `SIGCONT` and `SIGSTOP` in step with a second
 failing `exec` may get past the check that sets the mark.
 
-Where the tracer cannot tell what happened, because the program was over before
-it looked, or cannot attach again, the record says that it is not known whether
-the program ran and that the command log of the process ends there.
-
-Log what `sudo` runs with `sudo`'s own logging. To do this the tracer stops
-shells, and every new process until it executes something, at each system call.
-One case is not caught: a program other than a shell or a wrapper such as
-`env`, `nohup` or `timeout` that replaces itself with a setuid program. That
-one runs **without** its privilege, and the record carries `PRIVILEGE=lost`.
-Root's sessions need none of this: privilege is not withheld from them.
+Log what `sudo` runs with `sudo`'s own logging. To let go in time the tracer
+stops shells, and every new process until it executes something, at each system
+call (under `deny` it does not). One case is not caught: a program other than a
+shell or a wrapper such as `env`, `nohup` or `timeout` that replaces itself with
+a setuid program. That one runs **without** its privilege, and the record
+carries `PRIVILEGE=lost`. Root's sessions need none of this: privilege is not
+withheld from them.
 
 It is implemented with **ptrace** over the session's process tree. That catches
 what no shell hook can — commands run from scripts, from subshells and from
@@ -614,7 +652,8 @@ inside editors — at these costs:
   most common reason to leave the command log off.
 - **Every exec stops the process briefly.** Invisible interactively; measurable
   in a build spawning 100k processes.
-- **For users other than root, shells are slower.** Starting processes costs
+- **For users other than root, shells are slower** under
+  `command_log_setid: release`. Starting processes costs
   about half as much again, and a shell loop that makes a system call per step
   (`while read line` from a pipe) can be many times slower. Other programs run
   at full speed.
