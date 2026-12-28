@@ -13,6 +13,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 	"time"
 
@@ -51,7 +52,9 @@ func TLSVersion(s string) (uint16, error) {
 }
 
 // CipherSuites resolves configured TLS 1.2 suite names to crypto/tls IDs. An
-// empty list returns nil, which leaves Go's default selection in force.
+// empty list returns every suite this server allows. It never returns nil for a
+// nil error: a tls.Config without a list gets Go's default selection, which
+// includes CBC suites.
 //
 // Unlike C, an unrecognized name is an ERROR rather than a warning-plus-
 // fallback. C warns and silently reverts to its default list when OpenSSL
@@ -60,21 +63,33 @@ func TLSVersion(s string) (uint16, error) {
 // config file and the change record both claim otherwise. Failing the load
 // makes the typo visible at the moment it is introduced.
 //
-// Insecure suites are not offered: only the forward-secret AEAD suites Go
-// reports in tls.CipherSuites() are selectable. tls.InsecureCipherSuites()
-// (CBC, RC4, 3DES, and the non-ECDHE RSA key exchanges) is deliberately not
-// consulted, so no configuration can talk this server down to them.
+// Only forward-secret AEAD suites are selectable. The CBC suites that
+// tls.CipherSuites() still reports are refused by name, and
+// tls.InsecureCipherSuites() (RC4, 3DES, the non-ECDHE RSA key exchanges) is
+// not consulted, so no configuration can talk this server down to any of them.
 func CipherSuites(names []string) ([]uint16, error) {
-	if len(names) == 0 {
-		return nil, nil
-	}
 	byName := make(map[string]uint16, len(tls.CipherSuites()))
+	var allowed []uint16
 	for _, cs := range tls.CipherSuites() {
+		if isCBCSuite(cs.Name) {
+			continue
+		}
 		byName[cs.Name] = cs.ID
+		if slices.Contains(cs.SupportedVersions, tls.VersionTLS12) {
+			allowed = append(allowed, cs.ID)
+		}
+	}
+	if len(names) == 0 {
+		return allowed, nil
 	}
 	suites := make([]uint16, 0, len(names))
 	for _, n := range names {
-		id, ok := byName[strings.ToUpper(strings.TrimSpace(n))]
+		name := strings.ToUpper(strings.TrimSpace(n))
+		id, ok := byName[name]
+		if !ok && isCBCSuite(name) {
+			return nil, fmt.Errorf("TLS 1.2 cipher suite %q uses CBC mode, which is no longer accepted: "+
+				"remove it and keep only GCM or CHACHA20_POLY1305 suites, or remove the setting", n)
+		}
 		if !ok {
 			return nil, fmt.Errorf("unknown or insecure TLS 1.2 cipher suite %q; "+
 				"use an IANA name from crypto/tls (for example TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256)", n)
@@ -84,10 +99,9 @@ func CipherSuites(names []string) ([]uint16, error) {
 	return suites, nil
 }
 
-// TLSCiphersKey renders the configured suite list as a single comparable
-// string, so reload can detect a change with ==.
-func (c *ServerConfig) TLSCiphersKey() string {
-	return strings.Join(c.TLSCiphersV12, ",")
+// isCBCSuite reports whether an IANA suite name is a CBC-mode suite.
+func isCBCSuite(name string) bool {
+	return strings.Contains(name, "_CBC_")
 }
 
 // Config holds the application's configuration.
@@ -148,11 +162,18 @@ type ServerConfig struct {
 	TLSKeyFile       string `yaml:"tls_key_file"`
 	TLSMinVersion    string `yaml:"tls_min_version"` // "1.2" or "1.3" (default "1.3") for the protocol TLS listener
 	// TLSCheckPeer requires every TLS client to present a certificate that
-	// verifies against TLSCACertFile (or the system trust store). Default false,
+	// verifies against TLSCACertFile, or against the system trust store when
+	// TLSCheckPeerSystemRoots says that is intended. Default false,
 	// matching C's tls_checkpeer (logsrvd/logsrvd_conf.c:1688) -- turning it on
 	// by default would reject every existing client at the handshake.
 	// Conformance: docs/logsrvd-reference/ TLS-015, CONF-035.
 	TLSCheckPeer bool `yaml:"tls_check_peer"`
+	// TLSCheckPeerSystemRoots lets TLSCheckPeer run without TLSCACertFile: a
+	// client certificate issued by any CA in the system trust store is then
+	// accepted, which includes any publicly issued one. Without it that
+	// combination is a configuration error. C uses the system store silently.
+	// It has no effect when TLSCACertFile is set. Default false.
+	TLSCheckPeerSystemRoots bool `yaml:"tls_check_peer_system_roots"`
 	// TLSCheckSubmitHost refuses an accept whose submithost is not a DNS name
 	// or IP address of the client's verified certificate. It needs
 	// TLSCheckPeer. C has no equivalent. Default false: sudo sends the short
@@ -162,14 +183,15 @@ type ServerConfig struct {
 	// TLSCACertFile is the CA bundle used to verify client certificates when
 	// TLSCheckPeer is set, and the pool the relay uses to verify an upstream.
 	// Empty means the system trust store, matching C's fallback to
-	// SSL_CTX_set_default_verify_paths (logsrvd/tls_init.c:294-319).
+	// SSL_CTX_set_default_verify_paths (logsrvd/tls_init.c:294-319); for
+	// client certificates that also needs TLSCheckPeerSystemRoots.
 	// Conformance: docs/logsrvd-reference/ TLS-007, CONF-031.
 	TLSCACertFile string `yaml:"tls_cacert_file"`
 	// TLSCiphersV12 selects the TLS 1.2 cipher suites, by IANA name
-	// (TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256, ...). Empty means Go's default
-	// selection, which is already restricted to forward-secret AEAD suites and
-	// is ordered by the runtime using per-platform AES-NI detection -- a better
-	// default than a hand-written list, so prefer leaving this unset.
+	// (TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256, ...). Empty means every
+	// forward-secret AEAD suite Go has; CBC suites are refused. The runtime
+	// orders them using per-platform AES-NI detection -- a better default than a
+	// hand-written list, so prefer leaving this unset.
 	//
 	// It is deliberately NOT an OpenSSL cipher string: C takes "HIGH:!aNULL"
 	// and hands it to SSL_CTX_set_cipher_list (logsrvd/tls_init.c:117-181),
@@ -190,6 +212,10 @@ type ServerConfig struct {
 	// IdleTimeout, which is a different knob with the opposite default. 0
 	// disables it, matching C's "A value of 0 will disable the timeout";
 	// Validate refuses a negative value.
+	//
+	// It also bounds the time a new peer has to start a session: a connection
+	// that has sent no Accept, Reject or Restart this long after being
+	// accepted is closed, and 0 removes that bound too. C has no such limit.
 	ServerTimeout             time.Duration `yaml:"server_timeout"`
 	MaxConnections            int           `yaml:"max_connections"`              // 0 disables the cap
 	ServerOperationalLogLevel string        `yaml:"server_operational_log_level"` // e.g., "debug", "info", "warn", "error"
@@ -684,6 +710,15 @@ func Validate(cfg *Config) error {
 	if cfg.Server.TLSCheckSubmitHost && !cfg.Server.TLSCheckPeer {
 		return fmt.Errorf("server.tls_check_submithost requires tls_check_peer: " +
 			"without a verified client certificate every command would be refused")
+	}
+	// With no bundle the system trust store decides, and every certificate a
+	// public CA has issued to anyone verifies against it. C accepts that
+	// silently; here it has to be asked for.
+	// Conformance: docs/logsrvd-reference/ TLS-007, CONF-031.
+	if cfg.Server.TLSCheckPeer && cfg.Server.TLSCACertFile == "" && !cfg.Server.TLSCheckPeerSystemRoots {
+		return fmt.Errorf("server.tls_check_peer is set but server.tls_cacert_file is not, so any publicly " +
+			"issued certificate would be accepted: name the CA bundle that issues your client certificates, " +
+			"or set server.tls_check_peer_system_roots: true if the system trust store is really intended")
 	}
 	// The plaintext listener asks for no certificate at all, so next to
 	// tls_check_peer it is a way round it. From the network that is refused; on

@@ -102,7 +102,8 @@ server:
   # tls_cert_file: "/etc/sudosrv/server.crt"
   # tls_key_file: "/etc/sudosrv/server.key"
   # tls_check_peer: false         # require + verify client certificates (mutual TLS)
-  # tls_cacert_file: "/etc/sudosrv/ca.pem"# CA bundle for them; empty = system trust store
+  # tls_cacert_file: "/etc/sudosrv/ca.pem"# CA bundle for them; required with tls_check_peer
+  # tls_check_peer_system_roots: false # trust every system CA instead of a bundle
   # idle_timeout: 30m             # off by default; see note below
   # server_timeout: 30s           # write deadline, and time to the first Accept (default 30s)
   server_operational_log_level: "info"
@@ -264,8 +265,18 @@ Nor does a run outside the systemd unit's sandbox show what the sandbox makes re
 `tls_check_peer: true` makes a client certificate **mandatory** on the TLS listener: a
 peer that presents none is rejected during the handshake, not merely recorded as
 unverified. `tls_cacert_file` names the CA bundle those certificates are verified
-against; leaving it empty uses the platform trust store, which is almost never what you
-want here — name the CA that issues your sudo hosts' certificates.
+against: name the CA that issues your sudo hosts' certificates.
+
+**Upgrade note: the bundle is now required.** `tls_check_peer: true` without
+`tls_cacert_file` is a configuration error. It used to verify against the platform
+trust store, where any certificate a public CA has issued to anyone passes. If that is
+really what you want, say so with `tls_check_peer_system_roots: true`; the setting has
+no effect when a bundle is named. `sudo_logsrvd` uses the system store without being
+asked.
+
+**TLS 1.2 cipher suites.** Only forward-secret AEAD suites (GCM, CHACHA20-POLY1305) are
+negotiated, whether or not `tls_ciphers_v12` is set; a list that names a CBC suite is
+refused. This matters only with `tls_min_version: "1.2"`.
 
 It is **off by default**, matching `sudo_logsrvd`, whose `tls_checkpeer` also defaults to
 false. Turning it on rejects every client that is not already provisioned with a

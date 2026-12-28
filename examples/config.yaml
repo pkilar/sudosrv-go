@@ -19,8 +19,13 @@ server:
   # tls_check_submithost: false # true = refuse an accept whose submithost is not a
   #                             # DNS name or IP of that certificate (needs
   #                             # tls_check_peer; not for a server behind a relay)
-  # tls_cacert_file: "/etc/sudosrv/ca.pem"   # CA bundle for client certs; empty = system trust store
-  # tls_ciphers_v12:            # TLS 1.2 suites by IANA name; unset = Go's default
+  # tls_cacert_file: "/etc/sudosrv/ca.pem"   # CA bundle for client certs; required with
+  #                             # tls_check_peer unless the next line is set
+  # tls_check_peer_system_roots: false  # true = with no tls_cacert_file, accept a client
+  #                             # certificate from any CA in the system trust store,
+  #                             # which includes every publicly issued one
+  # tls_ciphers_v12:            # TLS 1.2 suites by IANA name; unset = every AEAD
+  #                             # suite Go has. CBC suites are refused.
   #   - "TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384"
   #   - "TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384"
   # NOTE: not an OpenSSL cipher string -- "HIGH:!aNULL" is not accepted. There is

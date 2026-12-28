@@ -165,8 +165,10 @@ func TestReload_RefusesCheckPeerWithExposedPlaintextListener(t *testing.T) {
 	before := srv.config.Load()
 
 	exposed := fmt.Sprintf("0.0.0.0:%d", freeTCPPort(t))
+	// The bundle is named so that only the listener can be what is refused.
 	writeListenerConfig(t, configPath, certPath, keyPath,
-		plaintextListenerLine(exposed)+tlsListenerLine+"  tls_check_peer: true\n")
+		plaintextListenerLine(exposed)+tlsListenerLine+
+			fmt.Sprintf("  tls_check_peer: true\n  tls_cacert_file: %q\n", certPath))
 	srv.reload()
 
 	if srv.config.Load() != before {
