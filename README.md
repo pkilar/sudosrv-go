@@ -703,7 +703,11 @@ first event, only ever appended to, and holds one JSON object per line. Every
 object has a `type` (`alert`, `sub_command_accept`, `sub_command_reject` or
 `restart`) and `received_at`, the server's clock in UTC; the other fields
 describe the event. An event that cannot be written fails the message, and a
-restart that cannot be recorded is refused.
+restart that cannot be recorded is refused. A restart cuts the transcript at the
+resume point but never this file: the `restart` line marks where the session was
+resumed, and records above it may describe what happened after the resume point.
+sudo's clients do not send them again (`sudo_sendlog` resends only the I/O log);
+a client that did would have them recorded twice.
 
 Anything that read the `alerts`, `sub_commands` or `restarts` keys of
 `log.json` has to read `events.jsonl` instead. Sessions recorded by earlier

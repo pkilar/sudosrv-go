@@ -49,6 +49,11 @@ func TestWriteFailureIsNeverAcknowledged(t *testing.T) {
 			}
 		}},
 		"compressed stream data": {compress: true, run: func(t *testing.T, s *Session) {
+			// The stream is made far larger than timing, so that the limit
+			// stops the stream write and nothing else.
+			noise := make([]byte, 32<<10)
+			_, _ = rand.Read(noise) // never fails
+			send(t, s, outputMsg(string(noise)))
 			defer limitFileSize(t, statFile(t, s.sessionDir, "ttyout").Size())()
 			resp, err := s.HandleClientMessage(outputMsg("more"))
 			if !errors.Is(err, syscall.EFBIG) || resp != nil {
