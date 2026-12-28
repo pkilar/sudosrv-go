@@ -15,7 +15,6 @@ import (
 	"path/filepath"
 	"regexp/syntax"
 	"strings"
-	"syscall"
 	"testing"
 	"testing/cryptotest"
 	"time"
@@ -256,7 +255,7 @@ func outsideVictim(t *testing.T, path, content string) (check func()) {
 	}
 }
 
-// Pins os.Root containment for every file a new session creates or opens.
+// Pins the refusal of symlinks for every file a new session creates or opens.
 // Without it a symlink planted in a predictable session directory lets the
 // daemon overwrite any file it can write. Both absolute and relative (../)
 // escapes are tried.
@@ -286,7 +285,7 @@ func TestSessionFilesRefuseSymlinksLeavingSessionDir(t *testing.T) {
 					if err == nil {
 						_ = session.Close()
 					}
-					wantErrContaining(t, err, "path escapes from parent")
+					wantErrContaining(t, err, "not a regular file")
 					check()
 					return
 				}
@@ -319,15 +318,15 @@ func TestSessionFilesRefuseSymlinksLeavingSessionDir(t *testing.T) {
 					}
 					return
 				}
-				wantErrContaining(t, err, "path escapes from parent")
+				wantErrContaining(t, err, "not a regular file")
 			})
 		}
 	}
 }
 
 // Pins containment on the resume path, which is reachable by any client holding
-// a log_id. Each link leads to a plausible copy of the real file, so only the
-// escape itself can cause the refusal. (Stream files are covered by
+// a log_id. Each link leads to a plausible copy of the real file, so only its
+// being a link can cause the refusal. (Stream files are covered by
 // TestRestartSessionRefusesSymlinkedStream.)
 func TestRestartRefusesSymlinksLeavingSessionDir(t *testing.T) {
 	t.Parallel()
@@ -345,7 +344,7 @@ func TestRestartRefusesSymlinksLeavingSessionDir(t *testing.T) {
 				t.Fatal(err)
 			}
 
-			wantErrContaining(t, restartErr(t, cfg, s.LogID()), "path escapes from parent")
+			wantErrContaining(t, restartErr(t, cfg, s.LogID()), "not a regular file")
 			check()
 		})
 	}
@@ -598,7 +597,7 @@ func TestSequenceAllocationWaitsForFileLock(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = f.Close() })
-	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX); err != nil {
+	if err := lockExclusive(f); err != nil {
 		t.Fatal(err)
 	}
 
@@ -616,7 +615,7 @@ func TestSequenceAllocationWaitsForFileLock(t *testing.T) {
 	if _, err := f.WriteString("000007\n"); err != nil {
 		t.Fatal(err)
 	}
-	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_UN); err != nil {
+	if err := unlockFile(f); err != nil {
 		t.Fatal(err)
 	}
 	select {

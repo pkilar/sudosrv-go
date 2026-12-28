@@ -734,11 +734,30 @@ newline, as `sudo_logsrvd` writes it. A file that holds anything else, an empty
 one included, is not read as zero: sessions that need a number are refused until
 you write the last number used into it, or remove it to count from the start.
 The 4-byte binary file of early releases is converted. The server does not
-follow a symlink named `seq`. A new `seq` is written under a temporary name
+follow a symlink named `seq`, and locks the file the way `sudo_logsrvd` does
+(`lockf`), so the two can share a log directory. A new `seq` is written under a temporary name
 (`.seq-*`) and hard-linked into place, so it is never seen empty; a `.seq-*`
 file left by a crash can be deleted. On a filesystem without hard links it is
 created in place, and another server process using it at that instant may
 refuse one session.
+
+### Symbolic Links in the Log Tree
+
+The server follows the symlinks you set up to reach the log tree, and none that
+would lead a session somewhere else:
+
+- `log_directory` itself may be a symlink, or lie behind one. For an
+  `iolog_dir` outside `log_directory`, the same holds for the part written out
+  before its first `%` escape.
+- Below that, a symlink that points elsewhere inside the same tree is followed,
+  if it is relative. An absolute one, or one that leads out of the tree, is
+  refused and the command with it. To keep part of the tree on another volume,
+  mount it there (a bind mount works) instead of linking to it.
+- The session directory itself and every file in it (`timing`, `log`,
+  `log.json`, `uuid`, `events.jsonl` and the streams) must not be a symlink.
+  A file must be a regular file: a FIFO, socket or device in its place is
+  refused. `log.json` and `events.jsonl` left in a re-used directory are
+  replaced, not opened.
 
 ### Default Session Layout
 

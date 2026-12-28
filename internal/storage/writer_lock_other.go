@@ -19,6 +19,16 @@ func lockExclusive(f *os.File) error {
 	return err
 }
 
+// lockExclusiveWait takes the lock lockExclusive takes, waiting for whoever
+// holds it.
+func lockExclusiveWait(f *os.File) error {
+	for {
+		if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX); !errors.Is(err, syscall.EINTR) {
+			return err
+		}
+	}
+}
+
 // unlockFile drops the lock lockExclusive took on f.
 func unlockFile(f *os.File) error {
 	return syscall.Flock(int(f.Fd()), syscall.LOCK_UN)

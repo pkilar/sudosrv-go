@@ -24,6 +24,17 @@ func lockExclusive(f *os.File) error {
 	return err
 }
 
+// lockExclusiveWait takes the lock lockExclusive takes, waiting for whoever
+// holds it. It excludes C's lockf(3) on the sequence file.
+func lockExclusiveWait(f *os.File) error {
+	lock := unix.Flock_t{Type: unix.F_WRLCK, Whence: io.SeekStart}
+	for {
+		if err := unix.FcntlFlock(f.Fd(), unix.F_OFD_SETLKW, &lock); !errors.Is(err, unix.EINTR) {
+			return err
+		}
+	}
+}
+
 // unlockFile drops the lock lockExclusive took on f.
 func unlockFile(f *os.File) error {
 	lock := unix.Flock_t{Type: unix.F_UNLCK, Whence: io.SeekStart}

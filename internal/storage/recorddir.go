@@ -15,5 +15,5 @@ import (
 // the directory created, which is therefore not always
 // UUIDHierarchyPath(logDirectory, id).
 func CreateUUIDRecordDir(logDirectory string, id uuid.UUID, perm os.FileMode) (string, error) {
-	return createUUIDSessionDir(UUIDHierarchyPath(logDirectory, id), perm)
+	return createUUIDSessionDir(logDirectory, UUIDHierarchyPath(logDirectory, id), perm)
 }

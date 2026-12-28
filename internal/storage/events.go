@@ -37,8 +37,6 @@ const (
 	eventRestart          = "restart"
 )
 
-var errNotRegularFile = errors.New("not a regular file")
-
 // sidecarFile is what eventSidecar needs of its open file.
 type sidecarFile interface {
 	io.WriteCloser
@@ -141,34 +139,8 @@ func syncRootDir(root *os.Root) (retErr error) {
 }
 
 // open opens the sidecar for appending, creating it if it is not there.
-//
-// os.Root follows a symlink that stays inside the session directory, even with
-// O_NOFOLLOW, so one planted under this name could divert events into another
-// session file. A new file is therefore created with O_EXCL, and an existing
-// one must be a regular file that is still the one the open returned.
 func (e *eventSidecar) open() (retErr error) {
-	const flag = os.O_WRONLY | os.O_APPEND
-
-	before, err := e.root.Lstat(fileEvents)
-	if e.beforeOpen != nil {
-		e.beforeOpen()
-	}
-	if errors.Is(err, fs.ErrNotExist) {
-		f, err := e.root.OpenFile(fileEvents, flag|os.O_CREATE|os.O_EXCL, e.perm)
-		if err != nil {
-			return err
-		}
-		e.file, e.size, e.torn = f, 0, false
-		return nil
-	}
-	if err != nil {
-		return err
-	}
-	if !before.Mode().IsRegular() {
-		return errNotRegularFile
-	}
-
-	f, err := e.root.OpenFile(fileEvents, flag, e.perm)
+	f, err := openExaminedFile(e.root, fileEvents, os.O_WRONLY|os.O_APPEND|os.O_CREATE, e.perm, e.beforeOpen)
 	if err != nil {
 		return err
 	}
@@ -177,18 +149,15 @@ func (e *eventSidecar) open() (retErr error) {
 			retErr = errors.Join(retErr, f.Close())
 		}
 	}()
-	after, err := f.Stat()
+	info, err := f.Stat()
 	if err != nil {
 		return err
 	}
-	if !os.SameFile(before, after) {
-		return errors.New("file was replaced while it was being opened")
-	}
-	torn, err := e.endsMidLine(after.Size())
+	torn, err := e.endsMidLine(info.Size())
 	if err != nil {
 		return err
 	}
-	e.file, e.size, e.torn = f, after.Size(), torn
+	e.file, e.size, e.torn = f, info.Size(), torn
 	return nil
 }
 
@@ -197,7 +166,7 @@ func (e *eventSidecar) endsMidLine(size int64) (_ bool, retErr error) {
 	if size == 0 {
 		return false, nil
 	}
-	r, err := e.root.Open(fileEvents)
+	r, err := openFileAt(e.root, fileEvents, os.O_RDONLY, 0)
 	if err != nil {
 		return false, err
 	}

@@ -870,10 +870,10 @@
   },
   {
    "id": "IOLOG-011",
-   "status": "DIVERGENT",
-   "severity": "low",
-   "go_source": "internal/storage/session.go:776",
-   "notes": "A concurrently running sudo_logsrvd or sudoers plugin on the same iolog_dir is not excluded, so both can read the same counter value. Requires the same mixed-implementation shared tree as I…"
+   "status": "MATCH",
+   "severity": "none",
+   "go_source": "internal/storage/session.go (getNextSeq); internal/storage/writer_lock_linux.go",
+   "notes": "Blocking open file description lock on the whole seq file, which excludes C's lockf(3) and fcntl record locks in both directions on Linux. Other unix builds use flock(2), as for the timing lock (IOLOG-034). Releases that used flock on seq are not excluded by this lock."
   },
   {
    "id": "IOLOG-012",
@@ -921,8 +921,8 @@
    "id": "IOLOG-018",
    "status": "PARTIAL",
    "severity": "low",
-   "go_source": "internal/storage/session.go:150-171,357,766",
-   "notes": "The seq symlink is only exploitable by someone who can already write log_directory, which is root-owned - not a practical escalation. The missing swapids retry means a root-squashing NFS ex…"
+   "go_source": "internal/storage/sessionfile.go (openFileAt, openSessionRoot); internal/storage/session.go (openSessionFileAt, openSeqFile)",
+   "notes": "Symlinks are refused in place of every session file, of the session directory and of seq; anything but a regular file is refused too. The EACCES write-bit restore matches. The second retry under the I/O log owner's IDs (iolog_swapids) is missing, so a root-squashing NFS export is not supported."
   },
   {
    "id": "IOLOG-019",
@@ -2172,10 +2172,10 @@
   },
   {
    "id": "TLS-038",
-   "status": "PARTIAL",
-   "severity": "low",
-   "go_source": "internal/storage/session.go:150-171, internal/storage/sessi…",
-   "notes": "A symlink pre-planted at $log_directory/seq is followed and overwritten by a root-run daemon, where C refuses it. Reachable only if log_directory or a parent is writable by another user, wh…"
+   "status": "MATCH",
+   "severity": "none",
+   "go_source": "internal/storage/sessionfile.go (openFileAt, openSessionRoot); internal/storage/session.go (openSeqFile)",
+   "notes": "The session directory is held as an os.Root and every session file is opened relative to it, refusing symlinks, FIFOs and other non-regular files; a symlink in place of the directory is refused. Unlike C, a symlink above the session directory is refused when it leads out of log_directory (or out of the literal part of an iolog_dir elsewhere) or is absolute."
   },
   {
    "id": "TLS-039",

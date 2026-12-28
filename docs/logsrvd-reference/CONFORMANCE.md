@@ -11,17 +11,17 @@
 | [Daemon Architecture & Connection Lifecycle](01-architecture.md) | 45 | 14 | 2 | 16 | 5 | 6 | 2 |
 | [Wire Protocol & Message State Machine](02-protocol.md) | 54 | 25 | 4 | 16 | 6 | 1 | 2 |
 | [Configuration Surface & Defaults](03-configuration.md) | 69 | 16 | 17 | 10 | 8 | 13 | 5 |
-| [Local I/O Log Storage Format](04-local-storage.md) | 51 | 24 | 5 | 12 | 8 | 2 | 0 |
+| [Local I/O Log Storage Format](04-local-storage.md) | 51 | 25 | 5 | 12 | 7 | 2 | 0 |
 | [Relay Mode & Store-and-Forward](05-relay.md) | 54 | 24 | 10 | 8 | 6 | 1 | 5 |
-| [TLS, Authentication & Security Posture](06-tls-and-security.md) | 41 | 12 | 2 | 15 | 3 | 8 | 1 |
+| [TLS, Authentication & Security Posture](06-tls-and-security.md) | 41 | 13 | 2 | 14 | 3 | 8 | 1 |
 | [Producer-Side Recording & Timing](07-producer.md) | 8 | 7 | 0 | 0 | 1 | 0 | 0 |
-| **Total** | **322** | **122** | **40** | **77** | **37** | **31** | **15** |
+| **Total** | **322** | **124** | **40** | **76** | **36** | **31** | **15** |
 
-Severity of the 185 requirements that are not `MATCH`/`NA`:
+Severity of the 183 requirements that are not `MATCH`/`NA`:
 
 | breaking | high | medium | low | informational |
 |--:|--:|--:|--:|--:|
-| 0 | 0 | 0 | 147 | 38 |
+| 0 | 0 | 0 | 145 | 38 |
 
 ## Priority findings
 
@@ -236,14 +236,14 @@ Spec: [`04-local-storage.md`](04-local-storage.md)
 | `IOLOG-008` | Both expanded components are rejected if they contain a `..… | MATCH | none | `internal/storage/session.go:293-300,690-692` | — |
 | `IOLOG-009` | A path ending in `XXXXXX` is created with `mkdtemp(3)` sema… | MATCH | none | `internal/storage/session.go` | — |
 | `IOLOG-010` | The `seq` file is a 7-byte, zero-padded, uppercase base-36… | PARTIAL | low | `internal/storage/session.go:753-874` | Downgraded: C's OWN default iolog_dir is _PATH_SUDO_IO_LOGDIR with no escapes (logsrvd_conf.c:1696), so at C's default the seq file sits in exactly the place Go puts it - the divergence onl… |
-| `IOLOG-011` | The `seq` file is serialised with a blocking POSIX record l… | DIVERGENT | low | `internal/storage/session.go:776` | A concurrently running sudo_logsrvd or sudoers plugin on the same iolog_dir is not excluded, so both can read the same counter value. Requires the same mixed-implementation shared tree as I… |
+| `IOLOG-011` | The `seq` file is serialised with a blocking POSIX record l… | MATCH | none | `internal/storage/session.go (getNextSeq); internal/storage/…` | — |
 | `IOLOG-012` | `%{seq}` expands to a three-level `XX/XX/XX` hierarchy | MATCH | none | `internal/storage/session.go:833-841` | — |
 | `IOLOG-013` | A sequence number is allocated at most once per session, la… | INTENTIONAL | informational | `internal/storage/session.go:624` | A number is drawn only for a template that holds %{seq}. Unlike C, a session whose numbered directory already exists draws the next number instead of sharing it. |
 | `IOLOG-014` | Directory creation: parents plus final component, with owne… | PARTIAL | low | `internal/storage/session.go:354,414,762` | On a C-to-Go migration onto an existing tree, directories keep whatever mode/owner they had. If those are tighter than the daemon needs, later opens fail with EACCES where C would have sile… |
 | `IOLOG-015` | File and directory modes are derived from `iolog_mode` | DIVERGENT | low | `internal/config/config.go:108-109,168-174,228-245,355-370` | Default transcripts are group-readable (0640/0750) where C ships 0600/0700. Practically narrow because both run as root:root, so the delta is 'members of group root can read' - but it is a… |
 | `IOLOG-016` | Every created file and directory is chowned to `iolog_user`… | ABSENT | low | `internal/storage/session.go:1035,1052,1059,1090,766` | none in the default configuration - a root daemon produces root-owned files either way. This is correctly scored as a missing option (a deployment that wants the tree owned by a non-daemon… |
 | `IOLOG-017` | File creation temporarily relaxes the process umask | ABSENT | low | `internal/storage/session.go:277-289,1059,1090,1125` | Under a restrictive inherited umask the configured file_permissions/dir_permissions are silently tightened (umask 0077 + file_permissions 0640 -> 0600 files, 0700 dirs) with nothing logged.… |
-| `IOLOG-018` | All I/O log opens use `O_NOFOLLOW`, with `EACCES` fallbacks | PARTIAL | low | `internal/storage/session.go:150-171,357,766` | The seq symlink is only exploitable by someone who can already write log_directory, which is root-owned - not a practical escalation. The missing swapids retry means a root-squashing NFS ex… |
+| `IOLOG-018` | All I/O log opens use `O_NOFOLLOW`, with `EACCES` fallbacks | PARTIAL | low | `internal/storage/sessionfile.go (openFileAt, openSessionRoo…` | Symlinks are refused in place of every session file, of the session directory and of seq; anything but a regular file is refused too. The EACCES write-bit restore matches. The second retry… |
 | `IOLOG-019` | On accept, seven files are created; `stdin`/`ttyin` are lazy | MATCH | none | `internal/storage/session.go:1035-1076,1082-1102,1166` | — |
 | `IOLOG-020` | The `uuid` file holds exactly 36 bytes with no terminator | DIVERGENT | low | `internal/storage/session.go:1035 (and :446 for event sessio…` | Downgraded from medium: the ONLY reader of the uuid file in the whole reference tree is verify_iolog_uuid, which runs only on the restart path - and the production client never restarts (lo… |
 | `IOLOG-021` | The legacy `log` file has a fixed three-line colon-delimite… | MATCH | none | `internal/storage/session.go` | — |
@@ -382,7 +382,7 @@ Spec: [`06-tls-and-security.md`](06-tls-and-security.md)
 | `TLS-035` | `RLIMIT_NOFILE` is raised as far as possible and there is n… | PARTIAL | low | `internal/server/server.go:61-63, internal/server/server.go:…` | Above 10000 concurrent sessions a client sees a TCP connect followed by an abrupt close with no protocol-level explanation, where sudo_logsrvd would have served it. Being stricter than the… |
 | `TLS-036` | Wire messages are capped at 2 MB in both directions | PARTIAL | low | `internal/protocol/processor.go:20, internal/protocol/proces…` | A non-conforming client sees an abrupt EOF and reports a generic 'lost connection to log server' instead of C's specific reason. Diagnostic quality only — no conforming client approaches 2… |
 | `TLS-037` | Client-supplied path escapes cannot introduce path separato… | MATCH | none | `internal/storage/session.go:173-180, internal/storage/sessi…` | — |
-| `TLS-038` | Every log-related open uses `O_NOFOLLOW`, and the session d… | PARTIAL | low | `internal/storage/session.go:150-171, internal/storage/sessi…` | A symlink pre-planted at $log_directory/seq is followed and overwritten by a root-run daemon, where C refuses it. Reachable only if log_directory or a parent is writable by another user, wh… |
+| `TLS-038` | Every log-related open uses `O_NOFOLLOW`, and the session d… | MATCH | none | `internal/storage/sessionfile.go (openFileAt, openSessionRoo…` | — |
 | `TLS-039` | Configuration parsing is strict: unknown sections, unknown… | PARTIAL | low | `internal/config/config.go:179-189, internal/config/config.g…` | Typos and pasted foreign keys are accepted silently and never take effect, where C fails the whole read. Values that do have setters are validated at least as strictly as C. |
 | `TLS-040` | The `-R` option randomly drops connections and is a debuggi… | ABSENT | informational | `cmd/sudosrv/main.go:76-84` | none in production — only the built-in way to exercise a client's RestartMessage/resume path against this server is missing. |
 | `TLS-041` | Listener sockets set `SO_REUSEADDR`, `IPV6_V6ONLY`, non-blo… | PARTIAL | low | `internal/server/server.go:78, internal/server/server.go:104…` | One listener instead of two, IPv4-mapped peers accepted on the v6 socket, and IPv4 clients logged as remote_addr "[::ffff:10.0.0.1]:port" rather than "10.0.0.1:port" — which will not match… |

@@ -166,29 +166,6 @@ const (
 	fileLogJSONTmp = fileLogJSON + ".tmp"
 )
 
-// openSessionRoot pins dir as an os.Root. Every file operation in the session
-// resolves relative to the returned directory descriptor, which supplies two
-// guarantees the session's on-disk integrity depends on:
-//
-//   - Symlinks are refused at every path component, so a symlink pre-planted
-//     inside a predictable session directory cannot redirect a write.
-//   - Resolution is bound to the descriptor, not to the path string. Renaming or
-//     swapping any component of dir after the root is open cannot redirect a
-//     later write, closing the TOCTOU window between creating the session
-//     directory and opening the files inside it.
-//
-// A symlinked directory ABOVE dir is not covered: os.OpenRoot resolves the root
-// path itself, and the os.MkdirAll that creates dir is a plain path-based call.
-//
-// On Linux the kernel enforces this via openat2(RESOLVE_BENEATH).
-func openSessionRoot(dir string) (*os.Root, error) {
-	root, err := os.OpenRoot(dir)
-	if err != nil {
-		return nil, fmt.Errorf("failed to pin session directory %s: %w", dir, err)
-	}
-	return root, nil
-}
-
 // sanitizePathComponent replaces forward slashes in user-controlled path values
 // with underscores, preventing path traversal via escape-sequence expansion
 // while matching C sudo_logsrvd's strlcpy_no_slash() (lib/iolog/iolog_path.c),
@@ -406,8 +383,7 @@ func strftimeExpand(s string, t time.Time) string {
 // defaults ignore_iolog_errors to false — makes sudo kill the user's running
 // privileged command. Conformance: docs/logsrvd-reference/ IOLOG-049.
 //
-// Symlink safety does not depend on O_EXCL: it comes from root, which refuses
-// to traverse a symlink at any component (see openSessionRoot).
+// Symlink safety does not depend on O_EXCL: see openFileAt.
 func writeSessionFileAt(root *os.Root, name string, data []byte, perm os.FileMode) (err error) {
 	f, err := openSessionFileAt(root, name, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, perm)
 	if err != nil {
@@ -440,35 +416,33 @@ func writeSessionFileAt(root *os.Root, name string, data []byte, perm os.FileMod
 // common case; the aborted-session case that leaves timing writable is the rare
 // one.
 //
-// Only the owner write bit is restored, and only on a file that already exists
-// inside the pinned root. Symlink containment is unaffected: root refuses to
-// traverse a symlink at any component, so both the Stat and the Chmod resolve to
-// the same contained regular file the open just refused. C's second fallback —
+// Only the owner write bit is restored, and only on a regular file that already
+// exists: openFileAt and chmodFileAt refuse anything else. C's second fallback —
 // retrying as iolog_uid/iolog_gid for NFS — has no analogue here and is
 // deliberately not emulated.
 func openSessionFileAt(root *os.Root, name string, flag int, perm os.FileMode) (*os.File, error) {
-	f, err := root.OpenFile(name, flag, perm)
+	f, err := openFileAt(root, name, flag, perm)
 	if err == nil || !errors.Is(err, fs.ErrPermission) {
 		return f, err
 	}
 
-	info, statErr := root.Stat(name)
-	if statErr != nil || !info.Mode().IsRegular() || info.Mode().Perm()&0200 != 0 {
+	info, statErr := statFileAt(root, name)
+	if statErr != nil || info.Mode().Perm()&0200 != 0 {
 		// Not the missing-write-bit case: report the original open error.
 		return nil, err
 	}
-	if chmodErr := root.Chmod(name, info.Mode().Perm()|0200); chmodErr != nil {
+	if chmodErr := chmodFileAt(root, name, info.Mode().Perm()|0200); chmodErr != nil {
 		return nil, errors.Join(err, chmodErr)
 	}
 	slog.Debug("Restored write bit on a read-only session file from a previous session",
 		"file", name, "previous_mode", info.Mode().Perm())
 
-	f, retryErr := root.OpenFile(name, flag, perm)
+	f, retryErr := openFileAt(root, name, flag, perm)
 	if retryErr != nil {
 		return nil, retryErr
 	}
 	// Put the intended mode back; the restore above was only to get the fd.
-	if chmodErr := root.Chmod(name, perm); chmodErr != nil {
+	if chmodErr := f.Chmod(perm); chmodErr != nil {
 		return nil, errors.Join(fmt.Errorf("failed to reset the mode of %s: %w", name, chmodErr), f.Close())
 	}
 	return f, nil
@@ -547,7 +521,11 @@ func NewSession(sessionUUID uuid.UUID, acceptMsg *pb.AcceptMessage, cfg *config.
 	logID := generateLogID(sessionUUID, relativePath)
 
 	slog.Debug("Resolved session log path", "log_id", logID, "path", sessionDir)
-	root, err := openSessionRoot(sessionDir)
+	base, err := sessionBase(cfg, sessionDir)
+	if err != nil {
+		return nil, err
+	}
+	root, err := openSessionRoot(base, sessionDir)
 	if err != nil {
 		return nil, err
 	}
@@ -633,7 +611,11 @@ func NewEventSession(sessionUUID uuid.UUID, acceptMsg *pb.AcceptMessage, cfg *co
 	relativePath := deriveLogIDRelativePath(cfg.LogDirectory, sessionDir)
 	logID := generateLogID(sessionUUID, relativePath)
 
-	root, err := openSessionRoot(sessionDir)
+	base, err := sessionBase(cfg, sessionDir)
+	if err != nil {
+		return nil, err
+	}
+	root, err := openSessionRoot(base, sessionDir)
 	if err != nil {
 		return nil, err
 	}
@@ -773,7 +755,7 @@ func (s *EventSession) updateLogJSON() (err error) {
 		return fmt.Errorf("failed to encode JSON for event log.json: %w", err)
 	}
 
-	f, err := s.root.OpenFile(fileLogJSONTmp, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, os.FileMode(s.config.EffectiveFileMode()))
+	f, err := openFileAt(s.root, fileLogJSONTmp, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, os.FileMode(s.config.EffectiveFileMode()))
 	if err != nil {
 		return fmt.Errorf("failed to open event log.json tempfile: %w", err)
 	}
@@ -851,10 +833,10 @@ func isMkdtempPath(path string) bool {
 //
 // Only the trailing six X's are substituted, matching mkdtemp(3): a template of
 // "run-XXXXXXXX" keeps "run-XX" literally and randomizes the last six.
-func createSessionDir(path string, perm os.FileMode) (string, error) {
-	base := filepath.Base(path)
+func createSessionDir(base, path string, perm os.FileMode) (string, error) {
+	leaf := filepath.Base(path)
 	if !isMkdtempPath(path) {
-		if err := os.MkdirAll(path, perm); err != nil {
+		if err := mkdirAllUnder(base, path, perm); err != nil {
 			return "", err
 		}
 		return path, nil
@@ -863,10 +845,10 @@ func createSessionDir(path string, perm os.FileMode) (string, error) {
 	// Intermediate directories are created first, as C's iolog_mkdtemp does via
 	// sudo_open_parent_dir (lib/iolog/iolog_mkdtemp.c).
 	parent := filepath.Dir(path)
-	if err := os.MkdirAll(parent, perm); err != nil {
+	if err := mkdirAllUnder(base, parent, perm); err != nil {
 		return "", err
 	}
-	prefix := base[:len(base)-mkdtempSuffixLen]
+	prefix := leaf[:len(leaf)-mkdtempSuffixLen]
 	for range mkdtempAttempts {
 		suffix, err := randomAlphanumericString(mkdtempSuffixLen)
 		if err != nil {
@@ -874,7 +856,7 @@ func createSessionDir(path string, perm os.FileMode) (string, error) {
 		}
 		candidate := filepath.Join(parent, prefix+suffix)
 		// Mkdir is exclusive, so a losing racer simply retries with a new name.
-		err = os.Mkdir(candidate, perm)
+		err = mkdirUnder(base, candidate, perm)
 		if err == nil {
 			return candidate, nil
 		}
@@ -931,16 +913,20 @@ func makeSessionDir(sessionUUID uuid.UUID, cfg *config.LocalStorageConfig, accep
 		if err != nil {
 			return "", fmt.Errorf("failed to build session path: %w", err)
 		}
-		switch {
-		case usesUUIDHierarchy(cfg):
-			return createUUIDSessionDir(path, perm)
-		case !cfg.UniqueSessionDirs() || isMkdtempPath(path):
-			return createSessionDir(path, perm)
-		}
-		if err := os.MkdirAll(filepath.Dir(path), perm); err != nil {
+		base, err := sessionBase(cfg, path)
+		if err != nil {
 			return "", err
 		}
-		err = os.Mkdir(path, perm)
+		switch {
+		case usesUUIDHierarchy(cfg):
+			return createUUIDSessionDir(base, path, perm)
+		case !cfg.UniqueSessionDirs() || isMkdtempPath(path):
+			return createSessionDir(base, path, perm)
+		}
+		if err := mkdirAllUnder(base, filepath.Dir(path), perm); err != nil {
+			return "", err
+		}
+		err = mkdirUnder(base, path, perm)
 		if err == nil {
 			return path, nil
 		}
@@ -965,7 +951,7 @@ const newSessionDirAttempts = 1000
 // `sudoreplay -l` does not descend into a directory that has a `log` file, and
 // expiring the old session by removing its directory would take the new one
 // with it. Such a session goes one level up, to aa/bb/<uuid>.
-func createUUIDSessionDir(path string, perm os.FileMode) (string, error) {
+func createUUIDSessionDir(base, path string, perm os.FileMode) (string, error) {
 	parent := filepath.Dir(path)
 	occupied, err := holdsSessionRecord(parent)
 	if err != nil {
@@ -975,10 +961,10 @@ func createUUIDSessionDir(path string, perm os.FileMode) (string, error) {
 		parent = filepath.Dir(parent)
 		path = filepath.Join(parent, filepath.Base(path))
 	}
-	if err := os.MkdirAll(parent, perm); err != nil {
+	if err := mkdirAllUnder(base, parent, perm); err != nil {
 		return "", err
 	}
-	if err := os.Mkdir(path, perm); err != nil {
+	if err := mkdirUnder(base, path, perm); err != nil {
 		return "", fmt.Errorf("session directory must be new: %w", err)
 	}
 	return path, nil
@@ -1142,7 +1128,7 @@ func mergePreservingExisting(dst, src map[string]any) {
 // when the decode-then-close sequence was inlined into a restart path with
 // multiple downstream error returns.
 func readLogJSONAt(root *os.Root, name string) (_ map[string]any, retErr error) {
-	f, err := root.Open(name)
+	f, err := openFileAt(root, name, os.O_RDONLY, 0)
 	if err != nil {
 		return nil, fmt.Errorf("failed to open log.json for restart: %w", err)
 	}
@@ -1177,13 +1163,10 @@ func getNextSeq(baseDir string, cfg *config.LocalStorageConfig) (_ string, retEr
 	if err != nil {
 		return "", fmt.Errorf("could not open sequence file %s: %w", seqFile, err)
 	}
-	// f.Close releases the flock implicitly on Linux/BSD — no explicit
-	// LOCK_UN defer needed. (Pairing one with the file-Close defer would
-	// run LOCK_UN first under LIFO ordering, which is harmless today but a
-	// footgun if the close path is ever wrapped or replaced.)
+	// Closing f releases the lock.
 	defer func() { retErr = errors.Join(retErr, f.Close()) }()
 
-	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX); err != nil {
+	if err := lockExclusiveWait(f); err != nil {
 		return "", fmt.Errorf("could not lock sequence file: %w", err)
 	}
 
@@ -1577,9 +1560,8 @@ func (s *Session) initialize(acceptMsg *pb.AcceptMessage) (retErr error) {
 
 	// --- Write the UUID file (matches C sudo_logsrvd's iolog_store_uuid) ---
 	// A pre-existing file is truncated, not refused (see writeSessionFileAt).
-	// s.root refuses to traverse a symlink at any component, which is what
-	// defends against a local attacker pre-planting a symlink inside a
-	// predictable sessionDir.
+	// openFileAt refuses a symlink or FIFO pre-planted under a session file's
+	// name in a predictable sessionDir.
 	if err := removeStaleEvents(s.root); err != nil {
 		return err
 	}
@@ -1688,7 +1670,7 @@ func (s *Session) updateLogJSON() (err error) {
 	}
 
 	// Clobber any stale tempfile from a prior interrupted write.
-	f, err := s.root.OpenFile(fileLogJSONTmp, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, os.FileMode(s.config.EffectiveFileMode()))
+	f, err := openFileAt(s.root, fileLogJSONTmp, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, os.FileMode(s.config.EffectiveFileMode()))
 	if err != nil {
 		return fmt.Errorf("failed to open log.json tempfile: %w", err)
 	}
@@ -1978,7 +1960,7 @@ func computeResumeOffsetsAt(root *os.Root, name string, target time.Duration) (i
 	if target <= 0 {
 		return 0, streamOffsets, nil
 	}
-	data, err := root.ReadFile(name)
+	data, err := readFileAt(root, name)
 	if err != nil {
 		return 0, nil, fmt.Errorf("read timing file: %w", err)
 	}
@@ -2054,7 +2036,7 @@ func computeResumeOffsetsAt(root *os.Root, name string, target time.Duration) (i
 // Nothing is removed here: a RestartMessage that is followed by no I/O leaves
 // the session as it was. See cutAtResumePoint.
 func openForRestartAt(root *os.Root, name string, cfg *config.LocalStorageConfig, off int64) (*os.File, error) {
-	f, err := root.OpenFile(name, os.O_WRONLY, os.FileMode(cfg.EffectiveFileMode()))
+	f, err := openFileAt(root, name, os.O_WRONLY, os.FileMode(cfg.EffectiveFileMode()))
 	if err != nil {
 		return nil, err
 	}
@@ -2079,7 +2061,7 @@ const compressedKey = "server_compressed"
 // appended to at one of them. It is a guess, since a command's output can start
 // that way too, and is made only for a session without compressedKey.
 func storedCompressed(root *os.Root, name string) (_ bool, retErr error) {
-	f, err := root.Open(name)
+	f, err := openFileAt(root, name, os.O_RDONLY, 0)
 	if err != nil {
 		return false, err
 	}
@@ -2156,7 +2138,7 @@ func (s *Session) cutAtResumePoint() error {
 
 // keepTail copies the bytes of c from its offset up to size into a new file.
 func (s *Session) keepTail(c resumeCut, size int64) (retErr error) {
-	src, err := s.root.Open(c.name)
+	src, err := openFileAt(s.root, c.name, os.O_RDONLY, 0)
 	if err != nil {
 		return err
 	}
@@ -2248,7 +2230,7 @@ func NewRestartSession(ctx context.Context, restartMsg *pb.RestartMessage, cfg *
 	if _, err := os.Stat(sessionDir); os.IsNotExist(err) {
 		return nil, fmt.Errorf("session directory does not exist: %s", sessionDir)
 	}
-	root, err := openSessionRoot(sessionDir)
+	root, err := openSessionRoot(cfg.LogDirectory, sessionDir)
 	if err != nil {
 		return nil, err
 	}
@@ -2284,7 +2266,7 @@ func NewRestartSession(ctx context.Context, restartMsg *pb.RestartMessage, cfg *
 	}
 
 	// Read and verify UUID file
-	uuidData, err := root.ReadFile(fileUUID)
+	uuidData, err := readFileAt(root, fileUUID)
 	if err != nil {
 		return nil, fmt.Errorf("failed to read uuid file: %w", err)
 	}
@@ -2294,7 +2276,7 @@ func NewRestartSession(ctx context.Context, restartMsg *pb.RestartMessage, cfg *
 	}
 
 	// Check timing file is writable (not completed — finalize() sets 0440)
-	timingInfo, err := root.Stat(fileTiming)
+	timingInfo, err := statFileAt(root, fileTiming)
 	if err != nil {
 		return nil, fmt.Errorf("failed to stat timing file: %w", err)
 	}
@@ -2308,7 +2290,7 @@ func NewRestartSession(ctx context.Context, restartMsg *pb.RestartMessage, cfg *
 	}
 
 	// Keep other processes out for as long as this one writes the session.
-	lockTarget, err := root.OpenFile(fileTiming, os.O_WRONLY, 0)
+	lockTarget, err := openFileAt(root, fileTiming, os.O_WRONLY, 0)
 	if err != nil {
 		return nil, fmt.Errorf("failed to open timing file for locking: %w", err)
 	}
@@ -2380,7 +2362,8 @@ func NewRestartSession(ctx context.Context, restartMsg *pb.RestartMessage, cfg *
 	// not exist (on-demand creation), so only open files that are present; an
 	// absent stream must then have had no data before the resume point.
 	for streamName, streamInfo := range streamMap {
-		if _, statErr := root.Stat(streamInfo.filename); os.IsNotExist(statErr) {
+		// Lstat: a dangling symlink is not a stream that has yet to be created.
+		if _, statErr := root.Lstat(streamInfo.filename); os.IsNotExist(statErr) {
 			if streamOffsets[streamName] > 0 {
 				return nil, fmt.Errorf("cannot restart session: timing records %s data but the file is missing", streamName)
 			}
@@ -2539,7 +2522,7 @@ func (s *Session) finalize(exitMsg *pb.ExitMessage) (retErr error) {
 
 	// Mark the timing file read-only to indicate completion, per sudo spec.
 	slog.Debug("Setting timing file to read-only", "log_id", s.logID, "path", filepath.Join(s.sessionDir, fileTiming))
-	if err := s.root.Chmod(fileTiming, 0440); err != nil {
+	if err := chmodFileAt(s.root, fileTiming, 0440); err != nil {
 		return fmt.Errorf("%w: failed to make the timing file read-only: %w", ErrNotSealed, err)
 	}
 	return nil

@@ -145,7 +145,7 @@ func (r *primeReplay) settle(newline int, warmUp int64) (*PasswordFilter, error)
 // ttyRecords reads from the first end bytes of the timing file where each
 // record of the two TTY streams lies. No stream data is read.
 func ttyRecords(ctx context.Context, root *os.Root, end int64) (_ []ttyRecord, retErr error) {
-	timing, err := root.Open(fileTiming)
+	timing, err := openFileAt(root, fileTiming, os.O_RDONLY, 0)
 	if err != nil {
 		return nil, err
 	}
@@ -222,7 +222,7 @@ func (r *primeReplay) open(root *os.Root) error {
 			// A session need not have any input.
 			continue
 		}
-		file, err := root.Open(stream.name)
+		file, err := openFileAt(root, stream.name, os.O_RDONLY, 0)
 		if err != nil {
 			return err
 		}
