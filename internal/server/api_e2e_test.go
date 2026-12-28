@@ -121,8 +121,8 @@ func TestAPI_EndToEnd(t *testing.T) {
 	if got["command"] != "/usr/bin/vim" {
 		t.Errorf("command = %v, want /usr/bin/vim", got["command"])
 	}
-	if got["server_log_id"] != logID {
-		t.Errorf("server_log_id = %v, want %q", got["server_log_id"], logID)
+	if _, ok := got["server_log_id"]; ok {
+		t.Errorf("the API returned the log_id: %v", got["server_log_id"])
 	}
 
 	// Step 4: GET by session_id should also work.
@@ -135,11 +135,21 @@ func TestAPI_EndToEnd(t *testing.T) {
 		t.Errorf("detail session_id = %v, want %q", detail["session_id"], sessionID)
 	}
 
-	// Step 5: GET by server_log_id should also work. The base64 log_id may
-	// contain "/" so the URL segment must be escaped before issuing the request.
-	detail2 := getSessionViaAPI(t, apiURL+"/api/v1/sessions/"+url.PathEscape(logID), "secret")
-	if detail2["session_id"] != sessionID {
-		t.Errorf("lookup by ServerLogID: session_id = %v, want %q", detail2["session_id"], sessionID)
+	// Step 5: the log_id resumes a session, so it does not look one up.
+	req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, apiURL+"/api/v1/sessions/"+url.PathEscape(logID), nil)
+	if err != nil {
+		t.Fatalf("NewRequest: %v", err)
+	}
+	req.Header.Set("Authorization", "Bearer secret")
+	notFound, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("GET by log_id: %v", err)
+	}
+	if err := notFound.Body.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	if notFound.StatusCode != http.StatusNotFound {
+		t.Errorf("lookup by log_id: status %d, want 404", notFound.StatusCode)
 	}
 
 	// Step 6: Close the client connection. The server-side Handle() defer

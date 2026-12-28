@@ -887,6 +887,13 @@ func (h *Handler) registerRestartSession(restartMsg *pb.RestartMessage, mode str
 		StartedAt:   h.startedAt,
 		Info:        map[string]any{"event_type": "restart"},
 	}
+	// The UUID is what the management API calls the session; the log_id that
+	// keys the registry here is not shown to it.
+	if id, _, err := storage.DecodeLogID(h.sessionID); err != nil {
+		slog.Error("Resumed session has a log_id without a UUID", "error", err)
+	} else {
+		info.SessionUUID = id
+	}
 	if rt := restartMsg.GetResumePoint(); rt != nil {
 		info.Info["resume_point"] = time.Unix(rt.TvSec, int64(rt.TvNsec)).UTC().Format(time.RFC3339Nano)
 	}

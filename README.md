@@ -815,6 +815,7 @@ api:
   # auth_token: "raw-token"                 # alternative; inline (discouraged)
   # tls_cert_file: "/etc/sudosrv/api.crt"# optional TLS for the listener
   # tls_key_file:  "/etc/sudosrv/api.key"
+  # expose_sensitive_fields: false          # paths and environment, see below
 ```
 
 The bearer token is loaded once at startup; rotating it requires a restart.
@@ -827,7 +828,7 @@ Every endpoint requires an `Authorization: Bearer <token>` header.
 | Method | Path | Description |
 |--------|------|-------------|
 | GET | `/api/v1/sessions` | Summary list of active sessions, newest first. |
-| GET | `/api/v1/sessions/{id}` | Full metadata for one session, looked up by `session_id` (UUID) or `server_log_id` (base64). URL-escape the segment when using `server_log_id` because it may contain `/`. |
+| GET | `/api/v1/sessions/{id}` | Metadata for one session, looked up by `session_id`, its UUID. |
 | GET | `/api/v1/relay` | Relay cache journals no session is writing: `journals_waiting` (still to be delivered), and `journals_rejected`, `journals_incomplete` and `journals_failed` (parked, see [relay mode](#a-note-on-relay-mode-store-and-forward-only)). All zero in local mode. |
 
 ### Example
@@ -843,10 +844,23 @@ curl -H "Authorization: Bearer $TOKEN" \
      http://127.0.0.1:30345/api/v1/sessions/fb8f1722-2cdc-45e6-967f-22e39b2b465b
 ```
 
-The detail response includes a `live` block with running counters
-(`messages_received`, `bytes_received`, `last_activity`) and mode-specific
-fields (`session_dir` for local mode; `cache_file` and `phase` —
-`writing`/`flushing` — for relay mode).
+The detail response includes the client's `info` values, the command's
+arguments among them, and a `live` block with running counters
+(`messages_received`, `bytes_received`, `last_activity`) and, in relay mode,
+`phase` (`writing`/`flushing`).
+
+By default it leaves out the environment (`runenv`, `submitenv`,
+`runenv_override` and any other `info` key containing `env`) and the server's
+own paths (`live.session_dir` and `live.cache_file`).
+`api.expose_sensitive_fields: true` adds them for every token holder and every
+host; like the rest of `api` it is read at startup.
+
+No response carries the `log_id`, which is what resumes a session, and earlier
+releases' `server_log_id` field and lookup are gone. This does not make the
+`log_id` a secret from a token holder: in relay mode, and in local mode without
+`iolog_dir`/`iolog_file`, it can be worked out from `session_id`. Require
+client certificates ([Who sent a session](#who-sent-a-session)) to stop someone
+else resuming a session.
 
 Errors are returned as `{"error": "..."}` with `401` for missing or invalid
 tokens and `404` for unknown session IDs.

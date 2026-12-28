@@ -251,7 +251,7 @@ later change in this series closes the rest, or the row says what remains.
 |---|---|---|---|---|---|---|
 | CFG-1 | T | Unprefixed modes whose decimal value is 511 or less (`400`, `440`) are not reinterpreted as octal: `iolog_mode: 440` yields group-writable 0660 files; group-writable effective modes pass `Validate` | A7 | Medium | Fixed | `config.go:774-797, 828-851` |
 | CFG-2 | T,D | `Validate` accepts relative spool and log paths, negative timeouts, a log directory under `/tmp` with no ownership check, and plaintext on a non-loopback address without a warning; `-validate` does not load keys, CA or event log | A7 | Low | Partly fixed | `config.go:617-724`; `cmd/sudosrv/main.go:127-149` |
-| API-1 | I,E | The read-only API returns `server_log_id` (the restart capability of STOR-1/RLY-3), on-disk paths and the full info map (argv, environment) of every host's sessions to any token holder | A5 | Medium | Open (design) | `internal/api/server.go:245-277, 313-334` |
+| API-1 | I,E | The read-only API returns `server_log_id` (the restart capability of STOR-1/RLY-3), on-disk paths and the full info map (argv, environment) of every host's sessions to any token holder | A5 | Medium | Partly fixed | `internal/api/server.go:245-277, 313-334` |
 | API-2 | R,S | Authentication failures are not logged; no minimum token length; plaintext HTTP is allowed off-loopback with a warning; the token file's owner is not checked and a symlinked token file is followed; no connection cap; the API certificate is not hot-reloaded | A1, A7 | Low | Open · reasoned | `api/server.go:195-209`; `config.go:717-766` |
 
 ### logsh (LSH)

@@ -271,6 +271,11 @@ type APIConfig struct {
 	AuthTokenFile string `yaml:"auth_token_file"` // path to file containing the token (preferred)
 	TLSCertFile   string `yaml:"tls_cert_file"`
 	TLSKeyFile    string `yaml:"tls_key_file"`
+	// ExposeSensitiveFields adds to session responses what they leave out by
+	// default: the server's paths (session_dir, cache_file) and the
+	// environment variables in info. Every token holder sees them, for every
+	// host. The log_id is not among them.
+	ExposeSensitiveFields bool `yaml:"expose_sensitive_fields"`
 }
 
 // LocalStorageConfig holds settings for local storage mode.

@@ -134,3 +134,5 @@ local_storage:
 #  # auth_token: "raw-token-here"             # alternative; inline (discouraged for prod)
 #  # tls_cert_file: "/etc/sudosrv/api.crt"    # optional TLS for the API listener
 #  # tls_key_file:  "/etc/sudosrv/api.key"
+#  # expose_sensitive_fields: false           # true = session responses also carry the
+#  #                                          # environment and the server's paths

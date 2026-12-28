@@ -11,7 +11,7 @@ import (
 )
 
 // secretMarkers are values that only an authenticated caller may ever see.
-var secretMarkers = []string{"sess-SECRET", "logid-sess-SECRET", "secretuser", "/usr/bin/secretcmd", "secretarg"}
+var secretMarkers = []string{sampleID("sess-SECRET"), "logid-sess-SECRET", "secretuser", "/usr/bin/secretcmd", "secretarg"}
 
 const regressionToken = "s3cret-token"
 
@@ -51,7 +51,7 @@ func assertNoSessionData(t *testing.T, rec *httptest.ResponseRecorder) {
 
 var sessionRoutes = []string{
 	"/api/v1/sessions",
-	"/api/v1/sessions/sess-SECRET",
+	"/api/v1/sessions/" + sampleID("sess-SECRET"),
 	"/api/v1/sessions/logid-sess-SECRET",
 }
 
@@ -93,7 +93,9 @@ func TestAuth_EveryRouteRejectsBadCredentials(t *testing.T) {
 	// The control: the markers really are served to the right token, so their
 	// absence above means something.
 	t.Run("CorrectTokenSeesData", func(t *testing.T) {
-		for _, route := range sessionRoutes {
+		// The last route names the session by its log_id, which nobody gets
+		// an answer for.
+		for _, route := range sessionRoutes[:len(sessionRoutes)-1] {
 			rec := serve(t, srv, http.MethodGet, route, "Bearer "+regressionToken)
 			if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "secretuser") {
 				t.Errorf("GET %s: status = %d body = %s", route, rec.Code, rec.Body)
@@ -126,7 +128,7 @@ func TestUnknownPathsReturnNoData(t *testing.T) {
 	srv, _ := serverWithSecretSession(t)
 	paths := []string{
 		"/", "/api", "/api/v1", "/api/v1/", "/api/v2/sessions", "/api/v1/session",
-		"/api/v1/sessions/", "/api/v1/sessions/sess-SECRET/extra", "//api/v1/sessions",
+		"/api/v1/sessions/", "/api/v1/sessions/" + sampleID("sess-SECRET") + "/extra", "//api/v1/sessions",
 		"/api/v1/../v1/sessions", "/API/V1/SESSIONS", "/debug/pprof/", "/metrics",
 	}
 	for _, path := range paths {
@@ -150,10 +152,10 @@ func TestResponsesAreNotCacheable(t *testing.T) {
 		status           int
 	}{
 		{"List", "/api/v1/sessions", good, http.StatusOK},
-		{"Detail", "/api/v1/sessions/sess-SECRET", good, http.StatusOK},
+		{"Detail", "/api/v1/sessions/" + sampleID("sess-SECRET"), good, http.StatusOK},
 		{"NotFound", "/api/v1/sessions/no-such-session", good, http.StatusNotFound},
 		{"Unauthorized", "/api/v1/sessions", "", http.StatusUnauthorized},
-		{"BadToken", "/api/v1/sessions/sess-SECRET", "Bearer nope", http.StatusUnauthorized},
+		{"BadToken", "/api/v1/sessions/" + sampleID("sess-SECRET"), "Bearer nope", http.StatusUnauthorized},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -172,16 +174,16 @@ func TestResponsesAreNotCacheable(t *testing.T) {
 // map, so writing to a response value would rewrite the live session record.
 func TestDetailCopiesInfoMap(t *testing.T) {
 	_, reg := serverWithSecretSession(t)
-	info, ok := reg.Get("sess-SECRET")
+	info, ok := reg.Get(sampleID("sess-SECRET"))
 	if !ok {
 		t.Fatal("sample session missing")
 	}
 
-	out := detail(info)
+	out := detail(info, false)
 	out.Info["submituser"] = "rewritten"
 	delete(out.Info, "command")
 
-	after, _ := reg.Get("sess-SECRET")
+	after, _ := reg.Get(sampleID("sess-SECRET"))
 	if after.Info["submituser"] != "secretuser" || after.Info["command"] != "/usr/bin/secretcmd" {
 		t.Errorf("registry record changed through the response map: %v", after.Info)
 	}

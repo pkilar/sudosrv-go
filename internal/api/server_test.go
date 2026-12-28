@@ -3,6 +3,7 @@
 package api
 
 import (
+	"crypto/sha256"
 	"encoding/json"
 	"io"
 	"net/http"
@@ -37,11 +38,21 @@ func newTestServer(t *testing.T, token string) (*Server, *sessions.Registry) {
 	return srv, reg
 }
 
-func registerSample(reg *sessions.Registry, sessionID, mode string, info map[string]any, stats sessions.LiveStats) sessions.SessionInfo {
+// sampleUUID and sampleID are the identity of the sample session called name.
+func sampleUUID(name string) uuid.UUID {
+	sum := sha256.Sum256([]byte(name))
+	var id uuid.UUID
+	copy(id[:], sum[:])
+	return id
+}
+
+func sampleID(name string) string { return sampleUUID(name).String() }
+
+func registerSample(reg *sessions.Registry, name, mode string, info map[string]any, stats sessions.LiveStats) sessions.SessionInfo {
 	si := sessions.SessionInfo{
-		SessionID:    sessionID,
-		ServerLogID:  "logid-" + sessionID,
-		SessionUUID:  uuid.MustParse("11111111-2222-3333-4444-555555555555"),
+		SessionID:    sampleID(name),
+		ServerLogID:  "logid-" + name,
+		SessionUUID:  sampleUUID(name),
 		Mode:         mode,
 		RemoteAddr:   "10.0.0.5:54321",
 		StartedAt:    time.Date(2026, 4, 30, 14, 22, 11, 0, time.UTC),
@@ -248,7 +259,7 @@ func TestList_PopulatedRegistry(t *testing.T) {
 		t.Fatalf("count=%d sessions=%d, want 1/1", out.Count, len(out.Sessions))
 	}
 	got := out.Sessions[0]
-	if got.SessionID != "sess-A" || got.SubmitUser != "alice" || got.Command != "/usr/bin/vim" {
+	if got.SessionID != sampleID("sess-A") || got.SubmitUser != "alice" || got.Command != "/usr/bin/vim" {
 		t.Fatalf("unexpected summary: %+v", got)
 	}
 	if got.MessagesReceived != 12 {
@@ -258,6 +269,7 @@ func TestList_PopulatedRegistry(t *testing.T) {
 
 func TestGet_ByUUID(t *testing.T) {
 	srv, reg := newTestServer(t, "tok")
+	srv.cfg.ExposeSensitiveFields = true
 	ts := withTestServer(t, srv)
 
 	registerSample(reg, "sess-A", "local", map[string]any{
@@ -265,12 +277,12 @@ func TestGet_ByUUID(t *testing.T) {
 		"runargv":    []string{"vim", "/etc/hosts"},
 	}, sessions.LiveStats{MessagesReceived: 7, BytesReceived: 1024, SessionDir: "/var/log/x"})
 
-	body := authedGet(t, ts.URL+"/api/v1/sessions/sess-A", "tok")
+	body := authedGet(t, ts.URL+"/api/v1/sessions/"+sampleID("sess-A"), "tok")
 	var out sessionDetail
 	if err := json.Unmarshal(body, &out); err != nil {
 		t.Fatalf("decode: %v\nbody=%s", err, body)
 	}
-	if out.SessionID != "sess-A" {
+	if out.SessionID != sampleID("sess-A") {
 		t.Fatalf("SessionID = %q", out.SessionID)
 	}
 	if out.Live.MessagesReceived != 7 || out.Live.BytesReceived != 1024 || out.Live.SessionDir != "/var/log/x" {
@@ -284,19 +296,15 @@ func TestGet_ByUUID(t *testing.T) {
 	}
 }
 
-func TestGet_ByServerLogID(t *testing.T) {
+// The log_id resumes a session, so the API does not deal in it at all.
+func TestGet_ByServerLogIDIsNotFound(t *testing.T) {
 	srv, reg := newTestServer(t, "tok")
-	ts := withTestServer(t, srv)
 
 	registerSample(reg, "sess-A", "relay", map[string]any{}, sessions.LiveStats{})
 
-	body := authedGet(t, ts.URL+"/api/v1/sessions/logid-sess-A", "tok")
-	var out sessionDetail
-	if err := json.Unmarshal(body, &out); err != nil {
-		t.Fatalf("decode: %v\nbody=%s", err, body)
-	}
-	if out.SessionID != "sess-A" {
-		t.Fatalf("SessionID = %q, want sess-A (lookup by ServerLogID)", out.SessionID)
+	rec := serve(t, srv, http.MethodGet, "/api/v1/sessions/logid-sess-A", "Bearer tok")
+	if rec.Code != http.StatusNotFound {
+		t.Fatalf("status = %d, want 404: %s", rec.Code, rec.Body)
 	}
 }
 
