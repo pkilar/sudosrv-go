@@ -27,7 +27,7 @@ const SyslogTag = "logsh"
 func Alertf(p syslog.Priority, format string, args ...any) {
 	// What is reported quotes log servers and the files of other accounts.
 	msg := Printable(fmt.Sprintf(format, args...))
-	if w, err := syslog.New(p|syslog.LOG_AUTHPRIV, SyslogTag); err == nil {
+	if w, err := SystemLog(p|syslog.LOG_AUTHPRIV, SyslogTag); err == nil {
 		_, _ = w.Write([]byte(msg))
 		_ = w.Close()
 	}

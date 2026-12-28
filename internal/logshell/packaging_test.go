@@ -6,7 +6,9 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
+	"sync"
 	"testing"
 )
 
@@ -75,9 +77,7 @@ func (fr *fakeRoot) run(t *testing.T, args ...string) (string, error) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// Executed directly via its shebang rather than through an interpreter: the
-	// args are fixed test literals, but there is no reason to introduce a shell.
-	cmd := exec.Command(abs, args...)
+	cmd := awayFromSystemLog(abs, args...)
 	cmd.Env = append(os.Environ(),
 		"ROOT="+fr.dir,
 		"SBINDIR=/usr/sbin",
@@ -87,6 +87,33 @@ func (fr *fakeRoot) run(t *testing.T, args ...string) (string, error) {
 	)
 	out, err := cmd.CombinedOutput()
 	return string(out), err
+}
+
+// hideSystemLog runs its arguments with nothing to hear them on /dev/log, and
+// with none of the capabilities it needed to arrange that.
+var hideSystemLog = []string{
+	"unshare", "--map-current-user", "--keep-caps", "--mount", "sh", "-c",
+	`mount --bind /dev/null /dev/log && exec setpriv --inh-caps=-all --ambient-caps=-all -- "$@"`, "sh",
+}
+
+var canHideSystemLog = sync.OnceValue(func() bool {
+	probe := append(slices.Clone(hideSystemLog), "true")
+	return exec.Command(probe[0], probe[1:]...).Run() == nil
+})
+
+// awayFromSystemLog builds the command for a program that writes to the system
+// log itself. usermod(8) records every account it changes, and the scratch
+// accounts here are named like real ones ("root"), so the program gets a mount
+// namespace of its own in which /dev/log leads nowhere. Where the host allows no
+// such namespace the program runs as it is.
+//
+// The script is executed directly through its shebang either way.
+func awayFromSystemLog(path string, args ...string) *exec.Cmd {
+	argv := append([]string{path}, args...)
+	if canHideSystemLog() {
+		argv = append(slices.Clone(hideSystemLog), argv...)
+	}
+	return exec.Command(argv[0], argv[1:]...)
 }
 
 func (fr *fakeRoot) read(t *testing.T, rel string) string {

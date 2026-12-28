@@ -155,7 +155,7 @@ func (c *CommandLog) Bind(meta SessionMeta, logID string) {
 	c.Start(logID, meta.Command)
 }
 
-func dialCommandSyslog(cfg CommandLogConfig) (*syslog.Writer, int, error) {
+func dialCommandSyslog(cfg CommandLogConfig) (io.WriteCloser, int, error) {
 	facility, err := eventlog.ParseFacility(cfg.SyslogFacility)
 	if err != nil {
 		return nil, 0, fmt.Errorf("command_log.syslog_facility: %w", err)
@@ -164,7 +164,7 @@ func dialCommandSyslog(cfg CommandLogConfig) (*syslog.Writer, int, error) {
 	if err != nil {
 		return nil, 0, fmt.Errorf("command_log.syslog_priority: %w", err)
 	}
-	w, err := syslog.New(facility|syslog.Priority(pri), CommandLogSyslogTag)
+	w, err := SystemLog(facility|syslog.Priority(pri), CommandLogSyslogTag)
 	if err != nil {
 		return nil, 0, fmt.Errorf("connect to syslog: %w", err)
 	}

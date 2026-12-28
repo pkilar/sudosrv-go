@@ -11,6 +11,9 @@ import (
 // supervisor re-execute this test binary (/proc/self/exe) as that supervisor,
 // instead of the binary re-running the whole suite.
 func TestMain(m *testing.M) {
+	// Before anything else, so that neither the tests nor the helper processes
+	// they re-execute write to the machine's system log.
+	logshell.SystemLog = testSystemLog.open
 	if len(os.Args) > 1 && os.Args[1] == logshell.ExpirySupervisorArg {
 		os.Exit(logshell.RunExpirySupervisor(os.Args[2:]))
 	}
