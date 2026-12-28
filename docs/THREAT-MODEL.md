@@ -126,18 +126,22 @@ documentation. (These are distinct from the conformance IDs in `docs/logsrvd-ref
 
 ## 6. Executive summary
 
-71 threats are registered. 66 are open; 6 of those follow from the design and need a design change or a deployment
-control, not a patch. The other 5 record behaviour inherited from the C server and accepted for compatibility. The
-protections that were checked and hold are listed in section 10.
+<!-- status:begin -->
+71 threats were registered by the audit. Their state now: 9 fixed, 2 partly fixed, 52 open, 3 open by design
+(these need a design change or a deployment control, not a patch) and 5 accepted for compatibility with the C
+server. The Status column of the register in section 7 is current. The takeaways below and sections 8 and 9
+describe the code as it was audited, so that each fix can be read against the fault it closes; the protections
+that were checked and hold are listed in section 10.
 
-| Severity | Count |
-|---|---|
-| Critical | 2 |
-| High | 23 |
-| Medium | 28 |
-| Low | 18 |
+| Severity | Registered | Fixed | Partly fixed | Open | Open (design) | Accepted |
+|---|---|---|---|---|---|---|
+| Critical | 2 | 1 | 1 | 0 | 0 | 0 |
+| High | 23 | 8 | 1 | 12 | 2 | 0 |
+| Medium | 28 | 0 | 0 | 26 | 1 | 1 |
+| Low | 18 | 0 | 0 | 14 | 0 | 4 |
+<!-- status:end -->
 
-What an operator should take from this:
+What an operator should take from the audit (as found; the Status column says what has changed since):
 
 1. **One unauthenticated message stops the server** (`CONN-1`). An `AcceptMessage` whose session cannot be created
    (for example `submituser=".."`) leaves a typed-nil session behind; the connection's deferred cleanup dereferences
@@ -169,6 +173,8 @@ What an operator should take from this:
 
 Status: **Open** = defect, not fixed · **Open (design)** = follows from the architecture, needs a design change or a
 deployment control · **Accepted (C parity)** = same as `sudo_logsrvd`, kept for compatibility, compensate by deployment.
+**Fixed** = closed, with the test that reproduces it in the tree · **Partly fixed** = part of the threat is closed; a
+later change in this series closes the rest, or the row says what remains.
 
 ### Protocol handler (CONN)
 
@@ -493,7 +499,7 @@ The "regression test" column reflects the suite after this review, which added t
 
 ## 11. Recommendations & roadmap
 
-**P0: before the next deployment**
+**P0: before the next deployment** (done)
 
 1. `CONN-1`: nil-safe session assignment and a per-connection `recover`.
 2. `RLY-1`, `RLY-2`: commit points only after a durable journal write; latch write errors; drain on shutdown.
