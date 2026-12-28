@@ -41,7 +41,8 @@ type AuthInfo struct {
 	Certificate *ssh.Certificate
 
 	// Verified reports that Certificate's signature was checked against a
-	// configured user CA (Config.VerifyAuthInfo). ParseAuthInfo never sets it:
+	// configured user CA, and its validity against the clock
+	// (Config.VerifyAuthInfo). ParseAuthInfo never sets it:
 	// without that check a certificate is only a claim, and ApplyAuthInfo
 	// records it as one instead of naming anybody from it.
 	Verified bool
@@ -68,7 +69,10 @@ type AuthInfo struct {
 	// identifier available when it was a plain key.
 	KeyFingerprint string
 
-	// ValidBefore and Extensions retain the CA-signed session expiry policy.
+	// ValidAfter and ValidBefore bound the certificate's validity, in seconds
+	// since the epoch. ValidBefore and Extensions also carry the CA-signed
+	// session expiry policy.
+	ValidAfter  uint64
 	ValidBefore uint64
 	Extensions  map[string]string
 }
@@ -202,6 +206,7 @@ func ParseAuthInfo(raw []byte) (AuthInfo, error) {
 				Principals:     cert.ValidPrincipals,
 				CAFingerprint:  ssh.FingerprintSHA256(cert.SignatureKey),
 				KeyFingerprint: ssh.FingerprintSHA256(cert),
+				ValidAfter:     cert.ValidAfter,
 				ValidBefore:    cert.ValidBefore,
 				Extensions:     cert.Extensions,
 			}, nil

@@ -112,9 +112,12 @@ accepted although its inherited certificate has expired.
 A certificate names a person in the record only when one of the CA keys in the
 file set by
 .I trusted_user_ca_keys
-signed it. Without the setting, the session is recorded as
+signed it and it is valid when the session starts.
+Otherwise, and without the setting, the session is recorded as
 .B publickey\-cert\-unverified
 and attributed to nobody.
+logsh cannot tell whether the certificate is the one that authenticated this
+connection.
 .PP
 An entry in
 .I record_users

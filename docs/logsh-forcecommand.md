@@ -430,6 +430,8 @@ logsh_cert_keyid        jsmith@CORP.EXAMPLE.COM
 logsh_cert_serial       20260819000137
 logsh_cert_ca           SHA256:FF270WGkZMiYH/uz…
 logsh_cert_principals   ["root-web","root-everywhere"]
+logsh_cert_valid_after  2026-08-19T08:00:00Z
+logsh_cert_valid_before 2026-08-19T16:00:00Z
 logsh_auth_method       publickey-cert
 logsh_ssh_command       internal-sftp -l INFO -f AUTH
 logsh_ssh_client        10.20.30.41 51234
@@ -485,7 +487,8 @@ trusted_user_ca_keys: /etc/ssh/trusted_user_ca_keys
 
 The file and its directory must be owned by root and writable by nobody else.
 logsh runs as the session user, so the file also has to be readable by that
-user. Without this setting, or if the signature does not verify, `submituser` is
+user. Without this setting, if the signature does not verify, or if the
+certificate is not valid when the session starts, `submituser` is
 left as the account and the record carries only what the certificate claims:
 
 ```
@@ -493,13 +496,26 @@ logsh_auth_method             publickey-cert-unverified
 logsh_unverified_cert_keyid   jsmith@CORP.EXAMPLE.COM
 logsh_unverified_cert_serial  20260819000137
 logsh_unverified_cert_ca      SHA256:FF270WGkZMiYH/uz…
+logsh_unverified_cert_valid_after   2026-08-19T08:00:00Z
+logsh_unverified_cert_valid_before  2026-08-19T16:00:00Z
 ```
 
-logsh also logs this at `crit`. Alert on it: on a host configured correctly it
-means somebody ran `logsh-entry` with a certificate of their own making, or a CA
-is missing from the file. `logsh -selftest` warns when the file cannot be used.
-The certificate's validity period is not checked for attribution, because sshd
-checked it when the connection authenticated and the connection may outlive it.
+logsh also logs this at `crit`, with the reason. Alert on it: on a host
+configured correctly it means somebody ran `logsh-entry` with a certificate of
+their own making or an old one, a CA is missing from the file, or a connection
+opened while the certificate was valid (`ControlMaster`) started another session
+after it ran out. `logsh -selftest` warns when the file cannot be used.
+
+sshd checks the validity period when a connection authenticates. logsh checks it
+again when the session starts, because certificates are not secret and an
+expired copy must not name its holder. A bound that is not set is recorded as
+`always` or `forever`.
+
+One limit remains. logsh cannot bind the certificate to the key that
+authenticated this connection: it shows that a trusted CA issued it and that it
+is in date, and relies on `SSH_USER_AUTH` naming the file sshd wrote for who
+presented it. Somebody who can run `logsh-entry` with an environment of their own
+can present another person's certificate while it is still valid.
 
 logsh reads the file named by `SSH_USER_AUTH` only if it is a regular file (not
 a symbolic link), owned by the session user or root and not writable by group or

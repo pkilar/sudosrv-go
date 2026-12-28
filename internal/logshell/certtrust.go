@@ -10,7 +10,6 @@ import (
 	"os"
 	"slices"
 	"strings"
-	"time"
 
 	"golang.org/x/crypto/ssh"
 )
@@ -19,19 +18,20 @@ import (
 // certificate can name anybody.
 var ErrNoTrustedUserCA = errors.New("trusted_user_ca_keys is not set")
 
-// VerifyAuthInfo sets auth.Verified when auth carries a user certificate signed
-// by one of the keys in the trusted_user_ca_keys file, and returns the reason
-// when a certificate cannot be verified. Anything that is not a certificate
+// VerifyAuthInfo sets auth.Verified when auth carries a user certificate, valid
+// now, signed by one of the keys in the trusted_user_ca_keys file, and returns
+// the reason when a certificate cannot be verified. Anything that is not a certificate
 // names nobody and is left alone.
 //
 // The file and its directory must belong to ownerUID and be writable by nobody
 // else; production passes RequiredOwnerUID. A session user who could write it
 // could trust a CA of their own.
 //
-// The certificate's validity window is deliberately not compared with the clock.
-// sshd did that when the connection authenticated, and a connection (and a
-// multiplexed session on it) may outlive the certificate. Expiry enforcement is
-// CertificateDeadline's job.
+// The certificate must be valid now, as the session starts. sshd checked that
+// when the connection authenticated, but that is not known here: logsh-entry can
+// be run by hand with a copy of an old certificate, which is no secret. So a
+// later session of a connection that has outlived its certificate names nobody
+// either. Ending a session at expiry is CertificateDeadline's job.
 //
 // A verified signature proves that the CA issued the certificate, not that this
 // session authenticated with it: certificates are not secret. That rests on
@@ -63,9 +63,6 @@ func (c *Config) VerifyAuthInfo(auth *AuthInfo, ownerUID uint32) error {
 		// sshd has already applied the critical options; an unknown one is no
 		// reason to doubt who the certificate names.
 		SupportedCriticalOptions: slices.Collect(maps.Keys(cert.CriticalOptions)),
-		Clock: func() time.Time {
-			return time.Unix(int64(cert.ValidAfter), 0) // #nosec G115 -- a value out of range is rejected by CheckCert
-		},
 	}
 	principal := ""
 	if len(cert.ValidPrincipals) > 0 {

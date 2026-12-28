@@ -18,6 +18,8 @@ import (
 	"syscall"
 	"time"
 	"unicode/utf8"
+
+	"golang.org/x/crypto/ssh"
 )
 
 // SessionInfo is what the forced-command entry point learns from sshd.
@@ -312,8 +314,8 @@ func (m *SessionMeta) ApplyAuthInfo(info SessionInfo, stripRealms []string) {
 }
 
 // authInfoMessages describes the session's credential. An unverified
-// certificate is only a claim, so its key ID, serial and CA are sent under
-// names that no reader can take for attribution.
+// certificate is only a claim, so its key ID, serial, CA and validity are sent
+// under names that no reader can take for attribution.
 func authInfoMessages(a AuthInfo) []*pb.InfoMessage {
 	if a.Method == "" {
 		return nil
@@ -335,6 +337,11 @@ func authInfoMessages(a AuthInfo) []*pb.InfoMessage {
 	if a.CAFingerprint != "" {
 		msgs = append(msgs, strInfo(prefix+"ca", a.CAFingerprint))
 	}
+	if a.Method == AuthMethodCert {
+		msgs = append(msgs,
+			strInfo(prefix+"valid_after", certTime(a.ValidAfter, 0, "always")),
+			strInfo(prefix+"valid_before", certTime(a.ValidBefore, ssh.CertTimeInfinity, "forever")))
+	}
 	if unverified {
 		return msgs
 	}
@@ -347,6 +354,21 @@ func authInfoMessages(a AuthInfo) []*pb.InfoMessage {
 		}})
 	}
 	return msgs
+}
+
+// certTime writes one bound of a certificate's validity: the word for no bound,
+// the time in UTC, or the number itself where that is no time RFC 3339 can
+// write.
+func certTime(seconds, unbounded uint64, word string) string {
+	// The last second of the year 9999.
+	const latest = 253402300799
+	switch {
+	case seconds == unbounded:
+		return word
+	case seconds > latest:
+		return strconv.FormatUint(seconds, 10)
+	}
+	return time.Unix(int64(seconds), 0).UTC().Format(time.RFC3339)
 }
 
 // stripRealm removes a trailing Kerberos realm from a certificate key ID when

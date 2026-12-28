@@ -117,6 +117,9 @@ func TestOnlyACertificateFromATrustedCANamesTheHuman(t *testing.T) {
 		"CA file missing":            {&Config{TrustedUserCAKeys: filepath.Join(t.TempDir(), "absent")}, genuine},
 		"CA file holds no key":       {caConfig(t, "# nothing\nnot a key\n"), genuine},
 		"CA file for some other key": {caConfig(t, pubLine(newTestSigner())), genuine},
+		// Anybody can hold a copy of a certificate that has run out.
+		"expired":       {trusting, f.make(time.Now().Add(-time.Hour), nil, nil)},
+		"not yet valid": {trusting, f.make(later, func(c *ssh.Certificate) { c.ValidAfter = uint64(time.Now().Add(time.Minute).Unix()) }, nil)},
 	} {
 		t.Run(name, func(t *testing.T) {
 			user, values, err := attributed(t, tc.cfg, tc.cert)
@@ -126,8 +129,7 @@ func TestOnlyACertificateFromATrustedCANamesTheHuman(t *testing.T) {
 
 	// sshd accepted these; the certificate still says who authenticated.
 	for name, cert := range map[string]*ssh.Certificate{
-		"current":                        genuine,
-		"expired since sshd accepted it": f.make(time.Now().Add(-time.Hour), nil, nil),
+		"current": genuine,
 		"with critical options": f.make(later, func(c *ssh.Certificate) {
 			c.CriticalOptions = map[string]string{"source-address": "10.0.0.0/8", "force-command": "/usr/sbin/logsh-entry", "new-option@example": ""}
 		}, nil),
