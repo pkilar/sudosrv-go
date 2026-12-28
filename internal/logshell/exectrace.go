@@ -143,11 +143,20 @@ func readExecEvent(pid int) ExecEvent {
 			}
 		}
 	}
+	// Not every process can be looked at: without CAP_SYS_PTRACE root is refused
+	// one that took another group by executing a setgid program, or that may not
+	// read the file it runs. The record then has only the arguments, which the
+	// caller chose, and says so.
 	if exe, err := os.Readlink(base + "/exe"); err == nil {
 		ev.Exe = exe
+	} else {
+		ev.Unsure = unlooked
 	}
 	return ev
 }
+
+// unlooked marks the record of a program whose file the tracer could not see.
+const unlooked = "the file that ran could not be looked at: CMD is what its caller named it, which need not be that file"
 
 // tracedChild is a child process running under exec tracing.
 type tracedChild struct {

@@ -13,6 +13,8 @@ import (
 	"syscall"
 	"testing"
 	"time"
+
+	"golang.org/x/sys/unix"
 )
 
 // The tracer decides from a path whether to let a process go, and the kernel
@@ -335,6 +337,18 @@ func TestAPrivilegedProgramByAChangeablePathIsNotVouchedFor(t *testing.T) {
 			// An exit code of its own, so that the shell waits for it.
 			run := runTraced(t, exec.Command(bashPath(t), "-c", tc.path+" -l "+user+" >/dev/null 2>&1; :"))
 			got := run.unfollowed()
+			// Root keeps privilege under a tracer and nothing is let go: it
+			// reaches here only where the program changes its group. Its record
+			// names the file that ran, or says that it could not be looked at.
+			if os.Geteuid() == 0 {
+				named := slices.IndexFunc(run.events, func(e ExecEvent) bool {
+					return slices.Contains(e.Argv, tc.path)
+				})
+				if len(got) != 0 || named < 0 || run.events[named].Exe != chage && run.events[named].Unsure != unlooked {
+					t.Errorf("want nothing let go, and %s named or marked as not looked at:%s", chage, run.dump())
+				}
+				return
+			}
 			// Without kcmp, which container seccomp profiles refuse, nothing
 			// rules out that another process can rewrite the path.
 			doubt := tc.doubt || !canCompareMemory()
@@ -516,4 +530,31 @@ func TestCommandLogSaysWhatMayBeMissing(t *testing.T) {
 func canCompareMemory() bool {
 	_, err := kcmp(os.Getpid(), os.Getpid(), kcmpVM)
 	return err == nil
+}
+
+// The arguments are the caller's to choose, so a record with nothing but them
+// must not pass for one that names the file. A process that has ended and is
+// not yet reaped cannot be looked at, whoever asks.
+func TestRecordSaysWhenTheFileCouldNotBeLookedAt(t *testing.T) {
+	cmd := exec.Command(bashPath(t), "-c", ":")
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = cmd.Wait() }()
+	var info unix.Siginfo
+	for {
+		err := unix.Waitid(unix.P_PID, cmd.Process.Pid, &info, unix.WEXITED|unix.WNOWAIT, nil)
+		if err == nil {
+			break
+		}
+		if !errors.Is(err, unix.EINTR) {
+			t.Fatal(err)
+		}
+	}
+	if ev := readExecEvent(cmd.Process.Pid); ev.Exe != "" || ev.Unsure != unlooked {
+		t.Errorf("of a process that cannot be looked at: exe %q, unsure %q", ev.Exe, ev.Unsure)
+	}
+	if ev := readExecEvent(os.Getpid()); ev.Exe == "" || ev.Unsure != "" {
+		t.Errorf("of a process that can: exe %q, unsure %q", ev.Exe, ev.Unsure)
+	}
 }
