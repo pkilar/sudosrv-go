@@ -51,6 +51,11 @@ type Handler struct {
 	registry  *sessions.Registry // optional; nil when the management API is disabled
 	startedAt time.Time          // server-side connection start time
 	isTLS     bool
+	// clock is what the final commit_point of a shutdown is taken from.
+	clock commitClock
+	// sessionClosed and sessionCloseErr keep the outcome of closeSession.
+	sessionClosed   bool
+	sessionCloseErr error
 	// finished is set once a reject or alert that opened no session has been
 	// stored: C's FINISHED state, in which every further message is refused.
 	finished bool
@@ -258,9 +263,8 @@ func (h *Handler) Handle() {
 				}
 				metrics.Global.DecrementActiveSessions()
 			}
-			if err := h.session.Close(); err != nil {
-				slog.Error("Failed to close session", "error", err, "remote_addr", h.conn.RemoteAddr())
-			}
+			// Failures are logged there.
+			_ = h.closeSession()
 			// At shutdown the process exits once the handlers have returned, so
 			// stay until the session's background work has stopped too. At any
 			// other time it carries on without the connection.
@@ -314,7 +318,7 @@ func (h *Handler) Handle() {
 		select {
 		case <-h.ctx.Done():
 			slog.Info("Connection handler stopping due to context cancellation", "remote_addr", h.conn.RemoteAddr())
-			h.announceShutdown()
+			h.announceShutdown(nil)
 			return
 		default:
 		}
@@ -368,7 +372,7 @@ func (h *Handler) Handle() {
 				// A client that ended its stream has had everything it sent
 				// read, so this close answers it.
 				if !errors.Is(err, io.EOF) {
-					h.announceShutdown()
+					h.announceShutdown(nil)
 				}
 				return
 			default:
@@ -384,7 +388,7 @@ func (h *Handler) Handle() {
 		// the handler past shutdown — see Server.Wait's bounded grace period.
 		if err := h.waitForRateToken(h.ctx); err != nil {
 			slog.Debug("Connection handler stopping while rate-limited", "remote_addr", h.conn.RemoteAddr(), "error", err)
-			h.announceShutdown()
+			h.announceShutdown(clientMsg)
 			return
 		}
 
@@ -415,6 +419,12 @@ func (h *Handler) Handle() {
 				slog.Error("Error processing message", "error", err, "remote_addr", h.conn.RemoteAddr(),
 					"message_errors", metrics.Global.GetMessageErrors())
 			}
+			// A message given up because of the shutdown was not stored in
+			// part, so what came before it still stands. After any other
+			// failure nothing more is acknowledged.
+			if shuttingDown && errors.Is(err, context.Canceled) && !h.sendFinalCommitPoint(clientMsg) {
+				return
+			}
 			errMsg := &pb.ServerMessage{Type: &pb.ServerMessage_Error{Error: errText}}
 			_ = h.writeServerMessage(errMsg)
 			return
@@ -430,6 +440,9 @@ func (h *Handler) Handle() {
 				}
 				slog.Error("Failed to write server message", "error", err, "remote_addr", h.conn.RemoteAddr())
 				return
+			}
+			if point := serverMsg.GetCommitPoint(); point != nil {
+				h.clock.acknowledged(point)
 			}
 			// An error reply ends the exchange, as in C, which closes the
 			// connection once the error is written (logsrvd/logsrvd.c,
@@ -466,12 +479,15 @@ func (h *Handler) Handle() {
 // one that has stopped reading cannot hold the shutdown up.
 const shutdownWriteTimeout = time.Second
 
-// announceShutdown tells a client whose exchange is not finished that it is
-// being cut off. Without this the close looks like a server that took
-// everything, which for a session it never acknowledges is all a client has to
-// go on. C sends nothing here (logsrvd/logsrvd.c, server_shutdown).
-func (h *Handler) announceShutdown() {
-	if h.finished {
+// announceShutdown tells a client whose exchange is not finished what of its
+// session is stored, and that it is being cut off. Without the error the close
+// looks like a server that took everything, which for a session it never
+// acknowledges is all a client has to go on. C sends the final commit_point
+// and closes without an error (logsrvd/logsrvd.c, server_shutdown).
+//
+// unstored is as for sendFinalCommitPoint.
+func (h *Handler) announceShutdown(unstored *pb.ClientMessage) {
+	if h.finished || !h.sendFinalCommitPoint(unstored) {
 		return
 	}
 	msg := &pb.ServerMessage{Type: &pb.ServerMessage_Error{Error: logsrvclient.ShutdownReason}}
@@ -779,6 +795,7 @@ func (h *Handler) storeInSession(clientMsg *pb.ClientMessage) (*pb.ServerMessage
 	case resp.GetError() != "":
 		h.recordUnstored(clientMsg, resp.GetError())
 	default:
+		h.clock.record(clientMsg, h.config.Server.Mode == "local" && h.config.LocalStorage.FsyncOnCommit)
 		h.emitSessionEvent(clientMsg)
 	}
 	return resp, err
@@ -1189,6 +1206,7 @@ func (h *Handler) handleRestart(restartMsg *pb.RestartMessage) (*pb.ServerMessag
 		}
 		h.session = session
 		h.logID = restartMsg.GetLogId()
+		h.clock.resume(restartMsg.GetResumePoint())
 		h.recallAccept()
 		h.registerRestartSession(restartMsg, "local")
 		h.logPeer(h.logID)
@@ -1210,6 +1228,7 @@ func (h *Handler) handleRestart(restartMsg *pb.RestartMessage) (*pb.ServerMessag
 		}
 		h.session = session
 		h.logID = restartMsg.GetLogId()
+		h.clock.resume(restartMsg.GetResumePoint())
 		h.recallAccept()
 		h.registerRestartSession(restartMsg, "relay")
 		h.logPeer(h.logID)

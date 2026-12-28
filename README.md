@@ -590,11 +590,21 @@ proxy only.
 
 A server of this project that shuts down (a relay is another one's upstream)
 tells every client whose exchange is unfinished `server shutting down` before it
-closes the connection, and a relay treats that as a reason to try again.
-`sudo_logsrvd` sends nothing then, and sudo treats the message as it does a lost
-connection. A relay built before this message existed takes it for a refusal and
-parks the journal as `*.log.rejected`, so upgrade relays no later than the
-servers they forward to.
+closes the connection, and a relay treats that as a reason to try again. Sudo
+treats the message as it does a lost connection. A relay built before this
+message existed takes it for a refusal and parks the journal as
+`*.log.rejected`, so upgrade relays no later than the servers they forward to.
+
+Ahead of that message, a session with an I/O log gets one last `commit_point` if
+more of it has been stored than was acknowledged, as from `sudo_logsrvd`: the
+session is closed first, and nothing is sent if that fails. A client that goes on
+elsewhere then resends only what came after it. With `fsync_on_commit`, the
+point stops short of the first `stdin` or `ttyin` data that arrived since the
+previous one, when that data started its file. No point is sent if the server has
+read the command's exit and not stored it, but it cannot see an exit that is
+still on its way. A commit point covers session time, which an exit does not add
+to, so a client or relay can then take the whole session as stored while this
+server lacks the exit; `sudo_logsrvd` has the same limit.
 
 Before it exits, the server closes every session that is still open, so that a
 compressed recording is complete and a relay's journal is on disk, and a relay

@@ -268,10 +268,10 @@
   },
   {
    "id": "ARCH-039",
-   "status": "PARTIAL",
-   "severity": "low",
-   "go_source": "internal/server/server.go:278-340, internal/connection/hand…",
-   "notes": "On SIGTERM with an open idle session: no final commit_point (so a reconnecting client resends more I/O than after sudo_logsrvd's shutdown), shutdown always burns the full 30s failsafe, and…"
+   "status": "INTENTIONAL",
+   "severity": "informational",
+   "go_source": "internal/server/server.go (gracefulShutdown); internal/connection/handler.go (announceShutdown); internal/connection/shutdown_commit.go",
+   "notes": "A connection with an I/O log gets a final commit_point for what is stored, once the session is closed, and then, unlike C, the error \"server shutting down\" so that the close cannot pass for success. No commit_point is sent for a session that cannot be closed, or when an ExitMessage was read and not stored."
   },
   {
    "id": "ARCH-040",
@@ -1507,10 +1507,10 @@
   },
   {
    "id": "PROTO-051",
-   "status": "ABSENT",
-   "severity": "low",
-   "go_source": "internal/server/server.go:278-340; internal/connection/hand…",
-   "notes": "An active I/O session is dropped with no last commit point and shutdown takes the full 30s. For a real sudo client the end result is the same either way — C's commit point is immediately fo…"
+   "status": "INTENTIONAL",
+   "severity": "informational",
+   "go_source": "internal/connection/shutdown_commit.go; internal/connection/handler.go (announceShutdown)",
+   "notes": "The last commit point is sent as C does, if it is ahead of the previous one, within a one-second write bound, followed by the error \"server shutting down\". With fsync_on_commit it stops before stdin or ttyin data whose new file name is not yet synced."
   },
   {
    "id": "PROTO-052",

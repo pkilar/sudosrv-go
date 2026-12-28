@@ -8,20 +8,20 @@
 
 | Subsystem | Reqs | MATCH | INTENTIONAL | PARTIAL | DIVERGENT | ABSENT | NA |
 |---|--:|--:|--:|--:|--:|--:|--:|
-| [Daemon Architecture & Connection Lifecycle](01-architecture.md) | 45 | 14 | 2 | 16 | 5 | 6 | 2 |
-| [Wire Protocol & Message State Machine](02-protocol.md) | 54 | 30 | 4 | 11 | 6 | 1 | 2 |
+| [Daemon Architecture & Connection Lifecycle](01-architecture.md) | 45 | 14 | 3 | 15 | 5 | 6 | 2 |
+| [Wire Protocol & Message State Machine](02-protocol.md) | 54 | 30 | 5 | 11 | 6 | 0 | 2 |
 | [Configuration Surface & Defaults](03-configuration.md) | 69 | 16 | 17 | 10 | 8 | 13 | 5 |
 | [Local I/O Log Storage Format](04-local-storage.md) | 51 | 26 | 5 | 11 | 7 | 2 | 0 |
 | [Relay Mode & Store-and-Forward](05-relay.md) | 54 | 24 | 10 | 8 | 6 | 1 | 5 |
 | [TLS, Authentication & Security Posture](06-tls-and-security.md) | 41 | 13 | 2 | 14 | 3 | 8 | 1 |
 | [Producer-Side Recording & Timing](07-producer.md) | 8 | 7 | 0 | 0 | 1 | 0 | 0 |
-| **Total** | **322** | **130** | **40** | **70** | **36** | **31** | **15** |
+| **Total** | **322** | **130** | **42** | **69** | **36** | **30** | **15** |
 
 Severity of the 177 requirements that are not `MATCH`/`NA`:
 
 | breaking | high | medium | low | informational |
 |--:|--:|--:|--:|--:|
-| 0 | 0 | 0 | 139 | 38 |
+| 0 | 0 | 0 | 137 | 40 |
 
 ## Priority findings
 
@@ -75,7 +75,7 @@ Spec: [`01-architecture.md`](01-architecture.md)
 | `ARCH-036` | State admissibility per message type | PARTIAL | low | `internal/connection/handler.go (dispatchMessage, Handle)` | Every message type gets C's answer in every state it is read in, "protocol error" in a session without an I/O log included. Nothing is processed after the ExitMessage, where C still works t… |
 | `ARCH-037` | State transitions on Accept/Reject/Restart | PARTIAL | low | `internal/connection/handler.go:713-784, internal/connection…` | After a denied command the socket lingers until the client closes it — which the stock client does. Only a non-stock peer leaks a slot, and now that idle_timeout defaults to off it leaks in… |
 | `ARCH-038` | Error reporting shuts down reads and closes after the error… | PARTIAL | low | `internal/connection/handler.go:261-270, internal/connection…` | sudo shows the user 'Internal Server Error' for every server-side failure, so client-side diagnosis requires correlating with the server's own log. |
-| `ARCH-039` | Graceful shutdown on `SIGINT`/`SIGTERM` | PARTIAL | low | `internal/server/server.go:278-340, internal/connection/hand…` | On SIGTERM with an open idle session: no final commit_point (so a reconnecting client resends more I/O than after sudo_logsrvd's shutdown), shutdown always burns the full 30s failsafe, and… |
+| `ARCH-039` | Graceful shutdown on `SIGINT`/`SIGTERM` | INTENTIONAL | informational | `internal/server/server.go (gracefulShutdown); internal/conn…` | A connection with an I/O log gets a final commit_point for what is stored, once the session is closed, and then, unlike C, the error "server shutting down" so that the close cannot pass for… |
 | `ARCH-040` | Shutdown terminates on last-connection-freed or a 10 s fail… | PARTIAL | low | `internal/server/server.go:322-339, cmd/sudosrv/main.go:28` | An idle connected client makes the 30s failsafe the only exit path, tripling C's worst-case stop time. Relevant to TimeoutStopSec=30s in the shipped unit, which it exactly meets. |
 | `ARCH-041` | Connection teardown order and resource release | MATCH | none | `internal/connection/handler.go:161-186, internal/storage/se…` | — |
 | `ARCH-042` | `connection_close` store-and-forward handoff and journal cl… | MATCH | none | `internal/relay/session.go:236-300, internal/relay/session.g…` | — |
@@ -139,7 +139,7 @@ Spec: [`02-protocol.md`](02-protocol.md)
 | `PROTO-048` | A relay passes `log_id` through unmodified | NA | none | `internal/relay/session.go:156-158,195-235` | There is no upstream log_id to pass through: the store-and-forward design hands the downstream client a relay-local base64(UUID) at accept time and only contacts the upstream after the clie… |
 | `PROTO-049` | EOF from the client closes the connection; it is only "expe… | PARTIAL | low | `internal/connection/handler.go:238-249,184-186` | At the default info level a session truncated mid-command is indistinguishable from a clean one in the server log — only the generic "Connection closed" line appears. |
 | `PROTO-050` | Writes carry the server timeout; reads have none | MATCH | none | `internal/connection/handler.go:231-236,304-348; internal/co…` | — |
-| `PROTO-051` | On shutdown, I/O-logging connections get one last commit po… | ABSENT | low | `internal/server/server.go:278-340; internal/connection/hand…` | An active I/O session is dropped with no last commit point and shutdown takes the full 30s. For a real sudo client the end result is the same either way — C's commit point is immediately fo… |
+| `PROTO-051` | On shutdown, I/O-logging connections get one last commit po… | INTENTIONAL | informational | `internal/connection/shutdown_commit.go; internal/connection…` | The last commit point is sent as C does, if it is ahead of the previous one, within a one-second write bound, followed by the error "server shutting down". With fsync_on_commit it stops bef… |
 | `PROTO-052` | `InfoMessage` values may be int64, string, string list, or… | INTENTIONAL | low | `internal/protocol/validate.go (ValidateInfoBounds); interna…` | Stricter than C on the info list of an Accept, Reject or Alert. The server refuses the whole message, in both modes, with nothing stored or journalled, when a key is sent twice, contains a… |
 | `PROTO-053` | `TimeSpec.tv_sec` is int64 and `tv_nsec` is int32 | INTENTIONAL | low | `internal/protocol/validate.go (checkEventTime, validTimeSpe…` | The field types match. Unlike C, which checks no range on submit_time or alert_time, both must be normalised and non-negative like every other TimeSpec; a message that fails is refused. |
 | `PROTO-054` | `AcceptMessage`, `RejectMessage` and `AlertMessage` info va… | INTENTIONAL | low | `internal/protocol/validate.go (ValidateInfoBounds)` | The string limits match upstream 5e3b8b04a and are inclusive (255 user/group, 1023 host, 4095 path); a longer string refuses the message. A runuid or rungid outside 0 <= id < 4294967295, an… |
