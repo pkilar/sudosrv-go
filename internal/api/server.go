@@ -247,12 +247,14 @@ func (s *Server) handleGet(w http.ResponseWriter, r *http.Request) {
 }
 
 // relayStatus is the response of the relay endpoint: the journals in the relay
-// cache that no session is writing. A parked one needs an operator.
+// cache that no session is writing, and the copies of what restarts cut from
+// journals. A parked journal or a cut copy needs an operator.
 type relayStatus struct {
 	Waiting    int64 `json:"journals_waiting"`
 	Rejected   int64 `json:"journals_rejected"`
 	Incomplete int64 `json:"journals_incomplete"`
 	Failed     int64 `json:"journals_failed"`
+	Cut        int64 `json:"journals_cut"`
 }
 
 // handleRelay responds with the state of the relay cache. All counts are zero
@@ -264,6 +266,7 @@ func (s *Server) handleRelay(w http.ResponseWriter, _ *http.Request) {
 		Rejected:   c.Rejected,
 		Incomplete: c.Incomplete,
 		Failed:     c.Failed,
+		Cut:        c.Cut,
 	})
 }
 

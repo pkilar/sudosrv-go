@@ -641,7 +641,9 @@ with the number of journals still waiting to be delivered. A parked journal you
 remove leaves the counts; one you add or rename by hand is seen at the next
 start. The periodic "Server metrics" line of a relay carries the same counts
 as `relay_journals_waiting`, `relay_journals_rejected`,
-`relay_journals_incomplete` and `relay_journals_failed`.
+`relay_journals_incomplete`, `relay_journals_failed` and `relay_journals_cut`
+(the `.cut<n>` copies a restart left, described above; the API calls it
+`journals_cut`).
 
 A panic while a journal is being forwarded does not stop the server. It is
 logged at `ERROR` with its stack, that journal stays in the cache directory, and
@@ -1090,7 +1092,7 @@ Every endpoint requires an `Authorization: Bearer <token>` header.
 |--------|------|-------------|
 | GET | `/api/v1/sessions` | Summary list of active sessions, newest first. |
 | GET | `/api/v1/sessions/{id}` | Metadata for one session, looked up by `session_id`. |
-| GET | `/api/v1/relay` | Relay cache journals no session is writing: `journals_waiting` (still to be delivered), and `journals_rejected`, `journals_incomplete` and `journals_failed` (parked, see [relay mode](#a-note-on-relay-mode-store-and-forward-only)). All zero in local mode. |
+| GET | `/api/v1/relay` | Relay cache journals no session is writing: `journals_waiting` (still to be delivered), and `journals_rejected`, `journals_incomplete` and `journals_failed` (parked), and `journals_cut` (copies of what restarts cut from journals), see [relay mode](#a-note-on-relay-mode-store-and-forward-only). All zero in local mode. |
 
 ### Example
 

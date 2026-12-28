@@ -23,6 +23,7 @@ func TestRelayEndpointReportsJournalCounts(t *testing.T) {
 	for _, name := range []string{
 		"a.log", "b.log.rejected", "c.log.incomplete", "d.log.incomplete",
 		"e.log.failed", "f.log.failed", "g.log.failed",
+		"h.log.cut1", "h.log.cut2", "i.log.cut1", "j.log.cut1", "not-a-copy.log.cutx",
 	} {
 		if err := os.WriteFile(filepath.Join(dir, name), []byte("x"), 0600); err != nil {
 			t.Fatalf("WriteFile: %v", err)
@@ -41,6 +42,7 @@ func TestRelayEndpointReportsJournalCounts(t *testing.T) {
 		"journals_rejected":   1,
 		"journals_incomplete": 2,
 		"journals_failed":     3,
+		"journals_cut":        4,
 	}
 	if !maps.Equal(got, want) {
 		t.Errorf("relay status = %v, want %v", got, want)

@@ -702,6 +702,7 @@ func (s *Server) metricsAttrs() []any {
 			"relay_journals_rejected", journals.Rejected,
 			"relay_journals_incomplete", journals.Incomplete,
 			"relay_journals_failed", journals.Failed,
+			"relay_journals_cut", journals.Cut,
 		)
 	}
 	return attrs
