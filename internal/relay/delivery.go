@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"io/fs"
 	"log/slog"
-	"os"
 	"sudosrv/internal/config"
 	"sudosrv/internal/logsrvclient"
 	"sudosrv/internal/protocol"
@@ -154,22 +153,36 @@ func (d *delivery) attemptRecovered() (retry bool, err error) {
 
 	// The .flushing name tells the next scan that a flush was interrupted.
 	flushing := d.path + FlushingSuffix
-	if err := os.Rename(d.path, flushing); err != nil {
-		if errors.Is(err, fs.ErrNotExist) {
-			d.gone(err)
-			return false, nil
-		}
+	switch err := renameNoReplace(d.path, flushing); {
+	case errors.Is(err, fs.ErrExist):
+		// Another file has that name. This one is delivered under its own.
+		slog.Warn("Another file has the mid-flush name of an orphaned journal; flushing it without renaming",
+			"path", d.path, "other", flushing)
+		flushing = d.path
+	case errors.Is(err, fs.ErrNotExist):
+		d.gone(err)
+		return false, nil
+	case err != nil:
 		slog.Error("Could not rename orphaned file for flushing", "path", d.path, "error", err)
 		return true, fmt.Errorf("could not rename orphaned file %s: %w", d.path, err)
 	}
-	// restore gives the journal its name back. Without it there is nothing to
-	// retry here: the next start's scan restores it.
+	// restore gives the journal its name back and reports whether it can be
+	// retried here. Without it the next start's scan restores it.
 	restore := func() bool {
-		if err := os.Rename(flushing, d.path); err != nil {
-			slog.Error("Failed to rename orphaned file back after flush failure", "path", flushing, "error", err)
-			return false
+		if flushing == d.path {
+			return true
 		}
-		return true
+		name, err := renameKeeping(flushing, d.path)
+		switch {
+		case err != nil:
+			slog.Error("Failed to rename orphaned file back after flush failure", "path", flushing, "error", err)
+		case name != d.path:
+			slog.Error("Another file took the name of an orphaned journal while it was being flushed; both are kept",
+				"path", d.path, "renamed_to", name)
+		default:
+			return true
+		}
+		return false
 	}
 
 	proc, err := dialUpstream(d.ctx, d.config)

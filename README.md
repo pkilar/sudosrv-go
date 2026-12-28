@@ -392,6 +392,13 @@ logged and the whole previous configuration stays in force: listeners, TLS setti
 event log and log level. The one thing a rejected reload still does is reopen the event
 logfile in force, so that logrotate's reload keeps working while the file holds a
 mistake. A logfile that only the rejected configuration names is not created.
+
+In relay mode, `relay_cache_directory` cannot change at runtime: the reload logs a
+`WARN` naming it and keeps the directory in use. A restart applies it, and does
+not move the journals left in the old one. Other `relay` settings, such as
+`upstream_host`, apply to sessions that start after the reload. Journals already
+waiting for delivery, those found at startup included, keep the settings they had
+until a restart, and a `WARN` names the keys that changed.
 Replace a CA bundle atomically (write a new file, then rename it
 into place): a bundle cut short after its first certificate still parses.
 
@@ -521,7 +528,11 @@ journals below, check them for records that did not reach the upstream, and
 delete them yourself. The startup line counts the copies as `cut`.
 
 A journal is deleted only once it has been read to its end and delivered. One
-that cannot get that far is renamed and kept, and nothing retries or removes it:
+that cannot get that far is renamed and kept, and nothing retries or removes it.
+No rename in the cache directory replaces a file. Where a name is taken, the
+journal gets a numbered one (`<uuid>.2.log`, `<uuid>.2.log.rejected`), which is
+delivered, counted or left alone as the name without the number would be. So the
+cache directory needs a filesystem that has hard links or `RENAME_NOREPLACE`.
 
 - `*.log.incomplete`: an I/O session with no `ExitMessage` whose records the
   upstream has confirmed (see below), or a journal with a
@@ -676,6 +687,11 @@ log ID and the cause instead:
 In local mode, a session whose exit was stored but whose `timing` file could not
 then be made read-only gets both its `exit` record and an alert whose reason
 starts `session record not sealed: `. The client still gets an error.
+
+In relay mode an exit can reach the journal and then fail to be sealed. The
+relay forwards it all the same, so the alert does not say `not stored`: after a
+failed close its reason starts `session record not sealed: `, and after a failed
+fsync `session record may not be durable: `. The client gets an error.
 
 ### Messages the server refuses
 

@@ -619,6 +619,10 @@ func (s *Server) commitReload(cfg *config.Config, plan *reloadPlan) {
 		s.apiCert.Store(plan.apiCert)
 	}
 
+	if cfg.Server.Mode == "relay" {
+		applyRelayReload(&s.config.Load().Relay, &cfg.Relay)
+	}
+
 	// New connections use the new config from here on.
 	s.config.Store(cfg)
 

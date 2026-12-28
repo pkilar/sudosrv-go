@@ -15,6 +15,18 @@ import (
 
 var errJournalClosed = errors.New("relay journal is closed")
 
+// ErrNotSealed and ErrNotDurable are wrapped by the error of an ExitMessage,
+// or of a record that is an exchange by itself, that is in the journal and
+// will be forwarded although nothing may be acknowledged: the journal could not
+// be closed properly. After ErrNotSealed the record has been synced. After
+// ErrNotDurable it has not, and may not survive a crash. A caller must not
+// report the record as not stored. Each error's text starts with its
+// sentinel's.
+var (
+	ErrNotSealed  = errors.New("relay journal holds the record but was not sealed")
+	ErrNotDurable = errors.New("relay journal holds the record but it may not be durable")
+)
+
 // journalFile is the part of *os.File the journal writer uses. Tests substitute
 // it to make writes, syncs and closes fail.
 type journalFile interface {
@@ -38,6 +50,7 @@ type journal struct {
 	size      int64 // length of the file up to the end of its last whole record
 	dirSynced bool  // the directory entry has been made durable
 	complete  bool  // nothing more is to come: see append
+	synced    bool  // close got every record to disk
 	err       error // first failure
 	closeErr  error // result of the first close
 }
@@ -136,6 +149,7 @@ func (j *journal) close() error {
 	var err error
 	if j.err == nil {
 		err = j.sync()
+		j.synced = err == nil
 	} else if syncErr := j.file.Sync(); syncErr != nil {
 		err = j.fail(fmt.Errorf("fsync failed relay journal %s: %w", j.path, syncErr))
 	}

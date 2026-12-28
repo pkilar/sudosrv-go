@@ -5,10 +5,12 @@ package connection
 
 import (
 	"fmt"
+	"strings"
 	"unicode/utf8"
 
 	"sudosrv/internal/eventlog"
 	"sudosrv/internal/protocol"
+	"sudosrv/internal/relay"
 	pb "sudosrv/pkg/sudosrv_proto"
 )
 
@@ -24,6 +26,10 @@ const (
 	// unsealedRecordPrefix starts the reason of the alert that says a session
 	// is stored in full but could not be marked as complete.
 	unsealedRecordPrefix = "session record not sealed: "
+
+	// undurableRecordPrefix starts the reason of the alert that says a record
+	// is held but may not survive a crash.
+	undurableRecordPrefix = "session record may not be durable: "
 )
 
 // recordRefusal writes the event-log record of an AcceptMessage that is being
@@ -74,7 +80,17 @@ func (h *Handler) recordUnstored(clientMsg *pb.ClientMessage, cause string) {
 	default:
 		return
 	}
-	h.alertSession(info, refusalReasonPrefix+what+" not stored: "+cause)
+	// A relay journal that could not be sealed holds the record all the same.
+	// The sentinel's text is matched at the start of the cause only, which no
+	// client can choose.
+	switch {
+	case strings.HasPrefix(cause, relay.ErrNotSealed.Error()):
+		h.alertSession(info, unsealedRecordPrefix+what+" is stored and will be forwarded: "+cause)
+	case strings.HasPrefix(cause, relay.ErrNotDurable.Error()):
+		h.alertSession(info, undurableRecordPrefix+what+" will be forwarded: "+cause)
+	default:
+		h.alertSession(info, refusalReasonPrefix+what+" not stored: "+cause)
+	}
 }
 
 // recordIncomplete writes the one alert that says a session stopped being

@@ -694,15 +694,19 @@ func (s *Session) journalFailed(err error) error {
 
 // seal marks the exchange complete and makes its journal durable. The record is
 // in the journal, so it gets forwarded even if this fails; an error only means
-// that nothing may be acknowledged. The caller holds s.mu, or has the session to
-// itself.
+// that nothing may be acknowledged, and wraps ErrNotSealed or ErrNotDurable.
+// The caller holds s.mu, or has the session to itself.
 func (s *Session) seal() error {
 	s.completed = true
 	noteWaiting(s.cacheFileName)
 	err := s.journal.close()
 	s.endWrite()
 	if err != nil {
-		return s.journalFailed(err)
+		state := ErrNotDurable
+		if s.journal.synced {
+			state = ErrNotSealed
+		}
+		return fmt.Errorf("%w: %w", state, s.journalFailed(err))
 	}
 	return nil
 }
@@ -813,8 +817,8 @@ func ScanOrphans(cfg *config.RelayConfig) ([]string, error) {
 		return nil, fmt.Errorf("failed to scan for in-flight relay files: %w", err)
 	}
 	for _, f := range flushingFiles {
-		restored := f[:len(f)-len(FlushingSuffix)]
-		if err := restoreFlushing(f, restored); err != nil {
+		restored, err := restoreFlushing(f, f[:len(f)-len(FlushingSuffix)])
+		if err != nil {
 			if errors.Is(err, errJournalInUse) {
 				slog.Info("Leaving mid-flush cache file to its owner", "path", f)
 				continue
@@ -843,14 +847,20 @@ func ScanOrphans(cfg *config.RelayConfig) ([]string, error) {
 }
 
 // restoreFlushing renames an abandoned mid-flush journal back to its *.log name,
-// unless it has an owner.
-func restoreFlushing(flushing, restored string) error {
+// unless it has an owner, and returns the name it gave it. Where another file
+// has the *.log name, both are kept, this one under a numbered name.
+func restoreFlushing(flushing, restored string) (string, error) {
 	claim, err := claimJournal(flushing, 0)
 	if err != nil {
-		return err
+		return "", err
 	}
 	defer claim.release()
-	return os.Rename(flushing, restored)
+	name, err := renameKeeping(flushing, restored)
+	if err == nil && name != restored {
+		slog.Warn("Another file already has the name of this mid-flush journal; both are kept and delivered",
+			"path", restored, "renamed_to", name)
+	}
+	return name, err
 }
 
 // RecoverOrphans scans and then flushes in one step. Callers that must not race
@@ -941,7 +951,7 @@ func FlushOrphanedFile(ctx context.Context, filePath string, cfg *config.RelayCo
 
 // retireCacheFile is called after flushFile finishes sending a cache file's
 // contents upstream. It removes the file. If Remove fails, the file is
-// renamed to DeliveredSuffix so orphan recovery cannot re-flush it on next
+// renamed to DeliveredSuffix, numbered if that name is taken, so orphan recovery cannot re-flush it on next
 // startup — re-flushing already-delivered messages would duplicate audit
 // records upstream, which is worse than leaking a stale on-disk file.
 func retireCacheFile(filePath string) {
@@ -951,8 +961,8 @@ func retireCacheFile(filePath string) {
 		forgetWaiting(filePath)
 		return
 	}
-	delivered := filePath + DeliveredSuffix
-	if renameErr := os.Rename(filePath, delivered); renameErr != nil {
+	delivered, renameErr := renameKeeping(filePath, filePath+DeliveredSuffix)
+	if renameErr != nil {
 		slog.Error(
 			"Failed to retire flushed cache file; orphan recovery may re-flush and duplicate upstream records",
 			"path", filePath,
@@ -973,7 +983,8 @@ func retireCacheFile(filePath string) {
 // deadLetter parks a journal that must not be retried but must not be lost
 // either, under the given suffix. Any FlushingSuffix is stripped first so the
 // result matches neither of orphan recovery's globs (*.log, *.log.flushing) and
-// the file is therefore never picked up again.
+// the file is therefore never picked up again. A journal already parked under
+// that name is left as it is, and this one gets a numbered name.
 //
 // Removing these files is deliberately left to the operator: each one is the
 // only copy of a privileged session that never reached the upstream, so the
@@ -983,13 +994,13 @@ func retireCacheFile(filePath string) {
 // spool of pending sessions would rename them out from under orphan recovery.
 func deadLetter(filePath, suffix, reason string) {
 	base := strings.TrimSuffix(filePath, FlushingSuffix)
-	target := base + suffix
-	if err := os.Rename(filePath, target); err != nil {
+	target, err := renameKeeping(filePath, base+suffix)
+	if err != nil {
 		slog.Error("Could not park undeliverable relay journal; it may be retried on the next start",
 			"path", filePath, "reason", reason, "error", err)
 		return
 	}
-	noteParked(base, suffix)
+	noteParked(strings.TrimSuffix(target, suffix), suffix)
 	slog.Warn("Relay journal parked and will NOT be retried; the session did not reach the upstream",
 		"path", target, "reason", reason)
 }
