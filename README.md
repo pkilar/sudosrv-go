@@ -240,7 +240,8 @@ Values that cannot work safely are rejected too:
 
 - **Paths** must be absolute, so that they do not depend on the directory the daemon was
   started from. `iolog_dir` may also start with `%{LIVEDIR}`.
-- **Listen addresses** must be `host:port` (`:port` for all interfaces).
+- **Listen addresses** must be `host:port` (`:port` for all interfaces; the `*` that
+  `sudo_logsrvd.conf` takes there is refused).
 - **Durations** may not be negative. `server_timeout: 0` disables that timeout, and
   `idle_timeout` is off at `0` or below. `reconnect_attempts` may not be below `-1`.
 
@@ -248,10 +249,15 @@ Two things only draw a warning at startup: a plaintext listener that is not on l
 and a `log_directory` (or, in relay mode, `relay_cache_directory`) that is writable by
 group or others or is not owned by the user the daemon runs as.
 
-`-validate` and `-dry-run` also load the certificates, keys, CA bundles and API token, and
-check the event log settings, without binding a port or creating a file. Run them as the
-service user (`sudo -u sudosrv sudosrv -validate -config /etc/sudosrv/config.yaml`), so
-that file permissions and the ownership warning reflect what the daemon will see.
+`-validate` and `-dry-run` also load the certificates, keys, CA bundles and API token,
+check the event log settings, and check that the listen hosts resolve, that the event
+logfile can be appended to or created, and that the relay cache directory can be used or
+created. They bind no port and create or change no file, so what only a start can tell is
+not covered, such as a port that is taken or an address this host does not have. Run them
+as the service user (`sudo -u sudosrv sudosrv -validate -config /etc/sudosrv/config.yaml`),
+so that file permissions and the ownership warning reflect what the daemon will see. A run
+as root does not prove that the service user can write the paths, and `-validate` says so.
+Nor does a run outside the systemd unit's sandbox show what the sandbox makes read-only.
 
 ### Mutual TLS
 

@@ -132,7 +132,7 @@ func runApplication(flags *CommandLineFlags) error {
 
 	// Handle validation-only mode
 	if *flags.Validate {
-		fmt.Printf("Configuration file %s is valid\n", *flags.ConfigFile)
+		fmt.Println(validationSummary(*flags.ConfigFile, os.Geteuid()))
 		return nil
 	}
 

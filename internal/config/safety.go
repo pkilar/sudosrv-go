@@ -30,6 +30,12 @@ func validateListenAddresses(cfg *Config) error {
 		if err != nil {
 			return fmt.Errorf("%s %q is not a host:port address: %w", a.key, a.addr, err)
 		}
+		// sudo_logsrvd.conf's wildcard. Here it would be looked up as a host
+		// name and fail when the listener is opened.
+		if host == "*" {
+			return fmt.Errorf("%s %q: \"*\" is not accepted as a wildcard host; leave the host empty (%q) "+
+				"to listen on all interfaces", a.key, a.addr, ":"+port)
+		}
 		// The port is checked too: with cgo, " 80" looks up as 80.
 		if strings.ContainsFunc(host+port, func(r rune) bool { return unicode.IsSpace(r) || unicode.IsControl(r) }) {
 			return fmt.Errorf("%s %q has white space or a control character in it", a.key, a.addr)

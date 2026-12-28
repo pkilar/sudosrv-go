@@ -147,11 +147,18 @@ func TestCheckPeerRefusesExposedPlaintextListener(t *testing.T) {
 			cfg = mutualTLSConfig(t, addr)
 			cfg.Server.TLSCheckPeer = false
 			err = Validate(cfg)
-			if _, _, splitErr := net.SplitHostPort(addr); splitErr != nil {
-				if err == nil || !strings.Contains(err.Error(), "not a host:port address") {
+			refusal := ""
+			if host, _, splitErr := net.SplitHostPort(addr); splitErr != nil {
+				refusal = "not a host:port address"
+			} else if host == "*" {
+				refusal = "wildcard"
+			}
+			switch {
+			case refusal != "":
+				if err == nil || !strings.Contains(err.Error(), refusal) {
 					t.Errorf("Validate() without tls_check_peer = %v, want the address refused", err)
 				}
-			} else if err != nil {
+			case err != nil:
 				t.Errorf("Validate() without tls_check_peer = %v, want nil", err)
 			}
 		})

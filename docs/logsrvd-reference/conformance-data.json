@@ -480,8 +480,8 @@
    "id": "CONF-024",
    "status": "DIVERGENT",
    "severity": "low",
-   "go_source": "internal/server/server.go:78,104; internal/config/config.go…",
-   "notes": "Both failures are visible; neither is silent data loss."
+   "go_source": "internal/config/safety.go (validateListenAddresses); internal/server/listeners.go",
+   "notes": "A \"*\" host in a listen address is not accepted: the configuration is refused when loaded, by -validate too, with a message to leave the host empty, which listens on all interfaces. A \"*\" upstream_host is not refused at load and fails when dialled. Both failures are visible; neither is silent data loss."
   },
   {
    "id": "CONF-025",
