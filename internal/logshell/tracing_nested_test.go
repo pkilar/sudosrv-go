@@ -5,10 +5,16 @@
 package logshell
 
 import (
+	"bufio"
 	"context"
+	"errors"
+	"fmt"
+	"io"
+	"io/fs"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"syscall"
 	"testing"
@@ -107,7 +113,61 @@ func TestRootLogshStillRecognisesARecorderThatDeniesTracing(t *testing.T) {
 	}
 	got := detectUnderHardenedRecorder(t)
 	want := detection{Kind: NestedLogsh, Session: "helper-session", Submit: "current"}
+	// Root without CAP_SYS_PTRACE, as in most containers, and root of a user
+	// namespace that was left no capability, cannot look at the recorder. Such
+	// a logsh records the session itself.
+	if !canInspectHardened(t) {
+		t.Log("a process that denies tracing cannot be inspected here (no CAP_SYS_PTRACE)")
+		want = detection{Kind: NestedNone, Submit: "current"}
+	}
 	if got != want {
 		t.Errorf("detection as root = %+v, want %+v", got, want)
 	}
+}
+
+const hardenedProbeEnv = "LOGSH_HARDENED_PROBE_TEST"
+
+// canInspectHardened asks the kernel whether this process may look at one of its
+// own user that denies tracing, as detection has to.
+func canInspectHardened(t *testing.T) bool {
+	t.Helper()
+	cmd := exec.CommandContext(t.Context(), testBinary(t), "-test.run=^TestHardenedProbeHelper$")
+	cmd.Env = append(os.Environ(), hardenedProbeEnv+"=1", "GORACE=atexit_sleep_ms=0")
+	stdin, err := cmd.StdinPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		_ = stdin.Close()
+		if err := cmd.Wait(); err != nil {
+			t.Errorf("probe helper: %v", err)
+		}
+	}()
+	if line, err := bufio.NewReader(stdout).ReadString('\n'); line != "denied\n" {
+		t.Fatalf("probe helper said %q: %v", line, err)
+	}
+	_, err = os.Stat("/proc/" + strconv.Itoa(cmd.Process.Pid) + "/exe")
+	if err != nil && !errors.Is(err, fs.ErrPermission) {
+		t.Fatal(err)
+	}
+	return err == nil
+}
+
+// TestHardenedProbeHelper denies tracing and waits for its input to end.
+func TestHardenedProbeHelper(t *testing.T) {
+	if os.Getenv(hardenedProbeEnv) == "" {
+		t.Skip("helper process only")
+	}
+	if err := DenyTracing(); err != nil {
+		t.Fatal(err)
+	}
+	fmt.Println("denied")
+	_, _ = io.Copy(io.Discard, os.Stdin)
 }
