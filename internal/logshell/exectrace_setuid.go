@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"encoding/binary"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"slices"
@@ -47,11 +48,15 @@ func isLauncher(exe string) bool {
 	return slices.Contains(launchers, filepath.Base(strings.TrimSuffix(exe, " (deleted)")))
 }
 
-// maxTracedArgs and maxTracedString bound what is read from a stopped process's
-// memory to describe an exec.
+// maxTracedArgs and maxTracedString bound what of an exec is recorded from a
+// stopped process's memory. maxCountedArgs and maxMeasuredString bound how far
+// past them it is measured: the kernel refuses an argument of 128 KiB, so an
+// exec that reaches either bound fails.
 const (
-	maxTracedArgs   = 1024
-	maxTracedString = 32 << 10
+	maxTracedArgs     = 1024
+	maxTracedString   = 32 << 10
+	maxCountedArgs    = 1 << 20
+	maxMeasuredString = 128 << 10
 )
 
 // syscallEntry is the part of struct ptrace_syscall_info the tracer reads.
@@ -80,65 +85,95 @@ func getSyscallEntry(pid int) (syscallEntry, error) {
 	return info, nil
 }
 
-// peekString reads a NUL-terminated string from a stopped tracee.
-func peekString(pid int, addr uintptr) (string, error) {
+// peekString reads a NUL-terminated string from a stopped tracee. It returns at
+// most maxTracedString bytes of it, and its whole length.
+func peekString(pid int, addr uintptr) (string, int, error) {
 	var out []byte
 	var chunk [64]byte
-	for len(out) < maxTracedString {
-		n, err := syscall.PtracePeekData(pid, addr+uintptr(len(out)), chunk[:])
-		if end := bytes.IndexByte(chunk[:n], 0); end >= 0 {
-			return string(append(out, chunk[:end]...)), nil
+	for length := 0; ; {
+		n, err := syscall.PtracePeekData(pid, addr+uintptr(length), chunk[:])
+		end := bytes.IndexByte(chunk[:n], 0)
+		got := chunk[:n]
+		if end >= 0 {
+			got = chunk[:end]
 		}
-		out = append(out, chunk[:n]...)
+		out = append(out, got[:min(len(got), maxTracedString-len(out))]...)
+		length += len(got)
+		if end >= 0 || length >= maxMeasuredString {
+			return string(out), length, nil
+		}
 		if err != nil {
-			return string(out), err
+			return string(out), length, err
 		}
 	}
-	return string(out), nil
 }
 
-// peekArgv reads a NULL-terminated argument vector from a stopped tracee. It
-// returns what it could read.
-func peekArgv(pid int, addr uintptr) []string {
-	var argv []string
-	var word [unsafe.Sizeof(uintptr(0))]byte
-	for i := range maxTracedArgs {
-		if _, err := syscall.PtracePeekData(pid, addr+uintptr(i*len(word)), word[:]); err != nil {
+// peekArgv reads a NULL-terminated argument vector of pointers of word bytes
+// from a stopped tracee. What it does not return whole it marks, both in the
+// vector and in cut, which is empty for a vector returned as it is.
+func peekArgv(pid int, addr uintptr, word int) (argv []string, cut string) {
+	var buf [8]byte
+	var count, short, longest int
+	unread := false
+	for ; count < maxCountedArgs; count++ {
+		if _, err := syscall.PtracePeekData(pid, addr+uintptr(count*word), buf[:word]); err != nil {
+			unread = true
 			break
 		}
-		var ptr uint64
-		if len(word) == 8 {
-			ptr = binary.NativeEndian.Uint64(word[:])
-		} else {
-			ptr = uint64(binary.NativeEndian.Uint32(word[:]))
+		ptr := uint64(binary.NativeEndian.Uint32(buf[:4]))
+		if word == 8 {
+			ptr = binary.NativeEndian.Uint64(buf[:])
 		}
 		if ptr == 0 {
 			break
 		}
-		arg, err := peekString(pid, uintptr(ptr))
+		if count >= maxTracedArgs {
+			continue
+		}
+		arg, length, err := peekString(pid, uintptr(ptr))
 		if err != nil {
+			unread = true
 			break
+		}
+		if length > len(arg) {
+			short++
+			longest = max(longest, length)
+			arg += fmt.Sprintf("...[truncated, argument of %d bytes]", length)
 		}
 		argv = append(argv, arg)
 	}
-	return argv
+	var notes []string
+	if count > maxTracedArgs {
+		note := fmt.Sprintf("%d arguments, %d recorded", count, maxTracedArgs)
+		notes = append(notes, note)
+		argv = append(argv, "...[truncated: "+note+"]")
+	}
+	if short > 0 {
+		notes = append(notes, fmt.Sprintf("%d of the arguments cut at %d bytes, the longest of %d", short, maxTracedString, longest))
+	}
+	if unread {
+		note := fmt.Sprintf("the arguments could not be read past the first %d", len(argv))
+		notes = append(notes, note)
+		argv = append(argv, "...[truncated: "+note+"]")
+	}
+	return argv, strings.Join(notes, "; ")
 }
 
 // execPath is the file an execve or execveat at its entry stop is about to run,
 // as a path this process can examine, and its argument vector's address. ok is
 // false for any other system call.
-func execPath(pid int, e syscallEntry) (path string, argv uintptr, ok bool) {
+func execPath(pid int, abi execABI, e syscallEntry) (path string, argv uintptr, ok bool) {
 	dirfd, pathArg := unix.AT_FDCWD, uint64(0)
 	switch e.nr {
-	case unix.SYS_EXECVE:
+	case abi.execve:
 		pathArg, argv = e.args[0], uintptr(e.args[1])
-	case unix.SYS_EXECVEAT:
+	case abi.execveat:
 		dirfd, pathArg, argv = int(int32(e.args[0])), e.args[1], uintptr(e.args[2]) // #nosec G115 -- the kernel takes an int
 	default:
 		return "", 0, false
 	}
-	name, err := peekString(pid, uintptr(pathArg))
-	if err != nil {
+	name, length, err := peekString(pid, uintptr(pathArg))
+	if err != nil || length > len(name) {
 		return "", 0, false
 	}
 	proc := "/proc/" + strconv.Itoa(pid)

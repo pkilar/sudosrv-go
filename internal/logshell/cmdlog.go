@@ -233,6 +233,12 @@ func (c *CommandLog) Exec(e ExecEvent) {
 	if e.Unfollowed != "" {
 		field(&b, "FOLLOW", "no, "+e.Unfollowed+": run without the tracer, what it does is not logged")
 	}
+	if e.Failed != "" {
+		field(&b, "EXEC", "failed, "+e.Failed+": it did not run, and tracing resumed")
+	}
+	if e.Cut != "" {
+		field(&b, "CUT", e.Cut)
+	}
 	if e.Unprivileged != "" {
 		field(&b, "PRIVILEGE", "lost, "+e.Unprivileged+" program: executed while traced")
 	}

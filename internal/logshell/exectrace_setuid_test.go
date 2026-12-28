@@ -4,6 +4,7 @@ package logshell
 
 import (
 	"bytes"
+	"errors"
 	"os"
 	"os/exec"
 	"os/user"
@@ -97,6 +98,24 @@ func TestExecHelper(t *testing.T) {
 	if mode == "replace-thread" {
 		t.Fatalf("exec: %v", execFromSecondThread(argv))
 	}
+	if failing, ok := strings.CutPrefix(mode, "fail-then-run"); ok {
+		// Too big an environment fails the exec and leaves the process as it
+		// was.
+		big := []string{"BIG=" + strings.Repeat("a", 200<<10)}
+		var err error
+		if failing == "-thread" {
+			err = onSecondThread(func() error { return syscall.Exec(argv[0], argv, big) })
+		} else {
+			err = syscall.Exec(argv[0], argv, big)
+		}
+		if !errors.Is(err, syscall.E2BIG) {
+			t.Fatalf("exec: %v, want E2BIG", err)
+		}
+		if err := exec.Command("/bin/true", "after-the-failure").Run(); err != nil {
+			t.Fatalf("run: %v", err)
+		}
+		return
+	}
 	c := exec.Command(argv[0], argv[1:]...)
 	c.Stdout, c.Stderr = os.Stdout, os.Stderr
 	if err := c.Run(); err != nil {
@@ -106,12 +125,17 @@ func TestExecHelper(t *testing.T) {
 
 // execFromSecondThread execs from a thread other than the process's first.
 func execFromSecondThread(argv []string) error {
+	return onSecondThread(func() error { return syscall.Exec(argv[0], argv, os.Environ()) })
+}
+
+// onSecondThread runs f on a thread other than the process's first.
+func onSecondThread(f func() error) error {
 	runtime.LockOSThread() // so that another goroutine gets another thread
 	if syscall.Gettid() != os.Getpid() {
-		return syscall.Exec(argv[0], argv, os.Environ())
+		return f()
 	}
 	done := make(chan error)
-	go func() { done <- execFromSecondThread(argv) }()
+	go func() { done <- onSecondThread(f) }()
 	return <-done
 }
 
@@ -194,8 +218,11 @@ func TestTracedSessionKeepsSetuidProgramsWorking(t *testing.T) {
 		cmd := exec.Command("/bin/sh", "-c", "'"+os.Args[0]+"' '-test.run=^TestExecHelper$'; echo rc=$?")
 		cmd.Env = helper.Env
 		run := runTraced(t, cmd)
+		// The host gives the program its privilege, or privilegedProbe would
+		// have skipped, so keeping it here means the tracer let go where it
+		// does not.
 		if strings.Contains(run.output, "Last password change") {
-			t.Skip("the program kept its privilege")
+			t.Fatalf("the program kept its privilege: %+v", run.events)
 		}
 		if len(run.unfollowed()) != 0 {
 			t.Fatalf("released and yet unprivileged: %+v", run.unfollowed())

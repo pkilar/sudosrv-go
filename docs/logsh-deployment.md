@@ -433,9 +433,8 @@ Known ways a command runs without a record:
 - a path swapped from a setuid program to another one in the instant between
   the tracer letting go and the kernel opening it: that program runs untraced,
   under a record naming the setuid one;
-- a shell that survives a failed `exec` of a setuid program (bash with
-  `shopt -s execfail`) is no longer traced; the record of the attempt is
-  the last one;
+- what a shell runs at once after a failed `exec` of a setuid program, if it
+  is a job of a shell with job control (see below);
 - a scheduler or service manager asked to run something (`systemd-run`, `at`,
   `cron`, a `tmux` server started elsewhere) runs it outside the session;
 - killing `logsh`, which the session user is allowed to do, ends the tracing.
@@ -450,6 +449,21 @@ SESSION=<uuid> ; USER=alice ; UID=1000 ; PID=4712 ; EXE=/usr/bin/sudo ; FOLLOW=n
 
 If it replaces the session's shell itself (`exec sudo -i`, or
 `ssh host sudo cmd`), the command log of that session ends with that record.
+An argument list too long to record whole is cut at 1024 arguments and 32 KiB
+an argument: the record then has a `CUT=` field with the true count and length,
+and a `...[truncated` mark where something is missing.
+
+An `exec` can fail after the tracer has let go, with an oversized environment
+for one, and bash with `shopt -s execfail` carries on. The tracer finds that
+out, attaches again, writes a record with `EXEC=failed` and logs a warning.
+Until it has attached again the shell runs nothing: it is stopped as `execve`
+returns. That stop is not used on a process that is a job of a shell with job
+control, which would see its job stop, so there what runs in the first moment
+after the failure can be missed, as can anything another process of the session
+lets through by continuing the stopped one. Where the tracer cannot attach again
+(a process that has lost its parent, under Yama `ptrace_scope` 1) or cannot
+tell what happened, the record says that it is not known whether the program ran
+and that the command log of the process ends there.
 Log what `sudo` runs with `sudo`'s own logging. To do this the tracer stops
 shells, and every new process until it executes something, at each system call.
 One case is not caught: a program other than a shell or a wrapper such as

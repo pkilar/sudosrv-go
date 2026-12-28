@@ -1,0 +1,519 @@
+package logshell
+
+import (
+	"os"
+	"os/exec"
+	"path/filepath"
+	"runtime"
+	"slices"
+	"strconv"
+	"strings"
+	"syscall"
+	"testing"
+	"time"
+
+	"golang.org/x/sys/unix"
+)
+
+// An exec of a privileged program is one the tracer lets go for. These tests
+// are what happens around that: the exec fails, its arguments are longer than
+// is recorded, or the system call only looks like an exec.
+
+func lookSetuidSu(t *testing.T) string {
+	t.Helper()
+	if os.Geteuid() == 0 {
+		t.Skip("root keeps privilege under a tracer, so nothing is released")
+	}
+	su, err := exec.LookPath("su")
+	if err != nil || privilegeOf(su) == "" {
+		t.Skipf("no setuid su: %v", err)
+	}
+	return su
+}
+
+func bashPath(t *testing.T) string {
+	t.Helper()
+	bash, err := exec.LookPath("bash")
+	if err != nil {
+		t.Skip("bash is needed for a shell that survives a failed exec")
+	}
+	return bash
+}
+
+// failingExec is a bash script fragment whose exec of su fails, because the
+// environment is too big, and whose shell carries on. A subshell does not
+// survive that; a shell of its own does.
+func failingExec(su string) string {
+	return "shopt -s execfail; export BIG=$(head -c 200000 /dev/zero | tr '\\0' a); exec " + su + "; unset BIG; "
+}
+
+func scriptFile(t *testing.T, content string) string {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "s.sh")
+	writeFileMode(t, path, content+"\n", 0o600)
+	return path
+}
+
+func (r tracedRun) failed() []ExecEvent {
+	return slices.DeleteFunc(slices.Clone(r.events), func(e ExecEvent) bool { return e.Failed == "" })
+}
+
+// A shell that survives a failed exec of a privileged program is still in the
+// session, and what it runs is still logged.
+func TestFailedPrivilegedExecResumesTracing(t *testing.T) {
+	su, bash := lookSetuidSu(t), bashPath(t)
+	const marker = "after-the-failure"
+	survives := failingExec(su) + "/bin/true " + marker
+	for name, tc := range map[string]struct {
+		top func(script string) string // how the session's shell runs it
+		// script is what the shell that survives runs.
+		script string
+		fails  int
+	}{
+		"the session's shell": {nil, survives, 1},
+		"a child of it":       {func(s string) string { return bash + " " + s + "; :" }, survives, 1},
+		"a grandchild":        {func(s string) string { return bash + " -c '" + bash + " " + s + "; :'; :" }, survives, 1},
+		"a background job":    {func(s string) string { return bash + " " + s + " & wait" }, survives, 1},
+		// A job of its own process group is not stopped, so what it runs at
+		// once may be missed; what it runs later is not.
+		"a job of a shell with job control": {func(s string) string { return "set -m; " + bash + " " + s + "; :" },
+			failingExec(su) + "/bin/sleep 0.5; /bin/true " + marker, 1},
+		"two failures in a row": {nil, "shopt -s execfail; export BIG=$(head -c 200000 /dev/zero | tr '\\0' a); exec " +
+			su + "; exec " + su + "; unset BIG; /bin/true " + marker, 2},
+	} {
+		t.Run(name, func(t *testing.T) {
+			path := scriptFile(t, tc.script)
+			cmd := exec.Command(bash, path)
+			if tc.top != nil {
+				cmd = exec.Command(bash, "-c", tc.top(path))
+			}
+			run := runTraced(t, cmd)
+			if run.outcome.ExitCode != 0 {
+				t.Fatalf("exit %d: %s", run.outcome.ExitCode, run.output)
+			}
+			if !run.ran(marker) {
+				t.Errorf("what ran after the failed exec is not recorded: %+v", run.events)
+			}
+			failed := run.failed()
+			if len(failed) != tc.fails || failed[0].Exe != su {
+				t.Errorf("want %d records of a failed exec of %s, got %+v", tc.fails, su, failed)
+			}
+			if got := run.unfollowed(); len(got) != 0 {
+				t.Errorf("recorded as running unfollowed: %+v", got)
+			}
+			if strings.Contains(run.output, "Stopped") {
+				t.Errorf("a shell saw the tracer stop a job: %s", run.output)
+			}
+			if run.hooked != 1 {
+				t.Errorf("the before-reap hook ran %d times, want 1", run.hooked)
+			}
+		})
+	}
+}
+
+// The thread that fails to exec need not be the first, and the others of its
+// process stay as they were.
+func TestFailedPrivilegedExecOfAThreadResumesTracing(t *testing.T) {
+	su := lookSetuidSu(t)
+	for _, mode := range []string{"fail-then-run", "fail-then-run-thread"} {
+		t.Run(mode, func(t *testing.T) {
+			run := runTraced(t, helperCommand(mode, []string{su}))
+			if run.outcome.ExitCode != 0 {
+				t.Fatalf("exit %d: %s", run.outcome.ExitCode, run.output)
+			}
+			if len(run.failed()) != 1 || !run.ran("after-the-failure") {
+				t.Errorf("events = %+v", run.events)
+			}
+			if run.hooked != 1 {
+				t.Errorf("the before-reap hook ran %d times, want 1", run.hooked)
+			}
+		})
+	}
+}
+
+// The session's shell must not notice anything when it has job control and the
+// exec succeeds.
+func TestReleasedJobIsNotSeenStopped(t *testing.T) {
+	probe := privilegedProbe(t)
+	line := strings.Join(probe, " ")
+	for name, script := range map[string]string{
+		"a foreground job": "set -m; " + line + "; echo AFTER",
+		"in its own group": "set -m; (" + line + "); echo AFTER",
+		"a background job": "set -m; " + line + " & wait; echo AFTER",
+		"no job control":   line + "; echo AFTER",
+	} {
+		t.Run(name, func(t *testing.T) {
+			cmd := exec.Command(bashPath(t), "-c", script)
+			cmd.Env = append(os.Environ(), "LC_ALL=C")
+			run := runTraced(t, cmd)
+			at, after := strings.Index(run.output, "Last password change"), strings.Index(run.output, "AFTER")
+			if run.outcome.ExitCode != 0 || at < 0 || after < at || strings.Contains(run.output, "Stopped") {
+				t.Errorf("exit %d, output %q", run.outcome.ExitCode, run.output)
+			}
+		})
+	}
+}
+
+// Yama lets an unprivileged tracer attach to its descendants only, so a process
+// that has lost its parent cannot be taken back. The record says what is not
+// known, and does not claim that the program ran.
+func TestFailedPrivilegedExecThatCannotBeTracedAgain(t *testing.T) {
+	su, bash := lookSetuidSu(t), bashPath(t)
+	if scope, err := os.ReadFile("/proc/sys/kernel/yama/ptrace_scope"); err != nil || strings.TrimSpace(string(scope)) != "1" {
+		t.Skipf("needs kernel.yama.ptrace_scope 1: %q, %v", scope, err)
+	}
+	orphan := scriptFile(t, "sleep 0.2; "+failingExec(su)+"sleep 3")
+	for name, tc := range map[string]struct {
+		wait string
+		want string
+	}{
+		"while the session goes on": {"sleep 3", "whether it ran is not known"},
+		// Nothing may be left unreported when the tracer stops.
+		"as the session ends": {"sleep 0.4", "setuid program"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			// The inner shell exits at once, which orphans its job.
+			run := runTraced(t, exec.Command(bash, "-c",
+				bash+" -c '"+bash+" "+orphan+" >/dev/null 2>&1 &'; "+tc.wait))
+			var about []ExecEvent
+			for _, e := range run.events {
+				if e.Exe == su {
+					about = append(about, e)
+				}
+			}
+			if len(about) != 1 || !strings.Contains(about[0].Unfollowed+about[0].Failed, tc.want) {
+				t.Fatalf("records of su = %+v", about)
+			}
+			if strings.Contains(about[0].Unfollowed, "replaced the session's shell") {
+				t.Errorf("the session's shell was not replaced: %q", about[0].Unfollowed)
+			}
+		})
+	}
+}
+
+// startSleeper is a process that stays in one system call.
+func startSleeper(t *testing.T) (*exec.Cmd, uint64) {
+	t.Helper()
+	cmd := exec.Command("sleep", "60")
+	if err := cmd.Start(); err != nil {
+		t.Skipf("sleep: %v", err)
+	}
+	t.Cleanup(func() {
+		_ = cmd.Process.Kill()
+		_ = cmd.Wait()
+	})
+	for deadline := time.Now().Add(5 * time.Second); time.Now().Before(deadline); time.Sleep(time.Millisecond) {
+		if nr, ok := currentSyscall(cmd.Process.Pid); ok {
+			// Not one of those the loader makes on the way.
+			time.Sleep(50 * time.Millisecond)
+			if now, ok := currentSyscall(cmd.Process.Pid); ok && now == nr {
+				return cmd, nr
+			}
+		}
+	}
+	t.Skip("cannot see the system call of a child")
+	return nil, 0
+}
+
+func TestWhatBecameOfAReleasedExec(t *testing.T) {
+	cmd, sleeping := startSleeper(t)
+	pid := cmd.Process.Pid
+	exe, err := os.Readlink("/proc/" + strconv.Itoa(pid) + "/exe")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// seen is a release of the sleeper that has found nothing changed.
+	seen := func() releasedExec {
+		return releasedExec{tid: pid, pid: pid, exe: exe, creds: credentials(pid), target: "/elsewhere",
+			abi: execABI{execve: sleeping + 1000, execveat: sleeping + 1001}, deadline: time.Now().Add(time.Hour)}
+	}
+	for name, tc := range map[string]struct {
+		change func(*releasedExec)
+		want   execResult
+	}{
+		"in another call":     {func(*releasedExec) {}, execFailed},
+		"other credentials":   {func(r *releasedExec) { r.creds = "0" }, execRan},
+		"the target runs":     {func(r *releasedExec) { r.target, r.exe = exe, "/before" }, execRan},
+		"target ran before":   {func(r *releasedExec) { r.target = exe }, execFailed},
+		"no such process":     {func(r *releasedExec) { r.pid, r.tid = 1<<30, 1<<30 }, execRan},
+		"the thread has gone": {func(r *releasedExec) { r.tid = 1 << 30 }, execRan},
+		"still in execve":     {func(r *releasedExec) { r.abi.execve = sleeping }, execPending},
+		"still in execveat":   {func(r *releasedExec) { r.abi.execveat = sleeping }, execPending},
+		"in execve too long": {func(r *releasedExec) {
+			r.abi.execve, r.deadline = sleeping, time.Now().Add(-time.Second)
+		}, execUnknown},
+	} {
+		r := seen()
+		tc.change(&r)
+		if got := r.result(); got != tc.want {
+			t.Errorf("%s: result = %d, want %d", name, got, tc.want)
+		}
+	}
+
+	if err := cmd.Process.Signal(syscall.SIGSTOP); err != nil {
+		t.Fatal(err)
+	}
+	for deadline := time.Now().Add(5 * time.Second); !strings.HasPrefix(procStatus(pid, "State"), "T"); {
+		if time.Now().After(deadline) {
+			t.Fatalf("not stopped: %q", procStatus(pid, "State"))
+		}
+		time.Sleep(time.Millisecond)
+	}
+	r := seen()
+	r.abi.execve = sleeping // whatever the kernel says of a stopped task
+	if got := r.result(); got != execFailed {
+		t.Errorf("stopped on the way out of execve: result = %d, want %d", got, execFailed)
+	}
+}
+
+// An exec still unsettled when the tracer stops is never recorded as traced
+// again, and nothing stays stopped on its account.
+func TestExecAbandonedByTheTracer(t *testing.T) {
+	cmd, sleeping := startSleeper(t)
+	pid := cmd.Process.Pid
+	exe, err := os.Readlink("/proc/" + strconv.Itoa(pid) + "/exe")
+	if err != nil {
+		t.Fatal(err)
+	}
+	stateIs := func(want string) {
+		t.Helper()
+		for deadline := time.Now().Add(5 * time.Second); !strings.HasPrefix(procStatus(pid, "State"), want); {
+			if time.Now().After(deadline) {
+				t.Fatalf("state = %q, want %s", procStatus(pid, "State"), want)
+			}
+			time.Sleep(time.Millisecond)
+		}
+	}
+	release := func() *releasedExec {
+		return &releasedExec{tid: pid, pid: pid, exe: exe, creds: credentials(pid), target: "/elsewhere",
+			privilege: "setuid", abi: execABI{execve: sleeping, execveat: sleeping}, held: true,
+			deadline: time.Now().Add(100 * time.Millisecond)}
+	}
+
+	if err := cmd.Process.Signal(syscall.SIGSTOP); err != nil {
+		t.Fatal(err)
+	}
+	stateIs("T")
+	got := release().abandoned(false)
+	if got.Failed != "" || !strings.Contains(got.Unfollowed, "not traced again") {
+		t.Errorf("failed exec: %+v", got)
+	}
+	stateIs("S")
+
+	// One that does not resolve is waited for until its deadline only. A
+	// fresh process: the stop changed the call the first one is in.
+	cmd, sleeping = startSleeper(t)
+	pid = cmd.Process.Pid
+	started := time.Now()
+	got = release().abandoned(true)
+	if waited := time.Since(started); waited < 100*time.Millisecond || waited > releaseDeadline {
+		t.Errorf("waited %v", waited)
+	}
+	if !strings.Contains(got.Unfollowed, "whether it ran is not known") {
+		t.Errorf("unresolved exec: %+v", got)
+	}
+
+	ran := release()
+	ran.creds = "0"
+	if got := ran.abandoned(false); got.Unfollowed != "setuid program" {
+		t.Errorf("exec that ran: %+v", got)
+	}
+}
+
+func TestSharesParentsGroup(t *testing.T) {
+	for name, own := range map[string]bool{"the same group": false, "a group of its own": true} {
+		cmd := exec.Command("sleep", "60")
+		cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: own}
+		if err := cmd.Start(); err != nil {
+			t.Skipf("sleep: %v", err)
+		}
+		if got := sharesParentsGroup(cmd.Process.Pid); got == own {
+			t.Errorf("%s: sharesParentsGroup = %v", name, got)
+		}
+		_ = cmd.Process.Kill()
+		_ = cmd.Wait()
+	}
+}
+
+func TestReleasedExecRecords(t *testing.T) {
+	r := &releasedExec{privilege: "setuid", ev: ExecEvent{PID: 7, Argv: []string{"su"}}}
+	for name, tc := range map[string]struct {
+		result             execResult
+		top                bool
+		unfollowed, failed string
+	}{
+		"ran":                  {execRan, false, "setuid program", ""},
+		"replaced the shell":   {execRan, true, "setuid program; it replaced the session's shell, so the command log ends here", ""},
+		"failed":               {execFailed, false, "", "setuid program"},
+		"the shell's failed":   {execFailed, true, "", "setuid program"},
+		"unknown":              {execUnknown, false, "setuid program; whether it ran is not known and the process is not traced again; the command log of this process ends here", ""},
+		"unknown of the shell": {execUnknown, true, "setuid program; whether it ran is not known and the process is not traced again; the command log ends here", ""},
+	} {
+		got := r.event(tc.result, tc.top)
+		if got.Unfollowed != tc.unfollowed || got.Failed != tc.failed || got.PID != 7 {
+			t.Errorf("%s: %+v", name, got)
+		}
+	}
+}
+
+// An argument vector longer than is recorded says so, with its true size, and
+// the end of the record is not taken for the end of the command.
+func TestReleasedExecArgumentsCutAreMarked(t *testing.T) {
+	su := lookSetuidSu(t)
+	released := func(t *testing.T, script string) ExecEvent {
+		t.Helper()
+		run := runTraced(t, exec.Command("/bin/sh", "-c", script+" >/dev/null; :"))
+		got := run.unfollowed()
+		if len(got) != 1 {
+			t.Fatalf("unfollowed = %+v: %s", got, run.output)
+		}
+		return got[0]
+	}
+	last := func(e ExecEvent) string { return e.Argv[len(e.Argv)-1] }
+
+	t.Run("too many", func(t *testing.T) {
+		e := released(t, su+" --help $(seq 1100) THE-PAYLOAD")
+		if e.Cut != "1103 arguments, 1024 recorded" || len(e.Argv) != 1025 ||
+			last(e) != "...[truncated: 1103 arguments, 1024 recorded]" {
+			t.Errorf("cut = %q, %d arguments, the last %q", e.Cut, len(e.Argv), last(e))
+		}
+	})
+	t.Run("too long", func(t *testing.T) {
+		e := released(t, su+" --help \"$(head -c 40000 /dev/zero | tr '\\0' a)\" AFTER \"$(head -c 100000 /dev/zero | tr '\\0' b)\"")
+		want := "2 of the arguments cut at 32768 bytes, the longest of 100000"
+		if e.Cut != want || len(e.Argv) != 5 || e.Argv[3] != "AFTER" ||
+			e.Argv[2] != strings.Repeat("a", 32768)+"...[truncated, argument of 40000 bytes]" {
+			t.Errorf("cut = %q, %d arguments", e.Cut, len(e.Argv))
+		}
+	})
+	t.Run("both", func(t *testing.T) {
+		e := released(t, su+" --help \"$(head -c 40000 /dev/zero | tr '\\0' a)\" $(seq 1100)")
+		if !strings.HasPrefix(e.Cut, "1103 arguments, 1024 recorded; 1 of the arguments cut") {
+			t.Errorf("cut = %q", e.Cut)
+		}
+	})
+	t.Run("just short enough", func(t *testing.T) {
+		e := released(t, su+" --help $(seq 1022)")
+		if e.Cut != "" || len(e.Argv) != 1024 || last(e) != "1022" {
+			t.Errorf("cut = %q, %d arguments, the last %q", e.Cut, len(e.Argv), last(e))
+		}
+		e = released(t, su+" --help \"$(head -c 32768 /dev/zero | tr '\\0' a)\"")
+		if e.Cut != "" || len(last(e)) != 32768 {
+			t.Errorf("cut = %q, last of %d bytes", e.Cut, len(last(e)))
+		}
+	})
+}
+
+// What was cut is named in a field of its own, ahead of the command, and the
+// mark at the end of the command survives the cutting of a long line.
+func TestCommandLogSaysWhatWasCut(t *testing.T) {
+	cl := newCaptureLog(t)
+	cl.maxLen = 400
+	mark := "...[truncated: 2000 arguments, 1024 recorded]"
+	cl.Exec(ExecEvent{PID: 1, Argv: []string{"su", strings.Repeat("x", 4000), mark},
+		Cut: "2000 arguments, 1024 recorded"})
+	cl.Exec(ExecEvent{PID: 1, Argv: []string{"su"}, Failed: "setuid program"})
+	got := cl.records()
+	if !strings.Contains(got[0], "CUT=2000 arguments, 1024 recorded") || !strings.HasSuffix(got[0], mark) {
+		t.Errorf("record = %q", got[0])
+	}
+	if !strings.Contains(got[1], "EXEC=failed, setuid program: it did not run, and tracing resumed ; CMD=su") {
+		t.Errorf("record = %q", got[1])
+	}
+}
+
+func TestExecNumbersFollowTheCallersABI(t *testing.T) {
+	for arch, want := range map[uint32]execABI{
+		unix.AUDIT_ARCH_X86_64:  {59, 322, 8},
+		unix.AUDIT_ARCH_I386:    {11, 358, 4},
+		unix.AUDIT_ARCH_AARCH64: {221, 281, 8},
+		unix.AUDIT_ARCH_ARM:     {11, 387, 4},
+	} {
+		if got := abiOf(arch); got != want {
+			t.Errorf("abiOf(%#x) = %+v, want %+v", arch, got, want)
+		}
+	}
+}
+
+// ia32Helper is a 32-bit program named env, so that the tracer stops it at its
+// system calls as it does any wrapper.
+func ia32Helper(t *testing.T) string {
+	t.Helper()
+	if runtime.GOARCH != "amd64" {
+		t.Skip("needs an amd64 host for a 32-bit x86 program")
+	}
+	dir := t.TempDir()
+	src := filepath.Join(dir, "main.go")
+	writeFileMode(t, src, `package main
+
+import (
+	"os"
+	"os/exec"
+	"syscall"
+	"unsafe"
+)
+
+func main() {
+	switch os.Args[1] {
+	case "probe":
+		return
+	case "olduname":
+		// System call 59 is execve to a 64-bit program. To this one it is an
+		// old uname, which writes over the path after the tracer has read it.
+		var path [512]byte
+		copy(path[:], os.Args[2])
+		argv := [2]*byte{&path[0], nil}
+		syscall.Syscall(59, uintptr(unsafe.Pointer(&path[0])), uintptr(unsafe.Pointer(&argv[0])), 0)
+		os.Args = []string{"", "", "/bin/true", "after-olduname"}
+	}
+	c := exec.Command(os.Args[2], os.Args[3:]...)
+	c.Stdout, c.Stderr = os.Stdout, os.Stderr
+	if err := c.Run(); err != nil {
+		os.Stderr.WriteString(err.Error())
+		os.Exit(1)
+	}
+}
+`, 0o600)
+	bin := filepath.Join(dir, "env")
+	build := exec.CommandContext(t.Context(), "go", "build", "-o", bin, src)
+	build.Dir = dir
+	build.Env = append(os.Environ(), "GOARCH=386", "CGO_ENABLED=0", "GOFLAGS=", "GOWORK=off")
+	if out, err := build.CombinedOutput(); err != nil {
+		t.Skipf("cannot build a 32-bit program: %v: %s", err, out)
+	}
+	if err := exec.Command(bin, "probe").Run(); err != nil {
+		t.Skipf("the kernel does not run 32-bit programs: %v", err)
+	}
+	return bin
+}
+
+func Test32BitSystemCallsAreReadByTheirOwnNumbers(t *testing.T) {
+	su := lookSetuidSu(t)
+	helper := ia32Helper(t)
+
+	t.Run("59 is not an exec", func(t *testing.T) {
+		run := runTraced(t, exec.Command("/bin/sh", "-c", helper+" olduname "+su+"; :"))
+		if run.outcome.ExitCode != 0 || len(run.unfollowed()) != 0 || len(run.failed()) != 0 {
+			t.Fatalf("exit %d, events %+v: %s", run.outcome.ExitCode, run.events, run.output)
+		}
+		if !run.ran("after-olduname") {
+			t.Errorf("tracing stopped: %+v", run.events)
+		}
+	})
+
+	// And its execve, number 11, is one: the program keeps its privilege and
+	// the argument vector, of 4-byte pointers, is read.
+	t.Run("11 is", func(t *testing.T) {
+		probe := privilegedProbe(t)
+		cmd := exec.Command("/bin/sh", "-c", helper+" run "+strings.Join(probe, " ")+"; :")
+		cmd.Env = append(os.Environ(), "LC_ALL=C")
+		run := runTraced(t, cmd)
+		got := run.unfollowed()
+		if run.outcome.ExitCode != 0 || !strings.Contains(run.output, "Last password change") || len(got) != 1 {
+			t.Fatalf("exit %d, unfollowed %+v: %s", run.outcome.ExitCode, got, run.output)
+		}
+		if !slices.Equal(got[0].Argv, probe) || got[0].Cut != "" {
+			t.Errorf("argv = %q, cut %q, want %q", got[0].Argv, got[0].Cut, probe)
+		}
+	})
+}
