@@ -180,7 +180,8 @@ func connectionOf(proc protocol.Processor) (*upstreamConn, bool) {
 //
 // The server has OperationTimeout, and recordAllowance more for each message
 // written, to take them and close. On Linux that is extended by
-// OperationTimeout for as long as it goes on acknowledging data.
+// OperationTimeout for as long as it goes on acknowledging data. Neither takes
+// the wait past closeWaitCeiling, or OperationTimeout if that is longer.
 //
 // Only Linux shows what the peer has acknowledged and whether it had ended its
 // side early. On other systems a clean close is accepted when no reset follows
@@ -196,7 +197,7 @@ func AwaitClose(ctx context.Context, proc protocol.Processor, cfg Config) error 
 		return fmt.Errorf("cannot half-close a %T: it was not opened by Connect", proc)
 	}
 	// One wait for the whole exchange, however much the server sends.
-	wait := newPatience(up.tcp, cfg.OperationTimeout(), up.records.Load())
+	wait := newPatience(up.tcp, cfg.OperationTimeout(), up.records.Load(), closeCeiling(ctx))
 	if err := up.conn.SetReadDeadline(wait.deadline); err != nil {
 		return fmt.Errorf("set deadline for the server to close: %w", err)
 	}

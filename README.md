@@ -601,7 +601,9 @@ logging off), a reject or an alert. After sending one the relay ends its side of
 the connection and waits for the upstream to close it. The upstream gets
 `response_timeout`, plus 100ms for each record sent, since it stores them one at
 a time, and on Linux `response_timeout` again for as long as it goes on
-acknowledging data. Each time a journal is sent and not confirmed, a `WARN`
+acknowledging data. The whole wait ends after 5 minutes (or `response_timeout`,
+if that is longer), so that an upstream that never closes cannot hold one of the
+eight deliveries for longer; the journal is kept and sent again. Each time a journal is sent and not confirmed, a `WARN`
 says how many times that has happened since the daemon started: a number that
 keeps growing means the upstream is being sent the same records over and over.
 The journal is deleted only if the close is clean and the upstream's TCP stack

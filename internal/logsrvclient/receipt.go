@@ -24,23 +24,52 @@ const maxReceiptPoll = 50 * time.Millisecond
 // on a dead server within minutes.
 const recordAllowance = 100 * time.Millisecond
 
+// closeWaitCeiling is the longest a server is given to take what it was sent
+// and close, however many records that was and whether or not it goes on
+// acknowledging data. Without it a server that never closes holds the caller's
+// delivery slot for recordAllowance a record, about 17 minutes for 10,000. An
+// honest server has stored an I/O session's transcript by the time it commits
+// it, which leaves only the ExitMessage. A session with no commit point, such as
+// an event-only one of 10,000 sub-commands, still gets 30ms a record, ample for
+// a synced write. A response_timeout set above this is honoured instead.
+const closeWaitCeiling = 5 * time.Minute
+
+// closeCeilingKey carries a replacement for closeWaitCeiling in a context. Only
+// tests set it.
+type closeCeilingKey struct{}
+
+func closeCeiling(ctx context.Context) time.Duration {
+	if d, ok := ctx.Value(closeCeilingKey{}).(time.Duration); ok {
+		return d
+	}
+	return closeWaitCeiling
+}
+
 // patience is how long a server is given to take what it was sent: a budget
 // that grows with the number of records, renewed while the server is seen to
-// acknowledge more data.
+// acknowledge more data, and never past limit.
 type patience struct {
 	conn     *net.TCPConn
 	renewal  time.Duration
 	deadline time.Time
+	limit    time.Time
 	acked    uint64
 }
 
-func newPatience(conn *net.TCPConn, timeout time.Duration, records int64) *patience {
-	return &patience{
+func newPatience(conn *net.TCPConn, timeout time.Duration, records int64, ceiling time.Duration) *patience {
+	now := time.Now()
+	limit := now.Add(max(ceiling, timeout))
+	p := &patience{
 		conn:     conn,
 		renewal:  timeout,
-		deadline: time.Now().Add(timeout + time.Duration(records)*recordAllowance),
+		deadline: limit,
+		limit:    limit,
 		acked:    bytesAcked(conn),
 	}
+	if budget := now.Add(timeout + time.Duration(records)*recordAllowance); budget.Before(limit) {
+		p.deadline = budget
+	}
+	return p
 }
 
 // renew moves the deadline on if the server has acknowledged more since the last
@@ -50,6 +79,9 @@ func (p *patience) renew() time.Time {
 		p.acked = acked
 		if renewed := time.Now().Add(p.renewal); renewed.After(p.deadline) {
 			p.deadline = renewed
+			if renewed.After(p.limit) {
+				p.deadline = p.limit
+			}
 		}
 	}
 	return p.deadline
