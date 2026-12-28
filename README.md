@@ -1004,7 +1004,7 @@ api:
   # tls_cert_file: "/etc/sudosrv/api.crt"# optional TLS for the listener
   # tls_key_file:  "/etc/sudosrv/api.key"
   # allow_plaintext_non_loopback: false     # see "Transport" below
-  # expose_sensitive_fields: false          # paths and environment, see below
+  # expose_sensitive_fields: false          # paths, environment, storage UUID; see below
 ```
 
 The bearer token is loaded once at startup; rotating it requires a restart.
@@ -1044,7 +1044,7 @@ Every endpoint requires an `Authorization: Bearer <token>` header.
 | Method | Path | Description |
 |--------|------|-------------|
 | GET | `/api/v1/sessions` | Summary list of active sessions, newest first. |
-| GET | `/api/v1/sessions/{id}` | Metadata for one session, looked up by `session_id`, its UUID. |
+| GET | `/api/v1/sessions/{id}` | Metadata for one session, looked up by `session_id`. |
 | GET | `/api/v1/relay` | Relay cache journals no session is writing: `journals_waiting` (still to be delivered), and `journals_rejected`, `journals_incomplete` and `journals_failed` (parked, see [relay mode](#a-note-on-relay-mode-store-and-forward-only)). All zero in local mode. |
 
 ### Example
@@ -1057,8 +1057,16 @@ curl -H "Authorization: Bearer $TOKEN" http://127.0.0.1:30345/api/v1/sessions
 
 # Inspect one session
 curl -H "Authorization: Bearer $TOKEN" \
-     http://127.0.0.1:30345/api/v1/sessions/fb8f1722-2cdc-45e6-967f-22e39b2b465b
+     http://127.0.0.1:30345/api/v1/sessions/3f9c1a7e5b0d4c2a9e8f6b1d7a4c0e52
 ```
+
+`session_id` is the API's own name for a session: 32 random hex digits, given
+when the session is registered. It is not the UUID the session is stored under
+and nothing about the session can be computed from it. It changes when the daemon
+restarts, and a resumed session gets a new one, so it does not find a session on
+disk. For that, turn on `expose_sensitive_fields` (below), or look up the
+`api_session_id` in the daemon log: its `Session registered` line carries the
+`log_id`.
 
 The detail response includes the client's `info` values, the command's
 arguments among them, and a `live` block with running counters
@@ -1066,17 +1074,19 @@ arguments among them, and a `live` block with running counters
 `phase` (`writing`/`flushing`).
 
 By default it leaves out the environment (`runenv`, `submitenv`,
-`runenv_override` and any other `info` key containing `env`) and the server's
-own paths (`live.session_dir` and `live.cache_file`).
-`api.expose_sensitive_fields: true` adds them for every token holder and every
-host; like the rest of `api` it is read at startup.
+`runenv_override` and any other `info` key containing `env`), the server's own
+paths (`live.session_dir` and `live.cache_file`) and the UUID the session is
+stored under. `api.expose_sensitive_fields: true` adds them, the last as
+`storage_uuid` here and in the list, for every token holder and every host; like
+the rest of `api` it is read at startup.
 
 No response carries the `log_id`, which is what resumes a session, and earlier
-releases' `server_log_id` field and lookup are gone. This does not make the
-`log_id` a secret from a token holder: in relay mode, and in local mode without
-`iolog_dir`/`iolog_file`, it can be worked out from `session_id`. Require
-client certificates ([Who sent a session](#who-sent-a-session)) to stop someone
-else resuming a session.
+releases' `server_log_id` field and lookup are gone. By default nothing in a
+response leads to it either. With `expose_sensitive_fields` it does: in relay
+mode, and in local mode without `iolog_dir`/`iolog_file`, the `log_id` can be
+worked out from `storage_uuid`. Require client certificates
+([Who sent a session](#who-sent-a-session)) to stop someone else resuming a
+session.
 
 Errors are returned as `{"error": "..."}` with `401` for missing or invalid
 tokens and `404` for unknown session IDs.

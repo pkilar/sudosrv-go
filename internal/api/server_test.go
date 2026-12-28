@@ -59,8 +59,20 @@ func registerSample(reg *sessions.Registry, name, mode string, info map[string]a
 		Info:         info,
 		Provider:     &stubProvider{stats: stats},
 	}
-	reg.Register(si)
+	si.APIID = reg.Register(si)
 	return si
+}
+
+// apiID is what the API calls the sample session called name.
+func apiID(t *testing.T, reg *sessions.Registry, name string) string {
+	t.Helper()
+	for _, s := range reg.Snapshot() {
+		if s.SessionID == sampleID(name) {
+			return s.APIID
+		}
+	}
+	t.Fatalf("no sample session called %s", name)
+	return ""
 }
 
 // withTestServer wires the API server's mux into an httptest.Server so the
@@ -216,7 +228,7 @@ func TestList_PopulatedRegistry(t *testing.T) {
 		t.Fatalf("count=%d sessions=%d, want 1/1", out.Count, len(out.Sessions))
 	}
 	got := out.Sessions[0]
-	if got.SessionID != sampleID("sess-A") || got.SubmitUser != "alice" || got.Command != "/usr/bin/vim" {
+	if got.SessionID != apiID(t, reg, "sess-A") || got.SubmitUser != "alice" || got.Command != "/usr/bin/vim" {
 		t.Fatalf("unexpected summary: %+v", got)
 	}
 	if got.MessagesReceived != 12 {
@@ -224,7 +236,7 @@ func TestList_PopulatedRegistry(t *testing.T) {
 	}
 }
 
-func TestGet_ByUUID(t *testing.T) {
+func TestGet_BySessionID(t *testing.T) {
 	srv, reg := newTestServer(t, testToken)
 	srv.cfg.ExposeSensitiveFields = true
 	ts := withTestServer(t, srv)
@@ -234,12 +246,12 @@ func TestGet_ByUUID(t *testing.T) {
 		"runargv":    []string{"vim", "/etc/hosts"},
 	}, sessions.LiveStats{MessagesReceived: 7, BytesReceived: 1024, SessionDir: "/var/log/x"})
 
-	body := authedGet(t, ts.URL+"/api/v1/sessions/"+sampleID("sess-A"), testToken)
+	body := authedGet(t, ts.URL+"/api/v1/sessions/"+apiID(t, reg, "sess-A"), testToken)
 	var out sessionDetail
 	if err := json.Unmarshal(body, &out); err != nil {
 		t.Fatalf("decode: %v\nbody=%s", err, body)
 	}
-	if out.SessionID != sampleID("sess-A") {
+	if out.SessionID != apiID(t, reg, "sess-A") {
 		t.Fatalf("SessionID = %q", out.SessionID)
 	}
 	if out.Live.MessagesReceived != 7 || out.Live.BytesReceived != 1024 || out.Live.SessionDir != "/var/log/x" {

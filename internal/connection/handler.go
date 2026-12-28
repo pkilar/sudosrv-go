@@ -920,7 +920,7 @@ func (h *Handler) registerSession(sessionUUID uuid.UUID, mode string, acceptMsg 
 	if p, ok := h.session.(sessions.MetadataProvider); ok {
 		info.Provider = p
 	}
-	h.registry.Register(info)
+	h.register(info)
 	// Race protection: if a self-deregistering session's background runner
 	// finished before we registered (e.g. relay cache write failed in
 	// NewSession's goroutine), its onDone callback's Deregister was a no-op
@@ -929,6 +929,14 @@ func (h *Handler) registerSession(sessionUUID uuid.UUID, mode string, acceptMsg 
 	if d, ok := h.session.(doneNotifier); ok && d.IsDone() {
 		h.registry.Deregister(h.sessionID)
 	}
+}
+
+// register lists the session in the registry. The log line is what ties the
+// management API's name for it to the log_id, and so to the session on disk.
+func (h *Handler) register(info sessions.SessionInfo) {
+	apiID := h.registry.Register(info)
+	slog.Info("Session registered", "api_session_id", apiID,
+		"log_id", eventlog.EscapeInvalidUTF8(info.ServerLogID), "remote_addr", info.RemoteAddr)
 }
 
 // registerRestartSession is the restart-path equivalent of registerSession.
@@ -960,7 +968,7 @@ func (h *Handler) registerRestartSession(restartMsg *pb.RestartMessage, mode str
 	if p, ok := h.session.(sessions.MetadataProvider); ok {
 		info.Provider = p
 	}
-	h.registry.Register(info)
+	h.register(info)
 	// Same race guard as registerSession: a self-deregistering (relay) session
 	// whose runner finished before we registered would have had its onDone
 	// Deregister no-op; detect that and remove our just-added entry.

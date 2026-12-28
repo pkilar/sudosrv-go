@@ -25,6 +25,8 @@ import (
 	"sudosrv/internal/relay"
 	"sudosrv/internal/sessions"
 	"time"
+
+	"uuid"
 )
 
 // maxAPIRequestBody caps inbound request bodies. The API only serves GETs,
@@ -227,16 +229,16 @@ func (s *Server) handleList(w http.ResponseWriter, _ *http.Request) {
 		Sessions: make([]sessionSummary, 0, len(sessionsSnap)),
 	}
 	for _, info := range sessionsSnap {
-		out.Sessions = append(out.Sessions, summarize(info))
+		out.Sessions = append(out.Sessions, summarize(info, s.cfg.ExposeSensitiveFields))
 	}
 	writeJSON(w, http.StatusOK, out)
 }
 
-// handleGet responds with the metadata for a single session, looked up by
-// session_id, its UUID.
+// handleGet responds with the metadata for a single session, looked up by the
+// session_id the API gave it.
 func (s *Server) handleGet(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
-	info, ok := s.registry.ByUUID(id)
+	info, ok := s.registry.ByAPIID(id)
 	if !ok {
 		writeError(w, http.StatusNotFound, "session not found")
 		return
@@ -270,6 +272,7 @@ func (s *Server) handleRelay(w http.ResponseWriter, _ *http.Request) {
 // triage; clients needing every field should call the per-session endpoint.
 type sessionSummary struct {
 	SessionID        string    `json:"session_id"`
+	StorageUUID      string    `json:"storage_uuid,omitempty"`
 	Mode             string    `json:"mode"`
 	SubmitUser       string    `json:"submituser,omitempty"`
 	SubmitHost       string    `json:"submithost,omitempty"`
@@ -284,9 +287,11 @@ type sessionSummary struct {
 }
 
 // sessionDetail is the per-session record returned by the GET endpoint. No
-// response carries the log_id, which is what resumes a session.
+// response carries the log_id, which is what resumes a session, and without
+// expose_sensitive_fields none carries the storage UUID it is made from.
 type sessionDetail struct {
 	SessionID    string         `json:"session_id"`
+	StorageUUID  string         `json:"storage_uuid,omitempty"`
 	Mode         string         `json:"mode"`
 	RemoteAddr   string         `json:"remote_addr,omitempty"`
 	StartedAt    time.Time      `json:"started_at"`
@@ -305,18 +310,27 @@ type liveStats struct {
 	Phase            string    `json:"phase,omitempty"`
 }
 
-func summarize(info sessions.SessionInfo) sessionSummary {
+// storageUUID is the UUID the session is stored under, if it may be shown.
+func storageUUID(info sessions.SessionInfo, sensitive bool) string {
+	if !sensitive || info.SessionUUID == uuid.Nil() {
+		return ""
+	}
+	return info.SessionUUID.String()
+}
+
+func summarize(info sessions.SessionInfo, sensitive bool) sessionSummary {
 	// The string-typed assertion shorthand returns "" on miss, which is what
 	// the omitempty tags on these fields expect anyway, so no explicit ok-check
 	// is needed.
 	// Every string that came from a client is escaped on its way into a
 	// response; the registry keeps the bytes as they were sent.
 	out := sessionSummary{
-		SessionID:  info.SessionUUID.String(),
-		Mode:       info.Mode,
-		StartedAt:  info.StartedAt,
-		SubmitTime: info.SubmitTime,
-		RemoteAddr: info.RemoteAddr,
+		SessionID:   info.APIID,
+		StorageUUID: storageUUID(info, sensitive),
+		Mode:        info.Mode,
+		StartedAt:   info.StartedAt,
+		SubmitTime:  info.SubmitTime,
+		RemoteAddr:  info.RemoteAddr,
 	}
 	text := func(key string) string {
 		s, _ := info.Info[key].(string)
@@ -342,8 +356,8 @@ func isEnvironment(key string) bool {
 	return strings.Contains(strings.ToLower(key), "env")
 }
 
-// detail builds the GET response. Without sensitive the environment and the
-// server's own paths are left out.
+// detail builds the GET response. Without sensitive the environment, the
+// storage UUID and the server's own paths are left out.
 func detail(info sessions.SessionInfo, sensitive bool) sessionDetail {
 	// Info is a reference to the registry's own map. EscapeInvalidUTF8Map
 	// returns a copy, so nothing done to a response can reach the registry.
@@ -355,7 +369,8 @@ func detail(info sessions.SessionInfo, sensitive bool) sessionDetail {
 		}
 	}
 	out := sessionDetail{
-		SessionID:    info.SessionUUID.String(),
+		SessionID:    info.APIID,
+		StorageUUID:  storageUUID(info, sensitive),
 		Mode:         info.Mode,
 		RemoteAddr:   info.RemoteAddr,
 		StartedAt:    info.StartedAt,

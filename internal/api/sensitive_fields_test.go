@@ -82,6 +82,34 @@ func ttyout() *pb.ClientMessage {
 	}}}
 }
 
+// newestSessionID is the session_id of the first session listed.
+func newestSessionID(t *testing.T, listing string) string {
+	t.Helper()
+	var out struct {
+		Sessions []sessionSummary `json:"sessions"`
+	}
+	if err := json.Unmarshal([]byte(listing), &out); err != nil || len(out.Sessions) == 0 {
+		t.Fatalf("no session listed: %v: %s", err, listing)
+	}
+	return out.Sessions[0].SessionID
+}
+
+// requireStorageUUID checks that a response holds the storage UUID only when
+// sensitive fields are exposed, and then under its own name.
+func requireStorageUUID(t *testing.T, where, body, id string, expose bool) {
+	t.Helper()
+	if expose {
+		if !strings.Contains(body, `"storage_uuid":"`+id+`"`) {
+			t.Errorf("%s does not give the storage UUID %s: %s", where, id, body)
+		}
+		return
+	}
+	if strings.Contains(body, "storage_uuid") || strings.Contains(body, id) ||
+		strings.Contains(body, strings.ReplaceAll(id, "-", "")) {
+		t.Errorf("%s gives away the storage UUID %s: %s", where, id, body)
+	}
+}
+
 func TestSessionResponsesOmitWhatIsSensitive(t *testing.T) {
 	environment := []string{"ENVSECRET-run", "ENVSECRET-submit", "ENVSECRET-override", "ENVSECRET-custom"}
 	accept := &pb.ClientMessage{Type: &pb.ClientMessage_AcceptMsg{AcceptMsg: &pb.AcceptMessage{
@@ -131,7 +159,8 @@ func TestSessionResponsesOmitWhatIsSensitive(t *testing.T) {
 					return rec.Code, rec.Body.String()
 				}
 				_, listing := get("/api/v1/sessions")
-				code, detail := get("/api/v1/sessions/" + id.String())
+				name := newestSessionID(t, listing)
+				code, detail := get("/api/v1/sessions/" + name)
 				if code != http.StatusOK {
 					t.Fatalf("detail: %d %s", code, detail)
 				}
@@ -139,9 +168,7 @@ func TestSessionResponsesOmitWhatIsSensitive(t *testing.T) {
 					if strings.Contains(body, logID) || strings.Contains(body, "log_id") {
 						t.Errorf("%s gives away the log_id %s: %s", where, logID, body)
 					}
-					if !strings.Contains(body, `"session_id":"`+id.String()) {
-						t.Errorf("%s does not name the session %s: %s", where, id, body)
-					}
+					requireStorageUUID(t, where, body, id.String(), expose)
 				}
 				for _, value := range environment {
 					if strings.Contains(detail, value) != expose {
@@ -161,8 +188,10 @@ func TestSessionResponsesOmitWhatIsSensitive(t *testing.T) {
 				if strings.Contains(detail, pathKey) != expose {
 					t.Errorf("detail has %s: %v, want %v", pathKey, !expose, expose)
 				}
-				if code, body := get("/api/v1/sessions/" + url.PathEscape(logID)); code != http.StatusNotFound {
-					t.Errorf("lookup by log_id: %d %s, want 404", code, body)
+				for what, other := range map[string]string{"log_id": url.PathEscape(logID), "UUID": id.String()} {
+					if code, body := get("/api/v1/sessions/" + other); code != http.StatusNotFound {
+						t.Errorf("lookup by %s: %d %s, want 404", what, code, body)
+					}
 				}
 
 				// A resumed session is registered under its log_id.
@@ -178,16 +207,19 @@ func TestSessionResponsesOmitWhatIsSensitive(t *testing.T) {
 				}
 				resumer.exchange(t, ttyout())
 				_, listing = get("/api/v1/sessions")
-				code, detail = get("/api/v1/sessions/" + id.String())
+				resumed := newestSessionID(t, listing)
+				if resumed == name {
+					t.Errorf("the resumed session has the identifier of the one it resumes: %s", name)
+				}
+				code, detail = get("/api/v1/sessions/" + resumed)
 				if code != http.StatusOK || !strings.Contains(detail, `"event_type":"restart"`) {
 					t.Errorf("detail of the resumed session: %d %s", code, detail)
 				}
 				if strings.Contains(listing+detail, logID) {
 					t.Errorf("a resumed session gives away its log_id:\n%s\n%s", listing, detail)
 				}
-				if !strings.Contains(listing, `"session_id":"`+id.String()) {
-					t.Errorf("list does not name the session by its UUID: %s", listing)
-				}
+				requireStorageUUID(t, "resumed list", listing, id.String(), expose)
+				requireStorageUUID(t, "resumed detail", detail, id.String(), expose)
 			})
 		}
 	}

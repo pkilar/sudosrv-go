@@ -32,26 +32,26 @@ func TestRegistry_RegisterLookupDeregister(t *testing.T) {
 	r := NewRegistry()
 	info := newInfo(t, "local")
 
-	r.Register(info)
+	apiID := r.Register(info)
 	if got := r.Len(); got != 1 {
 		t.Fatalf("Len after register = %d, want 1", got)
 	}
 
-	got, ok := r.ByUUID(info.SessionID)
+	got, ok := r.ByAPIID(apiID)
 	if !ok || got.SessionID != info.SessionID {
-		t.Fatalf("ByUUID returned (%+v, %v); want session %q", got, ok, info.SessionID)
+		t.Fatalf("ByAPIID returned (%+v, %v); want session %q", got, ok, info.SessionID)
 	}
 
-	if _, ok := r.ByUUID("does-not-exist"); ok {
-		t.Fatalf("ByUUID returned ok for unknown id")
+	if _, ok := r.ByAPIID("does-not-exist"); ok {
+		t.Fatalf("ByAPIID returned ok for unknown id")
 	}
 
 	r.Deregister(info.SessionID)
 	if got := r.Len(); got != 0 {
 		t.Fatalf("Len after deregister = %d, want 0", got)
 	}
-	if _, ok := r.ByUUID(info.SessionID); ok {
-		t.Fatalf("ByUUID after deregister returned ok")
+	if _, ok := r.ByAPIID(apiID); ok {
+		t.Fatalf("ByAPIID after deregister returned ok")
 	}
 }
 
@@ -63,12 +63,12 @@ func TestRegistry_LookupReturnsCopy(t *testing.T) {
 	r := NewRegistry()
 	info := newInfo(t, "local")
 	info.ServerLogID = "original"
-	r.Register(info)
+	apiID := r.Register(info)
 
-	got, _ := r.ByUUID(info.SessionID)
+	got, _ := r.ByAPIID(apiID)
 	got.ServerLogID = "mutated-by-caller"
 
-	again, _ := r.ByUUID(info.SessionID)
+	again, _ := r.ByAPIID(apiID)
 	if again.ServerLogID != "original" {
 		t.Fatalf("registry record mutated by caller: ServerLogID = %q, want %q",
 			again.ServerLogID, "original")
@@ -109,8 +109,8 @@ func TestRegistry_NilSafety(t *testing.T) {
 	if got := r.Len(); got != 0 {
 		t.Fatalf("nil registry Len = %d, want 0", got)
 	}
-	if _, ok := r.ByUUID("x"); ok {
-		t.Fatalf("nil registry ByUUID returned ok")
+	if _, ok := r.ByAPIID("x"); ok {
+		t.Fatalf("nil registry ByAPIID returned ok")
 	}
 	if snap := r.Snapshot(); snap != nil {
 		t.Fatalf("nil registry Snapshot = %v, want nil", snap)
@@ -129,11 +129,11 @@ func TestRegistry_LiveStatsViaProvider(t *testing.T) {
 	r := NewRegistry()
 	info := newInfo(t, "local")
 	info.Provider = &fakeProvider{stats: LiveStats{MessagesReceived: 7, BytesReceived: 1024}}
-	r.Register(info)
+	apiID := r.Register(info)
 
-	got, ok := r.ByUUID(info.SessionID)
+	got, ok := r.ByAPIID(apiID)
 	if !ok {
-		t.Fatal("ByUUID failed")
+		t.Fatal("ByAPIID failed")
 	}
 	stats := got.Provider.LiveStats()
 	if stats.MessagesReceived != 7 || stats.BytesReceived != 1024 {
@@ -143,7 +143,7 @@ func TestRegistry_LiveStatsViaProvider(t *testing.T) {
 
 // TestRegistry_Concurrent_RegisterDeregisterSnapshot exercises the locking
 // model under -race. It alternates registers and deregisters from many
-// goroutines while another set of goroutines reads via ByUUID and Snapshot.
+// goroutines while another set of goroutines reads via ByAPIID and Snapshot.
 func TestRegistry_Concurrent_RegisterDeregisterSnapshot(t *testing.T) {
 	r := NewRegistry()
 	const writers = 16
@@ -186,7 +186,7 @@ func TestRegistry_Concurrent_RegisterDeregisterSnapshot(t *testing.T) {
 				default:
 				}
 				_ = r.Snapshot()
-				_, _ = r.ByUUID(ids[0])
+				_, _ = r.ByAPIID(ids[0])
 			}
 		})
 	}

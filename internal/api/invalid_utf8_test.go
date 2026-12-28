@@ -60,7 +60,7 @@ func TestResponsesShowInvalidBytesAsVisibleEscapes(t *testing.T) {
 			SessionDir string `json:"session_dir"`
 		}
 	}
-	decode("/api/v1/sessions/"+sampleID("s1"), &one)
+	decode("/api/v1/sessions/"+apiID(t, reg, "s1"), &one)
 	if got, want := one.Info["command"], "/bin/"+text; got != want {
 		t.Errorf("info command = %q, want %q", got, want)
 	}
@@ -75,7 +75,7 @@ func TestResponsesShowInvalidBytesAsVisibleEscapes(t *testing.T) {
 	}
 
 	// The registry's map is the session's own record and keeps the bytes.
-	stored, ok := reg.ByUUID(sampleID("s1"))
+	stored, ok := reg.ByAPIID(apiID(t, reg, "s1"))
 	if !ok {
 		t.Fatal("session left the registry")
 	}

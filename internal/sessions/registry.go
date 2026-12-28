@@ -1,13 +1,18 @@
 // SPDX-License-Identifier: Apache-2.0
 
 // Package sessions provides an in-memory registry of currently active sudo
-// sessions for the management API. The registry is keyed by the server-side
-// session UUID (matching the value already emitted as log_id in slog) and is
-// populated by the connection handler when an AcceptMessage or RestartMessage
-// initializes a session, then drained when the connection terminates.
+// sessions for the management API. It is populated by the connection handler
+// when an AcceptMessage or RestartMessage initializes a session, then drained
+// when the connection terminates.
+//
+// The registry knows each session by the key the handler gives it, and the API
+// by an identifier of the registry's own. The key and the storage UUID give the
+// log_id away, which is what resumes a session, so neither names it outside.
 package sessions
 
 import (
+	"crypto/rand"
+	"encoding/hex"
 	"slices"
 	"sync"
 	"time"
@@ -24,7 +29,8 @@ import (
 // API handlers that need to expose Info externally should defensive-copy via
 // maps.Clone — see internal/api/server.go:detail.
 type SessionInfo struct {
-	SessionID    string           // sessionUUID.String(); registry key
+	SessionID    string           // registry key: the UUID or, resumed, the log_id
+	APIID        string           // what the API calls the session; set by Register
 	ServerLogID  string           // base64-encoded sudo log_id; populated after session init
 	SessionUUID  uuid.UUID        // raw UUID
 	Mode         string           // "local" or "relay"
@@ -75,15 +81,22 @@ func NewRegistry() *Registry {
 }
 
 // Register adds a session to the registry, replacing any existing entry with
-// the same SessionID. A nil receiver is a no-op so callers that may not have a
-// registry (e.g., unit tests) can call this unconditionally.
-func (r *Registry) Register(info SessionInfo) {
+// the same SessionID, and returns the new APIID it gave it: 128 random bits in
+// hex, related to nothing else about the session. A nil receiver is a no-op so
+// callers that may not have a registry (e.g., unit tests) can call this
+// unconditionally.
+func (r *Registry) Register(info SessionInfo) string {
 	if r == nil || info.SessionID == "" {
-		return
+		return ""
 	}
+	var random [16]byte
+	// Read never returns an error: it ends the program if it cannot fill b.
+	_, _ = rand.Read(random[:])
+	info.APIID = hex.EncodeToString(random[:])
 	r.mu.Lock()
 	r.sessions[info.SessionID] = info
 	r.mu.Unlock()
+	return info.APIID
 }
 
 // Deregister removes the session with the given ID. Missing IDs are silently
@@ -97,11 +110,10 @@ func (r *Registry) Deregister(sessionID string) {
 	r.mu.Unlock()
 }
 
-// ByUUID returns the session with that UUID, the newest if there are several:
-// one that was resumed may still be listed beside the one resuming it.
-func (r *Registry) ByUUID(id string) (SessionInfo, bool) {
+// ByAPIID returns the session the API calls id.
+func (r *Registry) ByAPIID(id string) (SessionInfo, bool) {
 	for _, s := range r.Snapshot() {
-		if s.SessionUUID.String() == id {
+		if s.APIID == id {
 			return s, true
 		}
 	}

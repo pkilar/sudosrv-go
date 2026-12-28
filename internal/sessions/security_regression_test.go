@@ -33,7 +33,7 @@ func TestRegistry_ConcurrentLookup(t *testing.T) {
 		wg.Go(func() {
 			<-start
 			for range rounds {
-				_, _ = r.ByUUID(info.SessionID)
+				_, _ = r.ByAPIID(info.SessionID)
 			}
 		})
 		wg.Go(func() {
@@ -69,11 +69,11 @@ func TestRegistry_SnapshotElementsAreCopies(t *testing.T) {
 	r := NewRegistry()
 	info := newInfo(t, "local")
 	info.RemoteAddr = "10.0.0.5:1"
-	r.Register(info)
+	apiID := r.Register(info)
 
 	r.Snapshot()[0].RemoteAddr = "forged"
 
-	if got, _ := r.ByUUID(info.SessionID); got.RemoteAddr != "10.0.0.5:1" {
+	if got, _ := r.ByAPIID(apiID); got.RemoteAddr != "10.0.0.5:1" {
 		t.Errorf("RemoteAddr = %q: a Snapshot element aliases the registry record", got.RemoteAddr)
 	}
 }

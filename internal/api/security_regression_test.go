@@ -49,16 +49,22 @@ func assertNoSessionData(t *testing.T, rec *httptest.ResponseRecorder) {
 	}
 }
 
-var sessionRoutes = []string{
-	"/api/v1/sessions",
-	"/api/v1/sessions/" + sampleID("sess-SECRET"),
-	"/api/v1/sessions/logid-sess-SECRET",
+// sessionRoutes are the list and the sample session asked for by its
+// session_id, its UUID and its log_id. Only the first two are answered.
+func sessionRoutes(t *testing.T, reg *sessions.Registry) []string {
+	t.Helper()
+	return []string{
+		"/api/v1/sessions",
+		"/api/v1/sessions/" + apiID(t, reg, "sess-SECRET"),
+		"/api/v1/sessions/" + sampleID("sess-SECRET"),
+		"/api/v1/sessions/logid-sess-SECRET",
+	}
 }
 
 // Pins bearer auth on every route, both lookup forms included. Without it
 // anyone who can reach the port reads who is running what as whom.
 func TestAuth_EveryRouteRejectsBadCredentials(t *testing.T) {
-	srv, _ := serverWithSecretSession(t)
+	srv, reg := serverWithSecretSession(t)
 	credentials := []struct{ name, header string }{
 		{"Missing", ""},
 		{"SchemeOnly", "Bearer "},
@@ -74,7 +80,7 @@ func TestAuth_EveryRouteRejectsBadCredentials(t *testing.T) {
 	}
 	// An unknown ID must answer 401 too, or 404 versus 401 tells an anonymous
 	// caller which sessions exist.
-	routes := append([]string{"/api/v1/sessions/no-such-session"}, sessionRoutes...)
+	routes := append([]string{"/api/v1/sessions/no-such-session"}, sessionRoutes(t, reg)...)
 
 	for _, c := range credentials {
 		t.Run(c.name, func(t *testing.T) {
@@ -93,9 +99,7 @@ func TestAuth_EveryRouteRejectsBadCredentials(t *testing.T) {
 	// The control: the markers really are served to the right token, so their
 	// absence above means something.
 	t.Run("CorrectTokenSeesData", func(t *testing.T) {
-		// The last route names the session by its log_id, which nobody gets
-		// an answer for.
-		for _, route := range sessionRoutes[:len(sessionRoutes)-1] {
+		for _, route := range sessionRoutes(t, reg)[:2] {
 			rec := serve(t, srv, http.MethodGet, route, "Bearer "+regressionToken)
 			if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "secretuser") {
 				t.Errorf("GET %s: status = %d body = %s", route, rec.Code, rec.Body)
@@ -107,10 +111,10 @@ func TestAuth_EveryRouteRejectsBadCredentials(t *testing.T) {
 // Pins that no other method reaches the session data, with or without a token.
 // A route registered without its method would serve them.
 func TestAuth_OtherMethodsReturnNoData(t *testing.T) {
-	srv, _ := serverWithSecretSession(t)
+	srv, reg := serverWithSecretSession(t)
 	methods := []string{http.MethodPost, http.MethodPut, http.MethodPatch, http.MethodDelete, http.MethodOptions, "PROPFIND"}
 	for _, method := range methods {
-		for _, route := range sessionRoutes {
+		for _, route := range sessionRoutes(t, reg) {
 			for _, auth := range []string{"", "Bearer " + regressionToken} {
 				rec := serve(t, srv, method, route, auth)
 				if rec.Code != http.StatusMethodNotAllowed && rec.Code != http.StatusUnauthorized {
@@ -125,10 +129,10 @@ func TestAuth_OtherMethodsReturnNoData(t *testing.T) {
 // Pins that nothing outside the two routes answers with data, so no catch-all
 // or alias can slip in around the auth wrapper.
 func TestUnknownPathsReturnNoData(t *testing.T) {
-	srv, _ := serverWithSecretSession(t)
+	srv, reg := serverWithSecretSession(t)
 	paths := []string{
 		"/", "/api", "/api/v1", "/api/v1/", "/api/v2/sessions", "/api/v1/session",
-		"/api/v1/sessions/", "/api/v1/sessions/" + sampleID("sess-SECRET") + "/extra", "//api/v1/sessions",
+		"/api/v1/sessions/", "/api/v1/sessions/" + apiID(t, reg, "sess-SECRET") + "/extra", "//api/v1/sessions",
 		"/api/v1/../v1/sessions", "/API/V1/SESSIONS", "/debug/pprof/", "/metrics",
 	}
 	for _, path := range paths {
@@ -145,17 +149,17 @@ func TestUnknownPathsReturnNoData(t *testing.T) {
 // Pins Cache-Control: no-store on every response the handlers write. Without it
 // a shared cache can replay an authenticated listing to someone else.
 func TestResponsesAreNotCacheable(t *testing.T) {
-	srv, _ := serverWithSecretSession(t)
+	srv, reg := serverWithSecretSession(t)
 	good := "Bearer " + regressionToken
 	tests := []struct {
 		name, path, auth string
 		status           int
 	}{
 		{"List", "/api/v1/sessions", good, http.StatusOK},
-		{"Detail", "/api/v1/sessions/" + sampleID("sess-SECRET"), good, http.StatusOK},
+		{"Detail", "/api/v1/sessions/" + apiID(t, reg, "sess-SECRET"), good, http.StatusOK},
 		{"NotFound", "/api/v1/sessions/no-such-session", good, http.StatusNotFound},
 		{"Unauthorized", "/api/v1/sessions", "", http.StatusUnauthorized},
-		{"BadToken", "/api/v1/sessions/" + sampleID("sess-SECRET"), "Bearer nope", http.StatusUnauthorized},
+		{"BadToken", "/api/v1/sessions/" + apiID(t, reg, "sess-SECRET"), "Bearer nope", http.StatusUnauthorized},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -174,7 +178,7 @@ func TestResponsesAreNotCacheable(t *testing.T) {
 // map, so writing to a response value would rewrite the live session record.
 func TestDetailCopiesInfoMap(t *testing.T) {
 	_, reg := serverWithSecretSession(t)
-	info, ok := reg.ByUUID(sampleID("sess-SECRET"))
+	info, ok := reg.ByAPIID(apiID(t, reg, "sess-SECRET"))
 	if !ok {
 		t.Fatal("sample session missing")
 	}
@@ -183,7 +187,7 @@ func TestDetailCopiesInfoMap(t *testing.T) {
 	out.Info["submituser"] = "rewritten"
 	delete(out.Info, "command")
 
-	after, _ := reg.ByUUID(sampleID("sess-SECRET"))
+	after, _ := reg.ByAPIID(info.APIID)
 	if after.Info["submituser"] != "secretuser" || after.Info["command"] != "/usr/bin/secretcmd" {
 		t.Errorf("registry record changed through the response map: %v", after.Info)
 	}

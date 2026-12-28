@@ -153,4 +153,6 @@ local_storage:
 #  # The token needs 32 characters or more. A token file must be owned by root or the
 #  # server's user, private to its owner, and not a symbolic link.
 #  # expose_sensitive_fields: false           # true = session responses also carry the
-#  #                                          # environment and the server's paths
+#  #                                          # environment, the server's paths and the
+#  #                                          # storage UUID, from which a log_id (what
+#  #                                          # resumes a session) can be worked out
