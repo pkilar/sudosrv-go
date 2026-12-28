@@ -147,10 +147,11 @@ server:
   # filenames are visible.
   #
   # Undelivered journals are parked as *.journal.undelivered and NEVER pruned:
-  # each is the only copy of a session that never reached the server. Sweep them
-  # with a timer, and never point logrotate at this directory. A journal that
-  # recording could not finish is parked as *.journal.incomplete: leave those
-  # out of the sweep, and have someone look at them.
+  # each is the only copy of a session that never reached the server. Run
+  # "logsh -deliver-spool" as root on a timer (the deployment guide has the
+  # units), and never point logrotate at this directory. A journal that
+  # recording could not finish is parked as *.journal.incomplete: delivery
+  # leaves those, and someone has to look at them.
   journal_directory: ""
 
 # What to do when logsh finds itself inside something that may already be

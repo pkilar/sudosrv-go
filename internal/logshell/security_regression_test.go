@@ -348,7 +348,7 @@ func TestJournalFileIsPrivateAndRandomlyNamed(t *testing.T) {
 			&pb.InfoMessage{Key: key, Value: &pb.InfoMessage_Strval{Strval: "../../escape"}})
 	}
 
-	name := regexp.MustCompile(`^logsh-[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}\.journal$`)
+	name := regexp.MustCompile(`^logsh-[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}\.v2\.journal$`)
 	for range 2 {
 		sink, err := newJournalSink(dir, testConfig("127.0.0.1:1"))
 		if err != nil {
@@ -359,7 +359,7 @@ func TestJournalFileIsPrivateAndRandomlyNamed(t *testing.T) {
 			t.Fatal(err)
 		}
 		if filepath.Dir(sink.path) != dir || !name.MatchString(filepath.Base(sink.path)) {
-			t.Errorf("journal path %q is not %s/logsh-<uuid4>.journal", sink.path, dir)
+			t.Errorf("journal path %q is not %s/logsh-<uuid4>.v2.journal", sink.path, dir)
 		}
 		st, err := os.Lstat(sink.path)
 		if err != nil {

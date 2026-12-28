@@ -13,14 +13,17 @@
 package main
 
 import (
+	"context"
 	"flag"
 	"fmt"
 	"log/syslog"
 	"os"
+	"os/signal"
 	"os/user"
 	"strconv"
 	"strings"
 	"sudosrv/internal/logshell"
+	"syscall"
 )
 
 const (
@@ -275,6 +278,8 @@ func runAdmin(inv logshell.Invocation) int {
 	validate := fs.Bool("validate", false, "Validate the configuration and exit")
 	selftest := fs.Bool("selftest", false, "Check that this host can run logsh as a login shell, and exit")
 	showVersion := fs.Bool("version", false, "Show version information and exit")
+	deliver := fs.Bool("deliver-spool", false,
+		"Send the journals left in server.journal_directory to the log server, and exit (run as root)")
 	if err := fs.Parse(inv.Args); err != nil {
 		return exitConfig
 	}
@@ -287,6 +292,17 @@ func runAdmin(inv logshell.Invocation) int {
 		return runValidate(*configPath)
 	case *selftest:
 		return runSelftest(*configPath)
+	case *deliver:
+		// Held to the same ownership rule as a session: this run holds the
+		// host's credentials and removes records.
+		cfg, err := logshell.Load(*configPath)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "%s: %v\n", appName, err)
+			return exitConfig
+		}
+		ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+		defer stop()
+		return deliverSpool(ctx, cfg)
 	}
 
 	fmt.Fprintf(os.Stderr,
@@ -297,6 +313,25 @@ func runAdmin(inv logshell.Invocation) int {
 			"Administrative flags:\n", appName)
 	fs.PrintDefaults()
 	return exitConfig
+}
+
+// deliverSpool sends what sessions left in the spool. It fails if a delivery
+// did, so that a timer shows it; journals waiting for a person are listed but do
+// not fail every later run.
+func deliverSpool(ctx context.Context, cfg *logshell.Config) int {
+	res, err := logshell.DeliverSpool(ctx, cfg, func(line string) {
+		fmt.Fprintf(os.Stderr, "%s: %s\n", appName, line)
+	})
+	fmt.Printf("delivered %d, failed %d, waiting for a person %d, in use %d\n",
+		res.Delivered, res.Failed, res.Waiting, res.InUse)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "%s: %v\n", appName, err)
+		return exitGeneral
+	}
+	if res.Failed > 0 {
+		return exitGeneral
+	}
+	return exitOK
 }
 
 // runValidate reports content problems and permission problems independently.

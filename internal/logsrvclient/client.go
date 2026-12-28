@@ -132,11 +132,34 @@ func (c Config) WithTimeout(parent context.Context, fn func(context.Context) err
 	return fn(ctx)
 }
 
+// checkHello requires the server's first message to be its ServerHello. An
+// error here is about the connection: no session has been sent, so it is never
+// ErrUpstreamRejected, which would retire one.
+func checkHello(msg *pb.ServerMessage) error {
+	switch m := msg.Type.(type) {
+	case *pb.ServerMessage_Hello:
+		return nil
+	case *pb.ServerMessage_Error:
+		if m.Error == ShutdownReason {
+			return ErrServerShuttingDown
+		}
+		return fmt.Errorf("server answered ClientHello with an error: %q", m.Error)
+	case *pb.ServerMessage_Abort:
+		return fmt.Errorf("server answered ClientHello with an abort: %q", m.Abort)
+	default:
+		return fmt.Errorf("server answered ClientHello with %T, not a ServerHello", msg.Type)
+	}
+}
+
 // Connect dials the log server, completes the ClientHello/ServerHello
 // handshake, and returns a Processor positioned to send session messages.
 // The caller owns the returned Processor and must Close it.
 func Connect(ctx context.Context, cfg Config) (protocol.Processor, error) {
 	dialer := &net.Dialer{Timeout: cfg.ConnectTimeout}
+	// The dial budget also bounds the TLS handshake, so there is always one.
+	if dialer.Timeout <= 0 {
+		dialer.Timeout = cfg.OperationTimeout()
+	}
 	var conn net.Conn
 	var raw *eofRecorder
 	var err error
@@ -165,12 +188,17 @@ func Connect(ctx context.Context, cfg Config) (protocol.Processor, error) {
 		_ = proc.Close()
 		return nil, fmt.Errorf("failed to send ClientHello: %w", err)
 	}
+	var greeting *pb.ServerMessage
 	if err := cfg.WithTimeout(ctx, func(opCtx context.Context) error {
-		_, err = proc.ReadServerMessageContext(opCtx)
+		greeting, err = proc.ReadServerMessageContext(opCtx)
 		return err
 	}); err != nil {
 		_ = proc.Close()
 		return nil, fmt.Errorf("failed to receive ServerHello: %w", err)
+	}
+	if err := checkHello(greeting); err != nil {
+		_ = proc.Close()
+		return nil, err
 	}
 	tcp := conn
 	if raw != nil {

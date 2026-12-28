@@ -503,6 +503,23 @@ refusable session. The audit gap has happened and cannot be undone by refusing;
 logsh parks the journal, alerts at `crit`, and returns the user's real exit
 status.
 
+### What logsh expects of a log server
+
+- **A greeting.** A server that answers the opening message with anything but
+  `ServerHello` is not used; the next one in `log_servers` is tried.
+- **Progress.** Every read and write on the connection is bounded by
+  `response_timeout` (the connect and TLS handshake by `connect_timeout`). A
+  server that stops reading is a recording failure after that long, handled by
+  `fail_closed` as below.
+- **Acknowledgement before anything is deleted.** A journal of a session with I/O
+  is removed once the server has committed all of it. The protocol has no
+  acknowledgement for a metadata-only session, so logsh ends its side of the
+  connection and removes the journal only if the server then closes it without
+  refusing, having taken everything sent. A server that replies with an error
+  leaves the journal as `.rejected`.
+- **`server shutting down` is not a refusal.** The journal stays and is sent
+  again. A streamed session is offered once more, to the other servers first.
+
 ### Hangups and termination signals
 
 A dropped connection, `systemctl stop` or a `kill` does not end the recorder
@@ -541,7 +558,8 @@ Closing standard output (`>&-`) is not a failure: the Go runtime puts
 `/dev/null` in its place, and the record is complete.
 
 `SIGKILL` and `SIGSTOP` cannot be handled. The recorded user owns the recorder
-process and can send either; the journal is then left as `*.journal`.
+process and can send either; the journal is then left as `*.v2.journal`, for
+[delivery](#delivering-what-sessions-left-behind) to pick up.
 
 ### Recording that fails during a session
 
@@ -583,8 +601,8 @@ What this cannot see:
   record, and the buffer written as the connection broke may be lost without an
   error. An idle session notices nothing. The journal does not have either
   limit.
-- A server that stops reading without closing the connection produces no error;
-  the session stalls instead.
+- A server that stops reading is noticed only once something fills the
+  connection's buffers, or at the end of the session.
 - Under `fail_closed` a record is confirmed written (to the journal, or sent on
   the stream) before the bytes it covers are passed on, so a failure is known
   before they are acted on or shown. This adds some tens of microseconds to
@@ -601,8 +619,8 @@ What this cannot see:
   stays in `logsh`'s process group and only the processes still descended from
   it are killed.
 - A recorder that is killed between a failed write and the alert leaves a
-  journal with no exit record. Delivery refuses such a journal of a session with
-  I/O as `.corrupt`; an event-only one is delivered and shows no exit.
+  journal with no exit record. Delivery sets such a journal of a session with
+  I/O aside as `.incomplete`; an event-only one is delivered and shows no exit.
 
 #### File size limits
 
@@ -623,14 +641,70 @@ tell them apart:
 
 | Suffix | Meaning |
 |---|---|
-| `.undelivered` | Definitely not delivered; the retry budget ran out. Safe for a sweeper to replay. |
+| `.undelivered` | Not delivered; the retry budget ran out. `logsh -deliver-spool` sends it. |
+| `.flushing` | Being delivered. One that stays was interrupted: the server may hold part or all of it, so treat it as `.indeterminate`. |
 | `.indeterminate` | Transmitted, but no acknowledgement came back. **Do not blindly replay.** The server may already hold it, and the protocol carries no idempotency key, so a second attempt can store the same transcript under a different log id. Reconcile against the server first. |
-| `.incomplete` | Recording failed and the journal could not be completed: a gap that nothing marks, no exit record, or a failed sync. **Never delivered automatically**; read it with `wiredump` and decide. |
-| `.corrupt` | Failed to parse — truncated, bad framing, or no opening AcceptMessage. Never replayable; kept because whatever survived is still evidence. |
+| `.incomplete` | The journal could not be completed: a gap that nothing marks, no exit record, or a failed sync. **Never delivered automatically**; read it with `wiredump` and decide. |
+| `.corrupt` | Failed to parse — truncated, bad framing, a record holding no message (the zeros a crash can leave), or no opening AcceptMessage. Never replayable; kept because whatever survived is still evidence. |
 | `.rejected` | The server parsed it and refused. It stored nothing, so there is no duplication risk and no point retrying. |
 
-None of these is ever pruned. Sweep `.undelivered` with a timer; the rest want a
-human. **Never point logrotate at the spool directory.**
+None of these is ever pruned or written over. `.undelivered` is handled by the
+timer below; the rest want a human. **Never point logrotate at the spool
+directory.**
+
+### Delivering what sessions left behind
+
+Nothing sends a kept journal by itself. Run this as root on a timer:
+
+```sh
+logsh -deliver-spool
+```
+
+It sends every `*.undelivered` journal, and every `*.v2.journal` whose `logsh`
+has gone without finishing it, and removes one only when the server has
+acknowledged it as above. A journal that a running session or another delivery
+holds is left alone. Each outcome is printed; the exit status is not 0 if a
+delivery failed. What could not be sent stays for the next run.
+
+```ini
+# /etc/systemd/system/logsh-deliver.service
+[Unit]
+Description=Deliver logsh journals left in the spool
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/sbin/logsh -deliver-spool
+
+# /etc/systemd/system/logsh-deliver.timer
+[Unit]
+Description=Deliver logsh journals left in the spool
+
+[Timer]
+OnBootSec=5min
+OnUnitActiveSec=15min
+
+[Install]
+WantedBy=timers.target
+```
+
+```sh
+systemctl daemon-reload && systemctl enable --now logsh-deliver.timer
+```
+
+Without systemd, a line in `/etc/cron.d` does the same:
+`*/15 * * * * root /usr/sbin/logsh -deliver-spool`. On Arch the binary is in
+`/usr/bin`.
+
+- The spool must be owned by root, and have the sticky bit if others can write
+  to it; delivery refuses it otherwise.
+- Journals named `*.journal` without `.v2` were written by an earlier logsh,
+  which did not mark the ones still being written. They are listed and left
+  alone. Once the session is over, rename one to `*.journal.undelivered`.
+- A journal belongs to the account it records, which can change or remove it
+  until it is delivered. Where that matters, leave `journal_directory` empty and
+  use a local relay that spools as root.
 
 ### Reading a parked journal
 

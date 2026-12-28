@@ -10,6 +10,7 @@ logsh \- recording login shell for sudo I/O log servers
 .B logsh
 .RB [ \-validate ]
 .RB [ \-selftest ]
+.RB [ \-deliver\-spool ]
 .RB [ \-config
 .IR path ]
 .RB [ \-version ]
@@ -145,6 +146,16 @@ unresolvable shells, and settings that would leave a session unrecorded.
 Check that this host can actually run logsh: the configuration loads, the
 mapped shells resolve, and a pseudo-terminal can be allocated. Run by the
 package maintainer scripts after installation.
+.TP
+.B \-deliver\-spool
+Send the journals that sessions left in
+.I server.journal_directory
+to the log server, and exit: those parked as
+.IR *.undelivered ,
+and those of a logsh that ended without finishing them. A journal is removed only
+once the server has acknowledged it. Run it as root from a timer or cron; the
+exit status is not 0 if a delivery failed. The configuration file must pass the
+same ownership check as for a session.
 .TP
 .BI \-config " path"
 Configuration file to read. Default:
