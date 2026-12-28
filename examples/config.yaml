@@ -104,10 +104,12 @@ local_storage:
 # operational log and from the I/O session transcripts. Defaults to syslog, as
 # sudo_logsrvd does, so SIEM rules written against that stream keep working.
 # Set log_type to "none" to turn it off entirely.
-# A reload (SIGHUP) waits for the events being written, so none is lost to it. A
-# syslog daemon that has stopped reading is given 10 seconds per event, after
-# which this daemon's own log reports the event as not delivered. A logfile
-# another process keeps locked is written after those 10 seconds without the lock.
+# A reload (SIGHUP) waits for the events being written, so none is lost to it,
+# and a syslog daemon that is slow but still reading loses none either. One that
+# has taken nothing for 10 seconds counts as stopped, and the events waiting for
+# it are given up. An event the destination does not take is written, with its
+# record, at ERROR in this daemon's own log. The logfile must be a regular file;
+# one another process keeps locked is written after 10 seconds without the lock.
 #eventlog:
 #  log_type: "syslog"       # none | syslog | logfile
 #  log_format: "sudo"       # sudo (KEY=value line) | json (one compact object per line)

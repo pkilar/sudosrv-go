@@ -136,8 +136,9 @@ func (l *Logger) Configure(s Settings) error {
 }
 
 // Shutdown closes the destination for good, after the writes in flight have
-// returned. Unlike Close, it does not let a later event vanish: one that would
-// have been written is reported, record and all, in the operational log.
+// returned. Unlike Close, it does not let a later event vanish while the process
+// still runs: one that would have been written is reported, record and all, in
+// the operational log.
 // Configure installs a destination again.
 func (l *Logger) Shutdown() error {
 	l.mu.Lock()
@@ -162,7 +163,7 @@ type shutDownSink struct{}
 // write reports a late record. It logs here rather than returning the failure,
 // which Log would report as a warning, below what an operator logging only
 // errors sees. No reconfiguration is left for this to hold up.
-func (shutDownSink) write(_ int, submitUser, line string, when time.Time, _ bool, _ time.Time) error {
+func (shutDownSink) write(_ int, submitUser, line string, when time.Time, _ bool, _ time.Duration) error {
 	slog.Error("Event log: event arrived after the log was closed for shutdown and was not written to it",
 		"submituser", submitUser, "event_time", when.Format(time.RFC3339), "record", line)
 	return nil
@@ -229,7 +230,8 @@ func (l *Logger) Prepare(s Settings) (*Pending, error) {
 }
 
 // Commit installs the prepared sink and closes the one it replaces. It waits for
-// the events being written to that one, each for sinkWriteTimeout at most.
+// the events being written to that one: as long as its destination takes them,
+// and for sinkWriteTimeout once it takes nothing.
 func (p *Pending) Commit() {
 	if p.next == nil {
 		return

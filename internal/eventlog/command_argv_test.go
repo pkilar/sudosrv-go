@@ -228,11 +228,11 @@ func syslogMessages(t *testing.T, line string, breakable bool) []string {
 	if err := conn.SetReadDeadline(time.Now().Add(10 * time.Second)); err != nil {
 		t.Fatalf("SetReadDeadline: %v", err)
 	}
-	deadline := time.Now().Add(10 * time.Second)
-	if err := s.write(int(syslog.LOG_INFO), "alice", line, time.Time{}, breakable, deadline); err != nil {
+	const timeout = 10 * time.Second
+	if err := s.write(int(syslog.LOG_INFO), "alice", line, time.Time{}, breakable, timeout); err != nil {
 		t.Logf("write: %v", err) // a record too large for one datagram says so
 	}
-	if err := s.write(int(syslog.LOG_INFO), "alice", end, time.Time{}, true, deadline); err != nil {
+	if err := s.write(int(syslog.LOG_INFO), "alice", end, time.Time{}, true, timeout); err != nil {
 		t.Fatalf("write: %v", err)
 	}
 	return <-messages
@@ -277,7 +277,7 @@ func TestLongAndHostileArgumentsStayOneLogfileRecord(t *testing.T) {
 
 type recordingSink struct{ breakable []bool }
 
-func (s *recordingSink) write(_ int, _, _ string, _ time.Time, breakable bool, _ time.Time) error {
+func (s *recordingSink) write(_ int, _, _ string, _ time.Time, breakable bool, _ time.Duration) error {
 	s.breakable = append(s.breakable, breakable)
 	return nil
 }

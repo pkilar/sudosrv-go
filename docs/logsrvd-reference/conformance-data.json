@@ -761,7 +761,7 @@
    "status": "INTENTIONAL",
    "severity": "informational",
    "go_source": "internal/config/config.go (LogFileConfig); internal/eventlog/sink.go (newFileSink)",
-   "notes": "logfile.path is implemented, opened O_WRONLY|O_APPEND|O_CREAT|O_NOFOLLOW as C does and flock'd per write. Deliberately different for time_format: this takes a Go reference-time layout rather than C's strftime string, because translating strftime would mean shipping a parser for a format nothing else in this config uses. C's default '%h %e %T' is 'Jan _2 15:04:05' here, and is the default."
+   "notes": "logfile.path is implemented, opened O_WRONLY|O_APPEND|O_CREAT|O_NOFOLLOW as C does and flock'd per write. Deliberately different for time_format: this takes a Go reference-time layout rather than C's strftime string, because translating strftime would mean shipping a parser for a format nothing else in this config uses. C's default '%h %e %T' is 'Jan _2 15:04:05' here, and is the default. A path that is not a regular file (a FIFO, device or socket) is refused when it is opened; C opens whatever is there, and writing to such a thing can block with no deadline or go nowhere."
   },
   {
    "id": "CONF-065",

@@ -161,7 +161,7 @@ func datagramDaemon(t *testing.T, path string) (stop func(last *syslogSink) []st
 	}()
 	return func(last *syslogSink) []string {
 		t.Helper()
-		if err := last.write(int(syslog.LOG_INFO), "alice", end, time.Time{}, true, time.Now().Add(10*time.Second)); err != nil {
+		if err := last.write(int(syslog.LOG_INFO), "alice", end, time.Time{}, true, 10*time.Second); err != nil {
 			t.Fatalf("writing the end marker: %v", err)
 		}
 		got := <-received
@@ -254,7 +254,7 @@ type gateSink struct {
 	written atomic.Int32
 }
 
-func (s *gateSink) write(int, string, string, time.Time, bool, time.Time) error {
+func (s *gateSink) write(int, string, string, time.Time, bool, time.Duration) error {
 	s.entered <- struct{}{}
 	<-s.release
 	if !s.closed.Load() {
@@ -399,14 +399,15 @@ type countingSink struct {
 	entered atomic.Int32
 }
 
-func (s *countingSink) write(pri int, submitUser, line string, when time.Time, breakable bool, deadline time.Time) error {
+func (s *countingSink) write(pri int, submitUser, line string, when time.Time, breakable bool, timeout time.Duration) error {
 	s.entered.Add(1)
-	return s.sink.write(pri, submitUser, line, when, breakable, deadline)
+	return s.sink.write(pri, submitUser, line, when, breakable, timeout)
 }
 
 // A daemon that never reads again holds neither the writers nor a
 // reconfiguration for ever, however many writers are waiting their turn.
 func TestStalledSyslogDoesNotHoldUpReconfiguration(t *testing.T) {
+	captureDaemonLog(t) // the writers' records are 8 MiB each
 	_, socket := stalledDaemon(t)
 	path := filepath.Join(t.TempDir(), "after.log")
 	const timeout = 500 * time.Millisecond
@@ -456,7 +457,7 @@ func TestSyslogWriteGivesUpAtTheDeadline(t *testing.T) {
 	t.Cleanup(func() { _ = s.close() })
 
 	for range 100_000 {
-		err = s.write(int(syslog.LOG_INFO), "alice", "COMMAND=/bin/id", time.Time{}, true, time.Now().Add(100*time.Millisecond))
+		err = s.write(int(syslog.LOG_INFO), "alice", "COMMAND=/bin/id", time.Time{}, true, 100*time.Millisecond)
 		if err != nil {
 			break
 		}
@@ -483,7 +484,7 @@ func TestLogfileLockedElsewhereStillGetsTheRecord(t *testing.T) {
 		t.Fatalf("Flock: %v", err)
 	}
 
-	err = l.write(&Event{Type: Accept, Command: "/bin/locked-out"})
+	_, err = l.write(&Event{Type: Accept, Command: "/bin/locked-out"})
 	if !errors.Is(err, syscall.EWOULDBLOCK) {
 		t.Errorf("got %v, want the lock failure reported", err)
 	}
@@ -513,7 +514,10 @@ func TestLogfileWaitsForTheLock(t *testing.T) {
 	}
 
 	written := make(chan error, 1)
-	go func() { written <- l.write(&Event{Type: Accept, Command: "/bin/waited"}) }()
+	go func() {
+		_, err := l.write(&Event{Type: Accept, Command: "/bin/waited"})
+		written <- err
+	}()
 	awaitWriter(t, l)
 	if got := commandsIn(t, path); got != "" {
 		t.Errorf("written while the lock was held elsewhere: %q", got)

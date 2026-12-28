@@ -139,11 +139,19 @@ local_storage:
 # A json record is sent as one message, so raise your syslog daemon's maximum
 # message size to keep large ones whole.
 # Reloading the configuration loses no event: it waits for the ones being
-# written. A syslog daemon that has stopped reading is given 10 seconds per
-# event, after which the daemon's own log reports the event as not delivered.
+# written. A syslog daemon that is slow but still reading loses none either:
+# events wait their turn, and a reload or a shutdown waits for them. One that
+# has taken nothing for 10 seconds counts as stopped: the event being sent and
+# those waiting behind it are given up.
+# An event the destination does not take is written, with its record, at ERROR
+# in the daemon's own log. That log then holds what the event log would have,
+# for json including the environments, so restrict who reads it too.
+# The logfile must be a regular file (not a FIFO or a device). One that another
+# process keeps locked is written after 10 seconds without the lock.
 # On shutdown the event log is closed last, once the connections have finished.
-# An event from a connection still running when the shutdown timeout expired is
-# reported, with its record, at ERROR in the daemon's own log.
+# Connections still running when the shutdown timeout expires are cut off as the
+# process exits right afterwards: what they had yet to record, such as the exit
+# of the command, is not recorded anywhere.
 #eventlog:
 #  log_type: "syslog"            # none | syslog | logfile
 #  log_format: "sudo"            # sudo | json
