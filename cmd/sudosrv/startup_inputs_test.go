@@ -70,7 +70,7 @@ func TestValidationFlagsLoadWhatStartupLoads(t *testing.T) {
 	empty := filepath.Join(dir, "empty")
 	writeTestFile(t, empty, nil)
 	token := filepath.Join(dir, "token")
-	writeTestFile(t, token, []byte("secret\n"))
+	writeTestFile(t, token, []byte(testToken+"\n"))
 	link := filepath.Join(dir, "link.log")
 	if err := os.Symlink(garbage, link); err != nil {
 		t.Fatalf("Symlink: %v", err)
@@ -145,7 +145,7 @@ func TestValidationFlagsAcceptACompleteConfigWithoutCreatingFiles(t *testing.T) 
 	dir := t.TempDir()
 	cert, key := writeKeyPair(t, dir, "server")
 	token := filepath.Join(dir, "token")
-	writeTestFile(t, token, []byte("secret\n"))
+	writeTestFile(t, token, []byte(testToken+"\n"))
 	cache := filepath.Join(dir, "cache")
 	eventLog := filepath.Join(dir, "sudo.log")
 

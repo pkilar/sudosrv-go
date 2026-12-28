@@ -19,7 +19,6 @@ import (
 	"maps"
 	"net"
 	"net/http"
-	"os"
 	"strings"
 	"sudosrv/internal/config"
 	"sudosrv/internal/eventlog"
@@ -46,6 +45,10 @@ type Server struct {
 	// raw-token compare leaks (ConstantTimeCompare returns 0 immediately on
 	// length mismatch).
 	tokenHash [sha256.Size]byte
+	// getCertificate, when set, supplies the TLS certificate per handshake
+	// in place of the files Listen would read once.
+	getCertificate func(*tls.ClientHelloInfo) (*tls.Certificate, error)
+	authFailures   eventlog.LogLimiter
 }
 
 // NewServer validates the configuration, loads the bearer token, and prepares
@@ -58,9 +61,9 @@ func NewServer(cfg config.APIConfig, registry *sessions.Registry) (*Server, erro
 	if registry == nil {
 		return nil, errors.New("api: registry is required")
 	}
-	token, err := loadToken(cfg)
+	token, err := config.LoadAPIToken(cfg)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("api: %w", err)
 	}
 	s := &Server{cfg: cfg, registry: registry, tokenHash: sha256.Sum256([]byte(token))}
 
@@ -97,31 +100,37 @@ func limitBody(h http.Handler) http.Handler {
 	})
 }
 
+// SetCertificateSource makes the TLS listener ask getCertificate for the
+// certificate on every handshake, so that the caller can replace it while the
+// server runs. Without it the files are read once, by Listen. Call it before
+// Listen; it has no effect on a plaintext listener.
+func (s *Server) SetCertificateSource(getCertificate func(*tls.ClientHelloInfo) (*tls.Certificate, error)) {
+	s.getCertificate = getCertificate
+}
+
 // Listen synchronously binds the configured address and, if TLS is configured,
-// loads and validates the certificate pair. Bind failures (e.g. port already
-// in use) and TLS-load failures are returned here so callers can detect them
-// at startup rather than discover the API silently absent.
+// sets up the certificate. Bind failures (e.g. port already in use) and
+// TLS-load failures are returned here so callers can detect them at startup
+// rather than discover the API silently absent.
 func (s *Server) Listen() error {
 	if s.listener != nil {
 		return errors.New("api: Listen called more than once")
 	}
+	var tlsCfg *tls.Config
 	if s.cfg.TLSCertFile != "" && s.cfg.TLSKeyFile != "" {
-		tlsCfg, err := buildTLSConfig(s.cfg)
-		if err != nil {
+		var err error
+		if tlsCfg, err = buildTLSConfig(s.cfg, s.getCertificate); err != nil {
 			return err
 		}
-		ln, err := tls.Listen("tcp", s.cfg.ListenAddress, tlsCfg)
-		if err != nil {
-			return fmt.Errorf("api: listen on %s: %w", s.cfg.ListenAddress, err)
-		}
-		s.listener = ln
-		return nil
 	}
 	ln, err := net.Listen("tcp", s.cfg.ListenAddress)
 	if err != nil {
 		return fmt.Errorf("api: listen on %s: %w", s.cfg.ListenAddress, err)
 	}
-	s.listener = ln
+	s.listener = newLimitListener(ln)
+	if tlsCfg != nil {
+		s.listener = tls.NewListener(s.listener, tlsCfg)
+	}
 	return nil
 }
 
@@ -134,7 +143,10 @@ func (s *Server) Listen() error {
 // which may be lowered to 1.2 for legacy peers), the management API is pinned to
 // TLS 1.3: it is a new admin-only endpoint with no legacy-client compatibility
 // requirement, so there is no reason to weaken its floor.
-func buildTLSConfig(cfg config.APIConfig) (*tls.Config, error) {
+func buildTLSConfig(cfg config.APIConfig, getCertificate func(*tls.ClientHelloInfo) (*tls.Certificate, error)) (*tls.Config, error) {
+	if getCertificate != nil {
+		return &tls.Config{GetCertificate: getCertificate, MinVersion: tls.VersionTLS13}, nil
+	}
 	cert, err := tls.LoadX509KeyPair(cfg.TLSCertFile, cfg.TLSKeyFile)
 	if err != nil {
 		return nil, fmt.Errorf("api: load tls keypair: %w", err)
@@ -169,26 +181,6 @@ func (s *Server) Shutdown(ctx context.Context) error {
 	return s.httpSrv.Shutdown(ctx)
 }
 
-// loadToken returns the configured bearer token, preferring AuthTokenFile over
-// AuthToken. The file's contents are trimmed of surrounding whitespace.
-func loadToken(cfg config.APIConfig) (string, error) {
-	if cfg.AuthTokenFile != "" {
-		b, err := os.ReadFile(cfg.AuthTokenFile)
-		if err != nil {
-			return "", fmt.Errorf("api: read auth_token_file %q: %w", cfg.AuthTokenFile, err)
-		}
-		token := strings.TrimSpace(string(b))
-		if token == "" {
-			return "", fmt.Errorf("api: auth_token_file %q is empty", cfg.AuthTokenFile)
-		}
-		return token, nil
-	}
-	if cfg.AuthToken != "" {
-		return cfg.AuthToken, nil
-	}
-	return "", errors.New("api: no auth_token or auth_token_file configured")
-}
-
 // authMW enforces a constant-time bearer-token check on every request.
 // Both the configured token and the supplied token are hashed once with
 // SHA-256 before comparison so a) ConstantTimeCompare always operates on
@@ -200,16 +192,28 @@ func (s *Server) authMW(next http.HandlerFunc) http.HandlerFunc {
 		const prefix = "Bearer "
 		h := r.Header.Get("Authorization")
 		if !strings.HasPrefix(h, prefix) {
-			writeError(w, http.StatusUnauthorized, "missing or malformed Authorization header")
+			s.refuse(w, r, "missing or malformed Authorization header")
 			return
 		}
 		provided := sha256.Sum256([]byte(h[len(prefix):]))
 		if subtle.ConstantTimeCompare(provided[:], s.tokenHash[:]) != 1 {
-			writeError(w, http.StatusUnauthorized, "invalid token")
+			s.refuse(w, r, "invalid token")
 			return
 		}
 		next(w, r)
 	}
+}
+
+// refuse answers a request that failed authentication and records who sent it.
+// Nothing the peer sent is logged: a near miss is close to the token.
+func (s *Server) refuse(w http.ResponseWriter, r *http.Request, reason string) {
+	if suppressed, ok := s.authFailures.Allow(); ok {
+		slog.Warn("Management API authentication failed",
+			"remote_addr", r.RemoteAddr, "reason", reason, "suppressed", suppressed)
+	}
+	// An unauthenticated peer does not get to keep one of the connections.
+	w.Header().Set("Connection", "close")
+	writeError(w, http.StatusUnauthorized, reason)
 }
 
 // handleList responds with a summary of every active session, sorted newest-first.

@@ -109,7 +109,7 @@ func TestSessionResponsesOmitWhatIsSensitive(t *testing.T) {
 				}
 				reg := sessions.NewRegistry()
 				srv, err := NewServer(config.APIConfig{
-					ListenAddress: "127.0.0.1:0", AuthToken: "tok", ExposeSensitiveFields: expose,
+					ListenAddress: "127.0.0.1:0", AuthToken: testToken, ExposeSensitiveFields: expose,
 				}, reg)
 				if err != nil {
 					t.Fatalf("NewServer: %v", err)
@@ -124,7 +124,7 @@ func TestSessionResponsesOmitWhatIsSensitive(t *testing.T) {
 				opener.exchange(t, ttyout())
 
 				get := func(path string) (int, string) {
-					rec := serve(t, srv, http.MethodGet, path, "Bearer tok")
+					rec := serve(t, srv, http.MethodGet, path, "Bearer "+testToken)
 					if !json.Valid(rec.Body.Bytes()) {
 						t.Fatalf("%s is not JSON: %q", path, rec.Body)
 					}

@@ -141,5 +141,9 @@ local_storage:
 #  # auth_token: "raw-token-here"             # alternative; inline (discouraged for prod)
 #  # tls_cert_file: "/etc/sudosrv/api.crt"    # optional TLS for the API listener
 #  # tls_key_file:  "/etc/sudosrv/api.key"
+#  # allow_plaintext_non_loopback: false      # true = plaintext HTTP off loopback, where
+#  #                                          # the token can be read off the network
+#  # The token needs 32 characters or more. A token file must be owned by root or the
+#  # server's user, private to its owner, and not a symbolic link.
 #  # expose_sensitive_fields: false           # true = session responses also carry the
 #  #                                          # environment and the server's paths

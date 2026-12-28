@@ -166,7 +166,7 @@ func TestValidationFlagsAgreeWithStartup(t *testing.T) {
 		}, "leave the host empty"},
 		{"C wildcard API address", false, func(t *testing.T, dir string) string {
 			token := filepath.Join(dir, "token")
-			writeTestFile(t, token, []byte("secret\n"))
+			writeTestFile(t, token, []byte(testToken+"\n"))
 			return listening(dir, listen) + "api:\n  listen_address: \"*:0\"\n  auth_token_file: " + token + "\n"
 		}, "leave the host empty"},
 		{"empty listen host", false, func(t *testing.T, dir string) string {

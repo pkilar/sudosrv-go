@@ -24,14 +24,14 @@ func TestResponsesShowInvalidBytesAsVisibleEscapes(t *testing.T) {
 		"k" + raw:    "v",
 		"lines":      int64(24),
 	}
-	srv, reg := newTestServer(t, "secret")
+	srv, reg := newTestServer(t, testToken)
 	registerSample(reg, "s1", "local", info, sessions.LiveStats{SessionDir: "/var/log/" + raw})
 	srv.cfg.ExposeSensitiveFields = true
 	ts := withTestServer(t, srv)
 
 	decode := func(path string, into any) {
 		t.Helper()
-		body := authedGet(t, ts.URL+path, "secret")
+		body := authedGet(t, ts.URL+path, testToken)
 		if !utf8.Valid(body) || strings.Contains(string(body), "\x5cufffd") {
 			t.Errorf("%s holds raw or replaced bytes: %q", path, body)
 		}

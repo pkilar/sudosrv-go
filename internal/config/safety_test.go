@@ -31,7 +31,8 @@ func TestValidateRefusesUnbindableListenAddresses(t *testing.T) {
 			c.Server.TLSCertFile, c.Server.TLSKeyFile = "/etc/sudosrv/server.crt", "/etc/sudosrv/server.key"
 		},
 		"api.listen_address": func(c *Config, a string) {
-			c.API.ListenAddress, c.API.AuthToken = a, "token"
+			c.API.ListenAddress, c.API.AuthToken = a, testToken
+			c.API.AllowPlaintextNonLoopback = true
 		},
 	}
 	bad := []string{

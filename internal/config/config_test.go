@@ -364,7 +364,7 @@ func TestValidate(t *testing.T) {
 			name: "valid API with inline token",
 			mutate: func(_ *testing.T, c *Config) {
 				c.API.ListenAddress = "127.0.0.1:30345"
-				c.API.AuthToken = "secret"
+				c.API.AuthToken = testToken
 			},
 		},
 		{
@@ -378,7 +378,7 @@ func TestValidate(t *testing.T) {
 			name: "valid API with TLS",
 			mutate: func(_ *testing.T, c *Config) {
 				c.API.ListenAddress = "127.0.0.1:30345"
-				c.API.AuthToken = "secret"
+				c.API.AuthToken = testToken
 				c.API.TLSCertFile = "/etc/sudosrv/api.crt"
 				c.API.TLSKeyFile = "/etc/sudosrv/api.key"
 			},
@@ -394,7 +394,7 @@ func TestValidate(t *testing.T) {
 			name: "API TLS cert without key rejects",
 			mutate: func(_ *testing.T, c *Config) {
 				c.API.ListenAddress = "127.0.0.1:30345"
-				c.API.AuthToken = "secret"
+				c.API.AuthToken = testToken
 				c.API.TLSCertFile = "api.crt"
 			},
 			wantErr: "api.tls_cert_file and api.tls_key_file",
@@ -403,7 +403,7 @@ func TestValidate(t *testing.T) {
 			name: "API TLS key without cert rejects",
 			mutate: func(_ *testing.T, c *Config) {
 				c.API.ListenAddress = "127.0.0.1:30345"
-				c.API.AuthToken = "secret"
+				c.API.AuthToken = testToken
 				c.API.TLSKeyFile = "api.key"
 			},
 			wantErr: "api.tls_cert_file and api.tls_key_file",
@@ -472,7 +472,7 @@ func TestValidate(t *testing.T) {
 func writeTokenFile(t *testing.T, mode os.FileMode) string {
 	t.Helper()
 	path := filepath.Join(t.TempDir(), "api.token")
-	if err := os.WriteFile(path, []byte("secret\n"), mode); err != nil {
+	if err := os.WriteFile(path, []byte(testToken+"\n"), mode); err != nil {
 		t.Fatalf("write token file: %v", err)
 	}
 	// WriteFile honours mode only on creation; chmod to be sure on filesystems

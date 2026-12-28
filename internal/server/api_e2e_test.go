@@ -35,7 +35,7 @@ func TestAPI_EndToEnd(t *testing.T) {
 		},
 		API: config.APIConfig{
 			ListenAddress: apiAddr,
-			AuthToken:     "secret",
+			AuthToken:     testToken,
 		},
 	})
 
@@ -107,7 +107,7 @@ func TestAPI_EndToEnd(t *testing.T) {
 	}
 
 	// Step 3: Hit the API and verify the session shows up.
-	sessions := listSessionsViaAPI(t, apiURL+"/api/v1/sessions", "secret")
+	sessions := listSessionsViaAPI(t, apiURL+"/api/v1/sessions", testToken)
 	if len(sessions) != 1 {
 		t.Fatalf("expected 1 active session, got %d: %+v", len(sessions), sessions)
 	}
@@ -130,7 +130,7 @@ func TestAPI_EndToEnd(t *testing.T) {
 	if sessionID == "" {
 		t.Fatal("session_id missing in API response")
 	}
-	detail := getSessionViaAPI(t, apiURL+"/api/v1/sessions/"+sessionID, "secret")
+	detail := getSessionViaAPI(t, apiURL+"/api/v1/sessions/"+sessionID, testToken)
 	if detail["session_id"] != sessionID {
 		t.Errorf("detail session_id = %v, want %q", detail["session_id"], sessionID)
 	}
@@ -140,7 +140,7 @@ func TestAPI_EndToEnd(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewRequest: %v", err)
 	}
-	req.Header.Set("Authorization", "Bearer secret")
+	req.Header.Set("Authorization", "Bearer "+testToken)
 	notFound, err := http.DefaultClient.Do(req)
 	if err != nil {
 		t.Fatalf("GET by log_id: %v", err)
@@ -159,13 +159,13 @@ func TestAPI_EndToEnd(t *testing.T) {
 	// Wait briefly for the deregister to land. We retry rather than sleep a
 	// fixed duration so the test stays fast on healthy systems.
 	if err := waitFor(func() bool {
-		return len(listSessionsViaAPI(t, apiURL+"/api/v1/sessions", "secret")) == 0
+		return len(listSessionsViaAPI(t, apiURL+"/api/v1/sessions", testToken)) == 0
 	}, 2*time.Second); err != nil {
 		t.Fatalf("session was not deregistered: %v", err)
 	}
 
 	// Step 7: GET on a now-vanished session should return 404.
-	resp404 := apiRequest(t, apiURL+"/api/v1/sessions/"+sessionID, "secret")
+	resp404 := apiRequest(t, apiURL+"/api/v1/sessions/"+sessionID, testToken)
 	if resp404.StatusCode != http.StatusNotFound {
 		t.Errorf("after deregister: GET status = %d, want 404", resp404.StatusCode)
 	}
@@ -199,7 +199,7 @@ func TestAPI_RelayVisibleDuringFlush(t *testing.T) {
 		},
 		API: config.APIConfig{
 			ListenAddress: apiAddr,
-			AuthToken:     "secret",
+			AuthToken:     testToken,
 		},
 	})
 
@@ -262,7 +262,7 @@ func TestAPI_RelayVisibleDuringFlush(t *testing.T) {
 	// Wait for the session to enter the flushing phase. The connection's
 	// teardown does not deregister relay sessions, so the entry must remain.
 	if err := waitFor(func() bool {
-		ss := listSessionsViaAPI(t, apiURL+"/api/v1/sessions", "secret")
+		ss := listSessionsViaAPI(t, apiURL+"/api/v1/sessions", testToken)
 		if len(ss) != 1 {
 			return false
 		}
@@ -270,7 +270,7 @@ func TestAPI_RelayVisibleDuringFlush(t *testing.T) {
 		if s == "" {
 			return false
 		}
-		got := getSessionViaAPI(t, apiURL+"/api/v1/sessions/"+s, "secret")
+		got := getSessionViaAPI(t, apiURL+"/api/v1/sessions/"+s, testToken)
 		live, _ := got["live"].(map[string]any)
 		phase, _ := live["phase"].(string)
 		return phase == "flushing"
@@ -279,7 +279,7 @@ func TestAPI_RelayVisibleDuringFlush(t *testing.T) {
 	}
 
 	// Confirm the summary call also shows the session with mode=relay.
-	ss := listSessionsViaAPI(t, apiURL+"/api/v1/sessions", "secret")
+	ss := listSessionsViaAPI(t, apiURL+"/api/v1/sessions", testToken)
 	if len(ss) != 1 {
 		t.Fatalf("expected 1 active session in flushing phase, got %d", len(ss))
 	}

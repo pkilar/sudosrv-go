@@ -43,11 +43,15 @@ func TestValidate_AuthTokenFileMustBeRegular(t *testing.T) {
 		t.Fatalf("symlink: %v", err)
 	}
 
-	for name, path := range map[string]string{"Directory": private, "FIFO": fifo, "SymlinkToDirectory": link} {
+	for name, tc := range map[string]struct{ path, want string }{
+		"Directory":          {private, "is not a regular file"},
+		"FIFO":               {fifo, "is not a regular file"},
+		"SymlinkToDirectory": {link, "is a symbolic link"},
+	} {
 		t.Run(name, func(t *testing.T) {
-			err := Validate(apiConfigWithTokenFile(path))
-			if err == nil || !strings.Contains(err.Error(), "is not a regular file") {
-				t.Errorf("Validate() = %v, want \"is not a regular file\"", err)
+			err := Validate(apiConfigWithTokenFile(tc.path))
+			if err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Errorf("Validate() = %v, want %q", err, tc.want)
 			}
 		})
 	}

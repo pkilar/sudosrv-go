@@ -15,7 +15,7 @@ import (
 )
 
 func TestRelayEndpointReportsJournalCounts(t *testing.T) {
-	const token = "relay-status-token"
+	const token = testToken
 	srv, _ := newTestServer(t, token)
 	url := withTestServer(t, srv).URL
 
@@ -57,7 +57,7 @@ func TestRelayEndpointReportsJournalCounts(t *testing.T) {
 }
 
 func TestRelayEndpointNeedsTheToken(t *testing.T) {
-	srv, _ := newTestServer(t, "relay-status-token")
+	srv, _ := newTestServer(t, testToken)
 	for name, auth := range map[string]string{"none": "", "wrong": "Bearer nope"} {
 		t.Run(name, func(t *testing.T) {
 			rec := serve(t, srv, http.MethodGet, "/api/v1/relay", auth)

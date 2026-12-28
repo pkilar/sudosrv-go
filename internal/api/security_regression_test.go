@@ -13,7 +13,7 @@ import (
 // secretMarkers are values that only an authenticated caller may ever see.
 var secretMarkers = []string{sampleID("sess-SECRET"), "logid-sess-SECRET", "secretuser", "/usr/bin/secretcmd", "secretarg"}
 
-const regressionToken = "s3cret-token"
+const regressionToken = "s3cret-token-0123456789-0123456789"
 
 func serverWithSecretSession(t *testing.T) (*Server, *sessions.Registry) {
 	t.Helper()
@@ -63,9 +63,9 @@ func TestAuth_EveryRouteRejectsBadCredentials(t *testing.T) {
 		{"Missing", ""},
 		{"SchemeOnly", "Bearer "},
 		{"Wrong", "Bearer wrong"},
-		{"SameLength", "Bearer s3cret-tokeX"},
-		{"Prefix", "Bearer s3cret-toke"},
-		{"Extension", "Bearer s3cret-tokenX"},
+		{"SameLength", "Bearer " + regressionToken[:len(regressionToken)-1] + "X"},
+		{"Prefix", "Bearer " + regressionToken[:len(regressionToken)-1]},
+		{"Extension", "Bearer " + regressionToken + "X"},
 		{"NoScheme", regressionToken},
 		{"BasicScheme", "Basic " + regressionToken},
 		{"TokenScheme", "Token " + regressionToken},

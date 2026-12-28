@@ -286,17 +286,22 @@ type RelayConfig struct {
 // Authentication is required when the API is enabled: AuthTokenFile (preferred)
 // points at a file whose contents are the bearer token; AuthToken (discouraged
 // in production) provides the token inline. If both are set, AuthTokenFile
-// wins. Whitespace surrounding a file's contents is trimmed at load time.
+// wins. Whitespace surrounding a file's contents is trimmed at load time. See
+// LoadAPIToken for what a token and its file must satisfy.
 //
-// TLS is optional. When TLSCertFile and TLSKeyFile are set, the API listener
-// terminates TLS using those credentials; otherwise it serves plaintext HTTP
-// (intended for localhost-only deployments).
+// When TLSCertFile and TLSKeyFile are set, the API listener terminates TLS
+// using those credentials; otherwise it serves plaintext HTTP, which is refused
+// off loopback unless AllowPlaintextNonLoopback is set.
 type APIConfig struct {
 	ListenAddress string `yaml:"listen_address"`  // empty disables the API
 	AuthToken     string `yaml:"auth_token"`      // inline (discouraged)
 	AuthTokenFile string `yaml:"auth_token_file"` // path to file containing the token (preferred)
 	TLSCertFile   string `yaml:"tls_cert_file"`
 	TLSKeyFile    string `yaml:"tls_key_file"`
+	// AllowPlaintextNonLoopback accepts plaintext HTTP on an address other
+	// hosts can reach, where the bearer token can be read off the network.
+	// Default false.
+	AllowPlaintextNonLoopback bool `yaml:"allow_plaintext_non_loopback"`
 	// ExposeSensitiveFields adds to session responses what they leave out by
 	// default: the server's paths (session_dir, cache_file) and the
 	// environment variables in info. Every token holder sees them, for every
@@ -810,27 +815,34 @@ func Validate(cfg *Config) error {
 		if (cfg.API.TLSCertFile == "") != (cfg.API.TLSKeyFile == "") {
 			return fmt.Errorf("api.tls_cert_file and api.tls_key_file must both be set or both empty")
 		}
-		if err := validateAuthTokenFile(cfg.API.AuthTokenFile); err != nil {
+		if _, err := LoadAPIToken(cfg.API); err != nil {
 			return err
 		}
-		// Plaintext HTTP is acceptable only for loopback deployments: every
-		// request carries the static bearer token, so serving it on a routable
-		// interface without TLS exposes the credential to the network. Warn
-		// rather than refuse so existing trusted-network deployments keep
-		// working, but make the exposure unmissable in the startup log.
-		if cfg.API.TLSCertFile == "" && !isLoopbackListenAddress(cfg.API.ListenAddress) {
-			slog.Warn("INSECURE: api.listen_address is not loopback and api TLS is not configured — "+
-				"the bearer token will traverse the network in cleartext. "+
-				"Configure api.tls_cert_file/api.tls_key_file or bind to 127.0.0.1.",
-				"listen_address", cfg.API.ListenAddress)
-		}
 	}
-	for _, check := range []func(*Config) error{validateListenAddresses, validatePaths, validateDurations} {
+	for _, check := range []func(*Config) error{validateListenAddresses, validateAPIExposure, validatePaths, validateDurations} {
 		if err := check(cfg); err != nil {
 			return err
 		}
 	}
 	warnExposure(cfg)
+	return nil
+}
+
+// validateAPIExposure refuses a management API whose bearer token, sent with
+// every request, would cross a network in cleartext.
+func validateAPIExposure(cfg *Config) error {
+	if cfg.API.ListenAddress == "" || cfg.API.TLSCertFile != "" || isLoopbackListenAddress(cfg.API.ListenAddress) {
+		return nil
+	}
+	if !cfg.API.AllowPlaintextNonLoopback {
+		return fmt.Errorf("api.listen_address %q is not on loopback and API TLS is not configured, so "+
+			"the bearer token would cross the network in cleartext: set api.tls_cert_file and "+
+			"api.tls_key_file, bind to 127.0.0.1, or set api.allow_plaintext_non_loopback: true",
+			cfg.API.ListenAddress)
+	}
+	slog.Warn("INSECURE: the management API serves plaintext HTTP beyond loopback; "+
+		"the bearer token crosses the network in cleartext",
+		"listen_address", cfg.API.ListenAddress)
 	return nil
 }
 
@@ -848,31 +860,6 @@ func isLoopbackListenAddress(addr string) bool {
 	}
 	ip := net.ParseIP(host)
 	return ip != nil && ip.IsLoopback()
-}
-
-// validateAuthTokenFile enforces the security preconditions documented for the
-// preferred AuthTokenFile credential path: absolute path, file exists, and the
-// mode forbids group/other access. A world-readable token file accepted as
-// "preferred" would be a silent regression.
-func validateAuthTokenFile(path string) error {
-	if path == "" {
-		return nil
-	}
-	if !filepath.IsAbs(path) {
-		return fmt.Errorf("api.auth_token_file must be an absolute path, got %q", path)
-	}
-	info, err := os.Stat(path)
-	if err != nil {
-		return fmt.Errorf("api.auth_token_file: %w", err)
-	}
-	if !info.Mode().IsRegular() {
-		return fmt.Errorf("api.auth_token_file %s is not a regular file", path)
-	}
-	if info.Mode().Perm()&0o077 != 0 {
-		return fmt.Errorf("api.auth_token_file %s has mode 0%o; require 0600 or 0400 (no group/other access)",
-			path, info.Mode().Perm())
-	}
-	return nil
 }
 
 // ValidatePermissions rejects permission combinations that would expose sudo

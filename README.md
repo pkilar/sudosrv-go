@@ -927,11 +927,39 @@ api:
   # auth_token: "raw-token"                 # alternative; inline (discouraged)
   # tls_cert_file: "/etc/sudosrv/api.crt"# optional TLS for the listener
   # tls_key_file:  "/etc/sudosrv/api.key"
+  # allow_plaintext_non_loopback: false     # see "Transport" below
   # expose_sensitive_fields: false          # paths and environment, see below
 ```
 
 The bearer token is loaded once at startup; rotating it requires a restart.
-Bind to localhost unless TLS and a strong token are in place.
+
+### Token
+
+Generate one with, for example,
+`(umask 077; openssl rand -hex 32 > /etc/sudosrv/api.token)`. The server refuses to
+start unless:
+
+- the token, inline or in the file, is at least 32 characters long;
+- `auth_token_file` is an absolute path to a regular file, not a symbolic link (directories
+  on the way may be links);
+- the file is owned by root or by the user the server runs as, and group and others have
+  no access to it.
+
+A secret mount that presents the file as a symbolic link has to be copied into place, or
+the link's target named. Run `-validate` as the service user: run as root, it refuses a
+token file that the service user owns.
+
+### Transport
+
+Without `tls_cert_file`/`tls_key_file` the API serves plaintext HTTP, and that is refused
+unless `listen_address` is on loopback, since every request carries the token.
+`allow_plaintext_non_loopback: true` accepts the exposure, with a warning at startup.
+With TLS the floor is TLS 1.3. A certificate renewed in place is served from the next
+handshake, and SIGHUP reads the files again; changing their paths needs a restart.
+
+The API serves at most 64 connections at a time and closes any more. A request that
+fails authentication is logged at WARN with the peer's address, at most ten a minute,
+and its connection is closed.
 
 ### Endpoints
 

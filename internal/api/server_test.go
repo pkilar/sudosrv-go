@@ -8,8 +8,6 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
-	"os"
-	"path/filepath"
 	"strings"
 	"sudosrv/internal/config"
 	"sudosrv/internal/sessions"
@@ -87,49 +85,8 @@ func TestNewServer_Validates(t *testing.T) {
 	}
 }
 
-func TestLoadToken_FromFile(t *testing.T) {
-	dir := t.TempDir()
-	tokenPath := filepath.Join(dir, "token")
-	if err := os.WriteFile(tokenPath, []byte("  the-token\n"), 0600); err != nil {
-		t.Fatalf("write token: %v", err)
-	}
-	got, err := loadToken(config.APIConfig{AuthTokenFile: tokenPath})
-	if err != nil {
-		t.Fatalf("loadToken: %v", err)
-	}
-	if got != "the-token" {
-		t.Fatalf("loadToken = %q, want %q", got, "the-token")
-	}
-}
-
-func TestLoadToken_EmptyFileRejected(t *testing.T) {
-	dir := t.TempDir()
-	tokenPath := filepath.Join(dir, "token")
-	if err := os.WriteFile(tokenPath, []byte("   \n"), 0600); err != nil {
-		t.Fatalf("write token: %v", err)
-	}
-	if _, err := loadToken(config.APIConfig{AuthTokenFile: tokenPath}); err == nil {
-		t.Fatal("expected error for empty token file")
-	}
-}
-
-func TestLoadToken_FilePreferredOverInline(t *testing.T) {
-	dir := t.TempDir()
-	tokenPath := filepath.Join(dir, "token")
-	if err := os.WriteFile(tokenPath, []byte("from-file"), 0600); err != nil {
-		t.Fatalf("write token: %v", err)
-	}
-	got, err := loadToken(config.APIConfig{AuthTokenFile: tokenPath, AuthToken: "inline"})
-	if err != nil {
-		t.Fatalf("loadToken: %v", err)
-	}
-	if got != "from-file" {
-		t.Fatalf("loadToken = %q, want file value", got)
-	}
-}
-
 func TestAuth_RejectsMissingHeader(t *testing.T) {
-	srv, _ := newTestServer(t, "secret")
+	srv, _ := newTestServer(t, testToken)
 	ts := withTestServer(t, srv)
 
 	resp, err := http.Get(ts.URL + "/api/v1/sessions")
@@ -151,7 +108,7 @@ func TestAuth_RejectsMissingHeader(t *testing.T) {
 }
 
 func TestAuth_RejectsWrongScheme(t *testing.T) {
-	srv, _ := newTestServer(t, "secret")
+	srv, _ := newTestServer(t, testToken)
 	ts := withTestServer(t, srv)
 
 	req, _ := http.NewRequestWithContext(t.Context(), http.MethodGet, ts.URL+"/api/v1/sessions", nil)
@@ -182,7 +139,7 @@ func TestAuth_RejectsWrongToken(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			srv, _ := newTestServer(t, "secret")
+			srv, _ := newTestServer(t, testToken)
 			ts := withTestServer(t, srv)
 
 			req, _ := http.NewRequestWithContext(t.Context(), http.MethodGet, ts.URL+"/api/v1/sessions", nil)
@@ -200,11 +157,11 @@ func TestAuth_RejectsWrongToken(t *testing.T) {
 }
 
 func TestAuth_AcceptsCorrectToken(t *testing.T) {
-	srv, _ := newTestServer(t, "secret")
+	srv, _ := newTestServer(t, testToken)
 	ts := withTestServer(t, srv)
 
 	req, _ := http.NewRequestWithContext(t.Context(), http.MethodGet, ts.URL+"/api/v1/sessions", nil)
-	req.Header.Set("Authorization", "Bearer secret")
+	req.Header.Set("Authorization", "Bearer "+testToken)
 	resp, err := http.DefaultClient.Do(req)
 	if err != nil {
 		t.Fatalf("GET: %v", err)
@@ -216,10 +173,10 @@ func TestAuth_AcceptsCorrectToken(t *testing.T) {
 }
 
 func TestList_EmptyRegistry(t *testing.T) {
-	srv, _ := newTestServer(t, "tok")
+	srv, _ := newTestServer(t, testToken)
 	ts := withTestServer(t, srv)
 
-	body := authedGet(t, ts.URL+"/api/v1/sessions", "tok")
+	body := authedGet(t, ts.URL+"/api/v1/sessions", testToken)
 	var out struct {
 		Count    int              `json:"count"`
 		Sessions []map[string]any `json:"sessions"`
@@ -236,7 +193,7 @@ func TestList_EmptyRegistry(t *testing.T) {
 }
 
 func TestList_PopulatedRegistry(t *testing.T) {
-	srv, reg := newTestServer(t, "tok")
+	srv, reg := newTestServer(t, testToken)
 	ts := withTestServer(t, srv)
 
 	registerSample(reg, "sess-A", "local", map[string]any{
@@ -247,7 +204,7 @@ func TestList_PopulatedRegistry(t *testing.T) {
 		"ttyname":    "/dev/pts/3",
 	}, sessions.LiveStats{MessagesReceived: 12, LastActivity: time.Date(2026, 4, 30, 14, 22, 18, 0, time.UTC)})
 
-	body := authedGet(t, ts.URL+"/api/v1/sessions", "tok")
+	body := authedGet(t, ts.URL+"/api/v1/sessions", testToken)
 	var out struct {
 		Count    int              `json:"count"`
 		Sessions []sessionSummary `json:"sessions"`
@@ -268,7 +225,7 @@ func TestList_PopulatedRegistry(t *testing.T) {
 }
 
 func TestGet_ByUUID(t *testing.T) {
-	srv, reg := newTestServer(t, "tok")
+	srv, reg := newTestServer(t, testToken)
 	srv.cfg.ExposeSensitiveFields = true
 	ts := withTestServer(t, srv)
 
@@ -277,7 +234,7 @@ func TestGet_ByUUID(t *testing.T) {
 		"runargv":    []string{"vim", "/etc/hosts"},
 	}, sessions.LiveStats{MessagesReceived: 7, BytesReceived: 1024, SessionDir: "/var/log/x"})
 
-	body := authedGet(t, ts.URL+"/api/v1/sessions/"+sampleID("sess-A"), "tok")
+	body := authedGet(t, ts.URL+"/api/v1/sessions/"+sampleID("sess-A"), testToken)
 	var out sessionDetail
 	if err := json.Unmarshal(body, &out); err != nil {
 		t.Fatalf("decode: %v\nbody=%s", err, body)
@@ -298,22 +255,22 @@ func TestGet_ByUUID(t *testing.T) {
 
 // The log_id resumes a session, so the API does not deal in it at all.
 func TestGet_ByServerLogIDIsNotFound(t *testing.T) {
-	srv, reg := newTestServer(t, "tok")
+	srv, reg := newTestServer(t, testToken)
 
 	registerSample(reg, "sess-A", "relay", map[string]any{}, sessions.LiveStats{})
 
-	rec := serve(t, srv, http.MethodGet, "/api/v1/sessions/logid-sess-A", "Bearer tok")
+	rec := serve(t, srv, http.MethodGet, "/api/v1/sessions/logid-sess-A", "Bearer "+testToken)
 	if rec.Code != http.StatusNotFound {
 		t.Fatalf("status = %d, want 404: %s", rec.Code, rec.Body)
 	}
 }
 
 func TestGet_NotFound(t *testing.T) {
-	srv, _ := newTestServer(t, "tok")
+	srv, _ := newTestServer(t, testToken)
 	ts := withTestServer(t, srv)
 
 	req, _ := http.NewRequestWithContext(t.Context(), http.MethodGet, ts.URL+"/api/v1/sessions/missing", nil)
-	req.Header.Set("Authorization", "Bearer tok")
+	req.Header.Set("Authorization", "Bearer "+testToken)
 	resp, err := http.DefaultClient.Do(req)
 	if err != nil {
 		t.Fatalf("GET: %v", err)
@@ -330,11 +287,11 @@ func TestGet_NotFound(t *testing.T) {
 }
 
 func TestMethodNotAllowed(t *testing.T) {
-	srv, _ := newTestServer(t, "tok")
+	srv, _ := newTestServer(t, testToken)
 	ts := withTestServer(t, srv)
 
 	req, _ := http.NewRequestWithContext(t.Context(), http.MethodPost, ts.URL+"/api/v1/sessions", nil)
-	req.Header.Set("Authorization", "Bearer tok")
+	req.Header.Set("Authorization", "Bearer "+testToken)
 	resp, err := http.DefaultClient.Do(req)
 	if err != nil {
 		t.Fatalf("POST: %v", err)

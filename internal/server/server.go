@@ -49,6 +49,9 @@ type Server struct {
 	// apiServer is the optional management HTTP server. nil when the API is
 	// disabled in config.
 	apiServer *api.Server
+	// apiCert is the management API's TLS key pair, nil when it has none. A
+	// reload replaces it; see keyPairReloader for renewals in place.
+	apiCert atomic.Pointer[keyPairReloader]
 }
 
 // NewServer creates a new server instance.
@@ -159,6 +162,17 @@ func (s *Server) Start() error {
 		if err != nil {
 			s.closeListeners()
 			return fmt.Errorf("failed to create management API: %w", err)
+		}
+		if cfg.API.TLSCertFile != "" {
+			cert, err := newKeyPairReloader(cfg.API.TLSCertFile, cfg.API.TLSKeyFile)
+			if err != nil {
+				s.closeListeners()
+				return fmt.Errorf("management API: failed to load TLS key pair: %w", err)
+			}
+			s.apiCert.Store(cert)
+			apiSrv.SetCertificateSource(func(h *tls.ClientHelloInfo) (*tls.Certificate, error) {
+				return s.apiCert.Load().GetCertificate(h)
+			})
 		}
 		if err := apiSrv.Listen(); err != nil {
 			s.closeListeners()
@@ -523,7 +537,9 @@ type reloadPlan struct {
 	tlsProvider *tlsConfigProvider
 	tlsConfig   *tls.Config
 	eventLog    *eventlog.Pending
-	listeners   *listenerPlan
+	// apiCert is nil when the running API has no TLS.
+	apiCert   *keyPairReloader
+	listeners *listenerPlan
 }
 
 // prepareReload builds what cfg asks for. On error it has released whatever it
@@ -555,6 +571,16 @@ func (s *Server) prepareReload(cfg *config.Config) (*reloadPlan, error) {
 			plan.tlsProvider = &tlsConfigProvider{}
 			plan.tlsProvider.use(tlsConfig)
 		}
+	}
+
+	// The API's paths cannot change at runtime, but the files behind them
+	// are read again, as the protocol listener's are.
+	if s.apiCert.Load() != nil {
+		cert, err := newKeyPairReloader(cfg.API.TLSCertFile, cfg.API.TLSKeyFile)
+		if err != nil {
+			return nil, fmt.Errorf("management API TLS key pair could not be loaded: %w", err)
+		}
+		plan.apiCert = cert
 	}
 
 	// Conformance: docs/logsrvd-reference/ ARCH-019, CONF-019.
@@ -589,6 +615,9 @@ func (s *Server) commitReload(cfg *config.Config, plan *reloadPlan) {
 		logClientAuth(cfg)
 	}
 	s.tlsProvider = plan.tlsProvider
+	if plan.apiCert != nil {
+		s.apiCert.Store(plan.apiCert)
+	}
 
 	// New connections use the new config from here on.
 	s.config.Store(cfg)
