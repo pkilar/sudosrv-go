@@ -172,6 +172,9 @@ local_storage:
 # The sudo format writes control characters, C1 (U+0080 to U+009F) and DEL
 # included, as #ooo, and a semicolon in a value that would read as the " ; "
 # between fields as #073. COMMAND is last and keeps its semicolons.
+# The json format, and the daemon's own log, write DEL, the C1 controls, U+2028
+# and U+2029 as JSON escapes, so that each record is one line to every reader;
+# the values parse back unchanged.
 # The logfile must be a regular file (not a FIFO or a device). One that another
 # process keeps locked is written after 10 seconds without the lock.
 # On shutdown the event log is closed last, once the connections have finished.

@@ -280,7 +280,7 @@ func (e *Event) JSONLine() string {
 	rec.addList("runenv", e.RunEnv)
 	rec.addList("submitenv", e.SubmitEnv)
 	rec.WriteByte('}')
-	return rec.String()
+	return string(EscapeJSONControls(rec.Bytes()))
 }
 
 // jsonKeys are the keys JSONLine writes itself. No list a client names can take
@@ -476,6 +476,11 @@ func (l *Logger) write(active *activeSink, d *delivery, e *Event) error {
 	// strlen(submituser) after escaping).
 	// Only a sudo-format line may be broken up: the pieces of a JSON object
 	// are not JSON, and C sends it in one message (do_syslog_json).
+	user := escapeField(e.SubmitUser)
+	if active.format == FormatJSON {
+		// The name stands ahead of the object, on the same line.
+		user = separatorEscaper.Replace(user)
+	}
 	timeout := cmp.Or(l.writeTimeout, sinkWriteTimeout)
 
 	active.mu.Lock()
@@ -483,7 +488,7 @@ func (l *Logger) write(active *activeSink, d *delivery, e *Event) error {
 	d.writing = true
 	active.mu.Unlock()
 
-	err := active.sink.write(pri, escapeField(e.SubmitUser), line, e.Time,
+	err := active.sink.write(pri, user, line, e.Time,
 		active.format != FormatJSON, timeout)
 
 	active.mu.Lock()

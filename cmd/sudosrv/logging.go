@@ -17,7 +17,7 @@ import (
 
 // newLogHandler builds the handler of the daemon's operational log.
 func newLogHandler(w io.Writer, level slog.Leveler, addSource bool) slog.Handler {
-	return slog.NewJSONHandler(w, &slog.HandlerOptions{
+	return slog.NewJSONHandler(controlEscaper{w}, &slog.HandlerOptions{
 		Level:     level,
 		AddSource: addSource,
 		ReplaceAttr: func(_ []string, a slog.Attr) slog.Attr {
@@ -29,6 +29,23 @@ func newLogHandler(w io.Writer, level slog.Leveler, addSource bool) slog.Handler
 			return escapeAttr(a)
 		},
 	})
+}
+
+// controlEscaper escapes, in each record the handler has marshalled, the
+// characters JSON leaves raw that a terminal or a log reader acts on. The
+// handler writes a record with one call.
+type controlEscaper struct{ w io.Writer }
+
+func (e controlEscaper) Write(record []byte) (int, error) {
+	escaped := eventlog.EscapeJSONControls(record)
+	n, err := e.w.Write(escaped)
+	switch {
+	case n == len(escaped):
+		return len(record), err
+	case err == nil:
+		err = io.ErrShortWrite
+	}
+	return 0, err
 }
 
 // escapeAttr writes the bytes of a that are not valid UTF-8 as \xHH. Client
