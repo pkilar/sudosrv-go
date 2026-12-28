@@ -535,7 +535,8 @@ Known ways a command runs without a record:
   the tracer letting go and the kernel opening it: that program runs untraced,
   under a record naming the setuid one;
 - what a shell runs at once after a failed `exec` of a setuid program, if it
-  is a job of a shell with job control (see below);
+  is a job of a shell with job control, or if another process of the user
+  continues the shell with `SIGCONT` (see below);
 - a scheduler or service manager asked to run something (`systemd-run`, `at`,
   `cron`, a `tmux` server started elsewhere) runs it outside the session;
 - killing `logsh`, which the session user is allowed to do, ends the tracing.
@@ -559,9 +560,11 @@ for one, and bash with `shopt -s execfail` carries on. The tracer finds that
 out, attaches again, writes a record with `EXEC=failed` and logs a warning.
 Until it has attached again the shell runs nothing: it is stopped as `execve`
 returns. That stop is not used on a process that is a job of a shell with job
-control, which would see its job stop, so there what runs in the first moment
-after the failure can be missed, as can anything another process of the session
-lets through by continuing the stopped one. Where the tracer cannot attach again
+control, which would see its job stop. Such a job in its own process group is
+only watched, so the commands it runs right away can be missed. The stop also
+does not hold against the user: any other process of the same user can send
+`SIGCONT` while the shell is held, or before it stops, and what the shell then
+runs before the tracer has attached again is not logged. Where the tracer cannot attach again
 (a process that has lost its parent, under Yama `ptrace_scope` 1) or cannot
 tell what happened, the record says that it is not known whether the program ran
 and that the command log of the process ends there.

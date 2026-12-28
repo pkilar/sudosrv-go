@@ -35,6 +35,10 @@ const (
 	releasePollInterval = 200 * time.Microsecond
 )
 
+// releaseDetached is a seam through which tests keep the tracer from looking at
+// a process it has just let go of.
+var releaseDetached = func() {}
+
 // execABI is how one system call ABI runs a program: the numbers of execve and
 // execveat, and the size of the pointers in an argument vector.
 type execABI struct {
@@ -114,6 +118,7 @@ func releaseSetuidExec(tid, top int) (*releasedExec, error) {
 	if err := ptraceRaw(syscall.PTRACE_DETACH, tid, 0, 0); err != nil {
 		return nil, nil // it is gone
 	}
+	releaseDetached()
 	r.deadline = time.Now().Add(releaseDeadline)
 	return r, nil
 }
