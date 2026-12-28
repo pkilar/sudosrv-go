@@ -13,6 +13,7 @@ import (
 	"sudosrv/internal/config"
 	"sudosrv/internal/protocol"
 	pb "sudosrv/pkg/sudosrv_proto"
+	"sync"
 	"sync/atomic"
 	"syscall"
 	"testing"
@@ -130,21 +131,27 @@ func TestWaitingJournalsHoldNoDescriptor(t *testing.T) {
 	const sessions = 100
 	cfg := retryingConfig(t.TempDir(), "127.0.0.1:1")
 	cfg.MaxReconnectInterval = time.Hour
-	attempted := make(chan struct{}, 10*sessions)
-	ctx := withDialer(t.Context(), func(context.Context, *config.RelayConfig) (protocol.Processor, error) {
-		select {
-		case attempted <- struct{}{}:
-		default:
-		}
-		return nil, errors.New("upstream is down")
-	})
 	var all []*Session
+	var tried []chan struct{}
 	for range sessions {
+		// Each session reports its own first attempt. Counting attempts would
+		// not do: on a slow machine the first sessions try again, and are
+		// counted twice, before the last one has started.
+		first := make(chan struct{})
+		var once sync.Once
+		ctx := withDialer(t.Context(), func(context.Context, *config.RelayConfig) (protocol.Processor, error) {
+			once.Do(func() { close(first) })
+			return nil, errors.New("upstream is down")
+		})
+		tried = append(tried, first)
 		all = append(all, finishedSession(ctx, t, cfg))
 	}
-	// Every session tries at least once, and waits far longer than this takes.
-	for range sessions {
-		<-attempted
+	for _, first := range tried {
+		select {
+		case <-first:
+		case <-time.After(30 * time.Second):
+			t.Fatal("a session never tried to deliver")
+		}
 	}
 	// A session that has not tried again may still be about to; none of them
 	// can hold its journal by then.
