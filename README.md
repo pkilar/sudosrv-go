@@ -671,7 +671,11 @@ newline, as `sudo_logsrvd` writes it. A file that holds anything else, an empty
 one included, is not read as zero: sessions that need a number are refused until
 you write the last number used into it, or remove it to count from the start.
 The 4-byte binary file of early releases is converted. The server does not
-follow a symlink named `seq`.
+follow a symlink named `seq`. A new `seq` is written under a temporary name
+(`.seq-*`) and hard-linked into place, so it is never seen empty; a `.seq-*`
+file left by a crash can be deleted. On a filesystem without hard links it is
+created in place, and another server process using it at that instant may
+refuse one session.
 
 ### Default Session Layout
 

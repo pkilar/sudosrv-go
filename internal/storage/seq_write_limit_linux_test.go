@@ -39,6 +39,7 @@ func TestFailedFirstSequenceWriteLeavesNoFile(t *testing.T) {
 	if _, err := os.Lstat(filepath.Join(cfg.LogDirectory, "seq")); !errors.Is(err, fs.ErrNotExist) {
 		t.Errorf("seq file left behind: %v", err)
 	}
+	requireNoTemporarySequenceFiles(t, cfg.LogDirectory)
 	if got, want := newSessionDir(t, cfg), filepath.Join("s", "00", "00", "01"); got != want {
 		t.Errorf("session directory = %s, want %s", got, want)
 	}

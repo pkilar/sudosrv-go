@@ -1176,7 +1176,7 @@ func getNextSeq(baseDir string, cfg *config.LocalStorageConfig) (_ string, retEr
 		return "", fmt.Errorf("could not create base directory %s: %w", baseDir, err)
 	}
 
-	f, created, err := openSeqFile(seqFile, os.FileMode(cfg.EffectiveFileMode()))
+	f, err := openSeqFile(seqFile, os.FileMode(cfg.EffectiveFileMode()), os.Link)
 	if err != nil {
 		return "", fmt.Errorf("could not open sequence file %s: %w", seqFile, err)
 	}
@@ -1185,15 +1185,6 @@ func getNextSeq(baseDir string, cfg *config.LocalStorageConfig) (_ string, retEr
 	// run LOCK_UN first under LIFO ordering, which is harmless today but a
 	// footgun if the close path is ever wrapped or replaced.)
 	defer func() { retErr = errors.Join(retErr, f.Close()) }()
-	// A file this call created and could not fill must not stay behind: empty,
-	// it would stop every numbered session to come. Registered after the Close
-	// so that it runs first, with the lock still held.
-	unfilled := created
-	defer func() {
-		if retErr != nil && unfilled {
-			retErr = errors.Join(retErr, os.Remove(seqFile))
-		}
-	}()
 
 	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX); err != nil {
 		return "", fmt.Errorf("could not lock sequence file: %w", err)
@@ -1212,17 +1203,10 @@ func getNextSeq(baseDir string, cfg *config.LocalStorageConfig) (_ string, retEr
 		return "", fmt.Errorf("could not read sequence file: %w", err)
 	}
 
-	// Only the file this call created may be empty. An existing empty one has
-	// lost its counter.
-	// Another process may have locked and filled it first.
-	unfilled = unfilled && len(content) == 0
-
-	var currentSeq uint32
-	if len(content) > 0 || !created {
-		currentSeq, err = parseSeqFile(content)
-		if err != nil {
-			return "", fmt.Errorf("could not parse sequence file %s: %w", seqFile, err)
-		}
+	// The file is never created empty, so an empty one has lost its counter.
+	currentSeq, err := parseSeqFile(content)
+	if err != nil {
+		return "", fmt.Errorf("could not parse sequence file %s: %w", seqFile, err)
 	}
 
 	// Sequence numbers are encoded as 6-char base36 strings; 36^6 = 2,176,782,336
@@ -1271,21 +1255,66 @@ func getNextSeq(baseDir string, cfg *config.LocalStorageConfig) (_ string, retEr
 	return fmt.Sprintf("%c%c/%c%c/%c%c", raw[0], raw[1], raw[2], raw[3], raw[4], raw[5]), nil
 }
 
-// openSeqFile opens the sequence file for update, creating it if there is none,
-// and reports whether it did. A symlink in its place is refused, as C's
-// O_NOFOLLOW does (lib/iolog/iolog_nextid.c).
-func openSeqFile(path string, perm os.FileMode) (*os.File, bool, error) {
+// openSeqFile opens the sequence file for update, creating it if there is none.
+// A symlink in its place is refused, as C's O_NOFOLLOW does
+// (lib/iolog/iolog_nextid.c). link is os.Link.
+func openSeqFile(path string, perm os.FileMode, link func(oldname, newname string) error) (*os.File, error) {
 	// O_NONBLOCK so that a FIFO in its place cannot block the open.
 	const flags = os.O_RDWR | syscall.O_NOFOLLOW | syscall.O_NONBLOCK
-	f, err := os.OpenFile(path, flags|os.O_CREATE|os.O_EXCL, perm)
-	if err == nil {
-		return f, true, nil
+	f, err := os.OpenFile(path, flags, 0)
+	if !errors.Is(err, fs.ErrNotExist) {
+		return f, err
 	}
-	if !errors.Is(err, fs.ErrExist) {
-		return nil, false, err
+	if err := createSeqFile(path, perm, link); err != nil {
+		return nil, err
 	}
-	f, err = os.OpenFile(path, flags, 0)
-	return f, false, err
+	return os.OpenFile(path, flags, 0)
+}
+
+// createSeqFile puts a sequence file that counts from zero at path, unless one
+// appears there first. It is written under another name and linked into place,
+// so that no other process can find it empty and take that for a lost counter.
+func createSeqFile(path string, perm os.FileMode, link func(oldname, newname string) error) (retErr error) {
+	tmp := filepath.Join(filepath.Dir(path), ".seq-"+uuid.NewV4().String())
+	if err := writeNewSeqFile(tmp, perm); err != nil {
+		return err
+	}
+	defer func() {
+		if err := os.Remove(tmp); err != nil {
+			slog.Warn("Failed to remove a temporary sequence file", "path", tmp, "error", err)
+		}
+	}()
+
+	err := link(tmp, path)
+	// vfat and some network and FUSE filesystems have no hard links. Creating
+	// the file in place is all there is, though another process may then find
+	// it empty for a moment and refuse one session.
+	if errors.Is(err, errors.ErrUnsupported) || errors.Is(err, syscall.EPERM) {
+		err = writeNewSeqFile(path, perm)
+	}
+	if errors.Is(err, fs.ErrExist) {
+		return nil
+	}
+	return err
+}
+
+// writeNewSeqFile creates a sequence file holding zero. It leaves none behind
+// if it cannot fill it.
+func writeNewSeqFile(path string, perm os.FileMode) (retErr error) {
+	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, perm)
+	if err != nil {
+		return err
+	}
+	defer func() {
+		retErr = errors.Join(retErr, f.Close())
+		if retErr != nil {
+			retErr = errors.Join(retErr, os.Remove(path))
+		}
+	}()
+	if _, err := f.Write(formatSeqFile(0)); err != nil {
+		return err
+	}
+	return f.Sync()
 }
 
 // seqFileLen is the length of the sequence file C writes: six base36 digits and

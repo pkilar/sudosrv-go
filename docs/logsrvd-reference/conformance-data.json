@@ -866,7 +866,7 @@
    "status": "PARTIAL",
    "severity": "low",
    "go_source": "internal/storage/session.go:753-874",
-   "notes": "Downgraded: C's OWN default iolog_dir is _PATH_SUDO_IO_LOGDIR with no escapes (logsrvd_conf.c:1696), so at C's default the seq file sits in exactly the place Go puts it - the divergence onl… An empty (not newly created), short, overlong or otherwise malformed seq file is an error here and stops %{seq} sessions; C counts from zero again."
+   "notes": "Downgraded: C's OWN default iolog_dir is _PATH_SUDO_IO_LOGDIR with no escapes (logsrvd_conf.c:1696), so at C's default the seq file sits in exactly the place Go puts it - the divergence onl… An empty, short, overlong or otherwise malformed seq file is an error here and stops %{seq} sessions; C counts from zero again. A new seq file is therefore never created empty: it is written under a temporary name and hard-linked into place."
   },
   {
    "id": "IOLOG-011",
