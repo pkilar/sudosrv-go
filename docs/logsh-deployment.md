@@ -855,8 +855,8 @@ systemctl enable --now logsh-deliver.timer
   packaged ones. Delete them, and run `systemctl daemon-reload`.
 
 Without systemd, a line in `/etc/cron.d` does the same:
-`*/15 * * * * root /usr/sbin/logsh -deliver-spool`. On Arch the binary is in
-`/usr/bin`.
+`*/15 * * * * root /usr/sbin/logsh -deliver-spool`. On Fedora and Arch the
+binary is in `/usr/bin`.
 
 - Journals named `*.journal` without `.v2` were written by an earlier logsh,
   which did not mark the ones still being written. They are listed and left
@@ -997,8 +997,8 @@ Each installs the static binary, the install script under the distribution's
 libexec directory, `examples/logsh.yaml` as `/etc/logsh/logsh.yaml` (a conffile,
 so upgrades never clobber it), and this runbook under `/usr/share/doc/logsh/`.
 
-The binary lands in `/usr/sbin` on Debian and Fedora but in **`/usr/bin` on
-Arch**, and so do the `l*` symlinks. Arch is usr-merged with `/usr/sbin` a
+The binary lands in `/usr/sbin` on Debian and RHEL but in **`/usr/bin` on
+Fedora and Arch**, and so do the `l*` symlinks. Arch is usr-merged with `/usr/sbin` a
 symlink owned by the `filesystem` package, so a package that installs there
 fails the transaction outright. This is the one place the three formats
 genuinely differ, and it is why `/etc/passwd` on an Arch host reads

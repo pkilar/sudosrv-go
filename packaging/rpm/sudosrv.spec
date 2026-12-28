@@ -142,6 +142,13 @@ install -D -m 0644 %{SOURCE2} %{buildroot}%{_tmpfilesdir}/sudosrv.conf
 install -D -m 0755 logsh %{buildroot}%{_sbindir}/logsh
 install -D -m 0755 packaging/logsh/logsh-install.sh \
     %{buildroot}%{_libexecdir}/logsh/logsh-install.sh
+# The script looks for the binary in /usr/sbin unless told otherwise, and
+# Fedora's %%{_sbindir} is /usr/bin. The packaged copy is changed, so that it is
+# right for the scriptlets and for an operator alike; grep fails the build if the
+# line to change is gone.
+sed -i 's|^SBINDIR="${SBINDIR:-/usr/sbin}"$|SBINDIR="${SBINDIR:-%{_sbindir}}"|' \
+    %{buildroot}%{_libexecdir}/logsh/logsh-install.sh
+grep -qxF 'SBINDIR="${SBINDIR:-%{_sbindir}}"' %{buildroot}%{_libexecdir}/logsh/logsh-install.sh
 # 0644, not 0600: logsh runs as the logging-in user and must be able to read it.
 install -D -m 0644 examples/logsh.yaml %{buildroot}%{_sysconfdir}/logsh/logsh.yaml
 install -D -m 0644 docs/logsh-deployment.md \
@@ -228,6 +235,19 @@ exit 0
 
 %postun -n logsh
 %systemd_postun_with_restart logsh-deliver.timer
+
+%posttrans -n logsh
+# Where /usr/sbin is still a directory of its own, a host upgraded from a package
+# that put logsh there has links, login shells among them, that lead nowhere once
+# the old binary is gone. That has happened by now.
+if [ "%{_sbindir}" != /usr/sbin ] && [ ! -L /usr/sbin ]; then
+    for name in lsh lbash lzsh ldash logsh-entry; do
+        link=/usr/sbin/$name
+        if [ -L "$link" ] && [ "$(readlink "$link")" = logsh ] && [ ! -e "$link" ]; then
+            ln -sfn %{_sbindir}/logsh "$link"
+        fi
+    done
+fi
 
 %files -n logsh
 %{_sbindir}/logsh
