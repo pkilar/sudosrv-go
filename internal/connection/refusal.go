@@ -4,8 +4,8 @@
 package connection
 
 import (
+	"errors"
 	"fmt"
-	"strings"
 	"unicode/utf8"
 
 	"sudosrv/internal/eventlog"
@@ -56,14 +56,47 @@ func (h *Handler) recordRefusal(acceptMsg *pb.AcceptMessage, inSession bool, cau
 // is left to recordRefusal. I/O has no event-log record of its own, so it is
 // recordIncomplete that says the transcript lost some.
 func (h *Handler) recordUnstored(clientMsg *pb.ClientMessage, cause string) {
-	var (
-		info *eventInfo
-		what string
-	)
+	switch clientMsg.Type.(type) {
+	case *pb.ClientMessage_TtyinBuf, *pb.ClientMessage_TtyoutBuf, *pb.ClientMessage_StdinBuf,
+		*pb.ClientMessage_StdoutBuf, *pb.ClientMessage_StderrBuf,
+		*pb.ClientMessage_WinsizeEvent, *pb.ClientMessage_SuspendEvent:
+		h.recordIncomplete(cause)
+		return
+	}
+	if info, what := h.describeRecord(clientMsg); what != "" {
+		h.alertSession(info, refusalReasonPrefix+what+" not stored: "+cause)
+	}
+}
+
+// journalledUnsealed reports whether err is that of a record which is in the
+// relay journal, and so will be forwarded, although the journal could not be
+// closed properly.
+func journalledUnsealed(err error) bool {
+	return errors.Is(err, relay.ErrNotSealed) || errors.Is(err, relay.ErrNotDurable)
+}
+
+// recordUnsealedJournal writes the alert that accompanies such a record, whose
+// event-log record is written as usual. cause satisfies journalledUnsealed.
+func (h *Handler) recordUnsealedJournal(clientMsg *pb.ClientMessage, cause error) {
+	info, what := h.describeRecord(clientMsg)
+	reason := unsealedRecordPrefix + what + " is stored and will be forwarded: "
+	if errors.Is(cause, relay.ErrNotDurable) {
+		reason = undurableRecordPrefix + what + " will be forwarded: "
+	}
+	h.alertSession(info, reason+cause.Error())
+}
+
+// describeRecord names what a reject, alert or exit said, for an alert about
+// its storage, with the info the message carried. what is empty for any other
+// message.
+func (h *Handler) describeRecord(clientMsg *pb.ClientMessage) (info *eventInfo, what string) {
 	switch m := clientMsg.Type.(type) {
 	case *pb.ClientMessage_RejectMsg:
 		info = newEventInfo(m.RejectMsg.GetInfoMsgs())
-		what = fmt.Sprintf("sub-command reject (%s)", m.RejectMsg.GetReason())
+		what = fmt.Sprintf("reject (%s)", m.RejectMsg.GetReason())
+		if h.session != nil {
+			what = "sub-command " + what
+		}
 	case *pb.ClientMessage_AlertMsg:
 		info = newEventInfo(m.AlertMsg.GetInfoMsgs())
 		what = fmt.Sprintf("alert (%s)", m.AlertMsg.GetReason())
@@ -72,25 +105,8 @@ func (h *Handler) recordUnstored(clientMsg *pb.ClientMessage, cause string) {
 		if signal := m.ExitMsg.GetSignal(); signal != "" {
 			what = "exit by signal " + signal
 		}
-	case *pb.ClientMessage_TtyinBuf, *pb.ClientMessage_TtyoutBuf, *pb.ClientMessage_StdinBuf,
-		*pb.ClientMessage_StdoutBuf, *pb.ClientMessage_StderrBuf,
-		*pb.ClientMessage_WinsizeEvent, *pb.ClientMessage_SuspendEvent:
-		h.recordIncomplete(cause)
-		return
-	default:
-		return
 	}
-	// A relay journal that could not be sealed holds the record all the same.
-	// The sentinel's text is matched at the start of the cause only, which no
-	// client can choose.
-	switch {
-	case strings.HasPrefix(cause, relay.ErrNotSealed.Error()):
-		h.alertSession(info, unsealedRecordPrefix+what+" is stored and will be forwarded: "+cause)
-	case strings.HasPrefix(cause, relay.ErrNotDurable.Error()):
-		h.alertSession(info, undurableRecordPrefix+what+" will be forwarded: "+cause)
-	default:
-		h.alertSession(info, refusalReasonPrefix+what+" not stored: "+cause)
-	}
+	return info, what
 }
 
 // recordIncomplete writes the one alert that says a session stopped being

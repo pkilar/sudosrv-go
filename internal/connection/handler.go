@@ -76,6 +76,9 @@ type Handler struct {
 	// a record. Replaced in tests to inject faults.
 	createRecordDir func(logDirectory string, id uuid.UUID, perm os.FileMode) (string, error)
 	syncRecord      func(*os.File) error
+	// journalRecord journals such a record for the upstream. Replaced in
+	// tests to inject faults.
+	journalRecord func(context.Context, uuid.UUID, *pb.ClientMessage, *config.RelayConfig) (*relay.Session, error)
 	// sessionFactories allows for injecting mock session creators during tests.
 	sessionFactories struct {
 		newLocalStorageSession func(sessionUUID uuid.UUID, acceptMsg *pb.AcceptMessage, cfg *config.LocalStorageConfig) (SessionHandler, error)
@@ -186,6 +189,7 @@ func NewHandlerWithContext(ctx context.Context, conn net.Conn, cfg *config.Confi
 		newRecordID:     uuid.NewV4,
 		createRecordDir: storage.CreateUUIDRecordDir,
 		syncRecord:      (*os.File).Sync,
+		journalRecord:   relay.ForwardRecord,
 		finishedLinger:  finishedLinger,
 	}
 
@@ -791,6 +795,10 @@ func (h *Handler) storeInSession(clientMsg *pb.ClientMessage) (*pb.ServerMessage
 		// The message is stored, so the event log gets it as usual.
 		h.emitSessionEvent(clientMsg)
 		h.recordUnsealed(err.Error())
+	case journalledUnsealed(err):
+		// Likewise: the message is in the journal and will be forwarded.
+		h.emitSessionEvent(clientMsg)
+		h.recordUnsealedJournal(clientMsg, err)
 	case err != nil:
 		h.recordUnstored(clientMsg, err.Error())
 	case resp.GetError() != "":
@@ -1197,17 +1205,20 @@ func (h *Handler) handleReject(rejectMsg *pb.RejectMessage) (*pb.ServerMessage, 
 }
 
 // forwardRecord journals a reject, or an alert outside a session, for the
-// upstream. The record is durable when it returns without an error. The
-// response is nil unless require_upstream refuses the record, as it would an
-// accept.
+// upstream. The record is durable when it returns without an error, and one
+// that was journalled without being sealed is alerted. The response is nil
+// unless require_upstream refuses the record, as it would an accept.
 func (h *Handler) forwardRecord(msg *pb.ClientMessage) (*pb.ServerMessage, error) {
-	record, err := relay.ForwardRecord(h.ctx, h.newRecordID(), msg, &h.config.Relay)
+	record, err := h.journalRecord(h.ctx, h.newRecordID(), msg, &h.config.Relay)
 	if record != nil {
 		// Journalled. The upstream will know it as coming from this relay.
 		h.logPeer(record.LogID())
 	}
-	if errors.Is(err, relay.ErrUpstreamUnreachable) {
+	switch {
+	case errors.Is(err, relay.ErrUpstreamUnreachable):
 		return h.refuseUnauditable(), nil
+	case journalledUnsealed(err):
+		h.recordUnsealedJournal(msg, err)
 	}
 	return nil, err
 }

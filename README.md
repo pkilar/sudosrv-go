@@ -715,10 +715,12 @@ In local mode, a session whose exit was stored but whose `timing` file could not
 then be made read-only gets both its `exit` record and an alert whose reason
 starts `session record not sealed: `. The client still gets an error.
 
-In relay mode an exit can reach the journal and then fail to be sealed. The
-relay forwards it all the same, so the alert does not say `not stored`: after a
-failed close its reason starts `session record not sealed: `, and after a failed
-fsync `session record may not be durable: `. The client gets an error.
+In relay mode an exit, or a reject or alert outside a session (each a journal of
+its own), can reach the journal and then fail to be sealed. The relay forwards
+it all the same, so it gets its usual record in the event log, and one alert
+with it that does not say `not stored`: after a failed close the alert's reason
+starts `session record not sealed: `, and after a failed fsync `session record
+may not be durable: `. The client gets an error.
 
 ### Messages the server refuses
 
