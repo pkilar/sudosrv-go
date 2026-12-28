@@ -214,6 +214,15 @@ func (s *Server) Start() error {
 				slog.Error("Orphan relay recovery reported errors", "error", err)
 			}
 		})
+		// Deliveries outlive the sessions that queued them. Cancelling the
+		// context drops what is queued; shutdown then waits for the attempts
+		// already running, so that none is still renaming or sending a journal
+		// when the process exits. What was not delivered stays in the cache
+		// directory for the next start.
+		s.waitGroup.Go(func() {
+			<-s.ctx.Done()
+			waitRelayDeliveries()
+		})
 	}
 
 	return nil
@@ -643,6 +652,41 @@ func restartRequiredReloadChange(oldCfg, newCfg *config.Config) string {
 	}
 }
 
+// waitRelayDeliveries blocks until no relay delivery is running. A variable so
+// that a test can stand in for a delivery that is slow to stop.
+var waitRelayDeliveries = relay.WaitDeliveries
+
+// metricsAttrs is what the periodic metrics line reports. A relay adds the
+// journals in its cache directory by state: all but the waiting ones are parked,
+// and each of those is the only copy of a session its upstream does not hold in
+// full.
+func (s *Server) metricsAttrs() []any {
+	attrs := []any{
+		"uptime", metrics.Global.GetUptime().String(),
+		"total_connections", metrics.Global.GetTotalConnections(),
+		"active_connections", metrics.Global.GetActiveConnections(),
+		"failed_connections", metrics.Global.GetFailedConnections(),
+		"total_sessions", metrics.Global.GetTotalSessions(),
+		"active_sessions", metrics.Global.GetActiveSessions(),
+		"local_sessions", metrics.Global.GetLocalSessions(),
+		"relay_sessions", metrics.Global.GetRelaySessions(),
+		"messages_processed", metrics.Global.GetMessagesProcessed(),
+		"message_errors", metrics.Global.GetMessageErrors(),
+		"connection_panics", metrics.Global.GetConnectionPanics(),
+		"background_panics", metrics.Global.GetBackgroundPanics(),
+	}
+	if s.config.Load().Server.Mode == "relay" {
+		journals := relay.CurrentJournalCounts()
+		attrs = append(attrs,
+			"relay_journals_waiting", journals.Waiting,
+			"relay_journals_rejected", journals.Rejected,
+			"relay_journals_incomplete", journals.Incomplete,
+			"relay_journals_failed", journals.Failed,
+		)
+	}
+	return attrs
+}
+
 // logMetricsPeriodically logs server metrics every 5 minutes for operational
 // visibility. Launched via waitGroup.Go, which owns the Done call.
 func (s *Server) logMetricsPeriodically() {
@@ -655,20 +699,7 @@ func (s *Server) logMetricsPeriodically() {
 			slog.Info("Stopping metrics logging")
 			return
 		case <-ticker.C:
-			slog.Info("Server metrics",
-				"uptime", metrics.Global.GetUptime().String(),
-				"total_connections", metrics.Global.GetTotalConnections(),
-				"active_connections", metrics.Global.GetActiveConnections(),
-				"failed_connections", metrics.Global.GetFailedConnections(),
-				"total_sessions", metrics.Global.GetTotalSessions(),
-				"active_sessions", metrics.Global.GetActiveSessions(),
-				"local_sessions", metrics.Global.GetLocalSessions(),
-				"relay_sessions", metrics.Global.GetRelaySessions(),
-				"messages_processed", metrics.Global.GetMessagesProcessed(),
-				"message_errors", metrics.Global.GetMessageErrors(),
-				"connection_panics", metrics.Global.GetConnectionPanics(),
-				"background_panics", metrics.Global.GetBackgroundPanics(),
-			)
+			slog.Info("Server metrics", s.metricsAttrs()...)
 		}
 	}
 }

@@ -472,7 +472,9 @@ servers they forward to.
 
 Before it exits, the server closes every session that is still open, so that a
 compressed recording is complete and a relay's journal is on disk, and a relay
-stops the deliveries of those sessions, which resume at the next start. A peer
+stops the deliveries of those sessions, which resume at the next start. It
+waits, within the same shutdown timeout, for a delivery that was already under
+way to stop, so that none is cut off while it sends or renames a journal. A peer
 that has stopped reading is given one second to take the last message. What the
 shutdown itself cuts off, such as a TLS handshake, is not counted as a failure.
 
@@ -483,7 +485,9 @@ at startup with the totals if the cache holds any. The
 [management API](#management-api) reports the counts at `GET /api/v1/relay`,
 with the number of journals still waiting to be delivered. A parked journal you
 remove leaves the counts; one you add or rename by hand is seen at the next
-start.
+start. The periodic "Server metrics" line of a relay carries the same counts
+as `relay_journals_waiting`, `relay_journals_rejected`,
+`relay_journals_incomplete` and `relay_journals_failed`.
 
 A panic while a journal is being forwarded does not stop the server. It is
 logged at `ERROR` with its stack, that journal stays in the cache directory, and
