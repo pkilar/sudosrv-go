@@ -72,11 +72,10 @@ func TestHangupHelperProcess(t *testing.T) {
 	}
 	if os.Getenv(hangupEnvCmdLog) != "" {
 		cfg.CommandLog.Enabled = true
-		cmdLog, err := OpenCommandLog(cfg)
-		if err != nil {
-			os.Exit(125)
-		}
-		spec.CmdLog = cmdLog
+		// Written nowhere, not to the syslog OpenCommandLog dials: a container
+		// has none, and these tests are about the traced session, which the
+		// configuration asks for whatever becomes of its records.
+		spec.CmdLog = &CommandLog{maxLen: DefaultCommandLogMaxLen, out: func(string) {}}
 	}
 
 	// The error is left unread: an undeliverable journal is reported through it,

@@ -398,7 +398,8 @@ func writeSessionFileAt(root *os.Root, name string, data []byte, perm os.FileMod
 }
 
 // openSessionFileAt opens a session file through root, restoring the owner
-// write bit and retrying once if the open is refused with EACCES.
+// write bit and retrying once if the open is refused with EACCES. A file that
+// had no write bit is given the configured mode, refused or not.
 //
 // This is the Go equivalent of C's iolog_openat (lib/iolog/iolog_openat.c:58-67),
 // through which sudo_logsrvd routes every session file — uuid
@@ -419,14 +420,28 @@ func writeSessionFileAt(root *os.Root, name string, data []byte, perm os.FileMod
 // common case; the aborted-session case that leaves timing writable is the rare
 // one.
 //
+// A privileged process is not refused, so the successful open looks for the
+// missing bit too: otherwise a daemon run as root would leave a re-used file
+// with whatever mode the earlier session gave it, wider than iolog_mode or not.
+//
 // Only the owner write bit is restored, and only on a regular file that already
 // exists: openFileAt and chmodFileAt refuse anything else. C's second fallback —
 // retrying as iolog_uid/iolog_gid for NFS — has no analogue here and is
 // deliberately not emulated.
 func openSessionFileAt(root *os.Root, name string, flag int, perm os.FileMode) (*os.File, error) {
 	f, err := openFileAt(root, name, flag, perm)
-	if err == nil || !errors.Is(err, fs.ErrPermission) {
-		return f, err
+	if err == nil {
+		info, statErr := f.Stat()
+		if statErr != nil {
+			return nil, errors.Join(fmt.Errorf("failed to stat %s: %w", name, statErr), f.Close())
+		}
+		if info.Mode().Perm()&0200 != 0 {
+			return f, nil
+		}
+		return setSessionFileMode(f, name, perm)
+	}
+	if !errors.Is(err, fs.ErrPermission) {
+		return nil, err
 	}
 
 	info, statErr := statFileAt(root, name)
@@ -445,8 +460,14 @@ func openSessionFileAt(root *os.Root, name string, flag int, perm os.FileMode) (
 		return nil, retryErr
 	}
 	// Put the intended mode back; the restore above was only to get the fd.
-	if chmodErr := f.Chmod(perm); chmodErr != nil {
-		return nil, errors.Join(fmt.Errorf("failed to reset the mode of %s: %w", name, chmodErr), f.Close())
+	return setSessionFileMode(f, name, perm)
+}
+
+// setSessionFileMode gives the open session file f the mode perm, and closes it
+// if that fails.
+func setSessionFileMode(f *os.File, name string, perm os.FileMode) (*os.File, error) {
+	if err := f.Chmod(perm); err != nil {
+		return nil, errors.Join(fmt.Errorf("failed to reset the mode of %s: %w", name, err), f.Close())
 	}
 	return f, nil
 }

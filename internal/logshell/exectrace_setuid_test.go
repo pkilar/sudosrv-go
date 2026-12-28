@@ -43,6 +43,18 @@ func privilegedProbe(t *testing.T) []string {
 	return argv
 }
 
+// resolved is the file behind path, which is what a record names as the program
+// run: PATH may lead to it through a link, such as /usr/sbin where that is one
+// to bin.
+func resolved(t *testing.T, path string) string {
+	t.Helper()
+	exe, err := filepath.EvalSymlinks(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return exe
+}
+
 type tracedRun struct {
 	outcome Outcome
 	output  string
@@ -191,7 +203,7 @@ func TestTracedSessionKeepsSetuidProgramsWorking(t *testing.T) {
 				t.Fatalf("the program ran without its privilege: exit %d, output %q", run.outcome.ExitCode, run.output)
 			}
 			released := run.unfollowed()
-			if len(released) != 1 || released[0].Exe != chage || !slices.Contains(released[0].Argv, "-l") {
+			if len(released) != 1 || released[0].Exe != resolved(t, chage) || !slices.Contains(released[0].Argv, "-l") {
 				t.Fatalf("want one record of %s run unfollowed, got %+v", chage, released)
 			}
 			if run.hooked != 1 {
