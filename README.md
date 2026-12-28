@@ -917,7 +917,9 @@ session
 - was recorded compressed, even if `compress` has been turned off since.
   `log.json` says so in `server_compressed`; for a session recorded before
   that member was written, a stream file that begins with a gzip header is
-  taken to be compressed;
+  taken to be compressed. Turning `compress` on does not affect a session
+  recorded without it: that one is resumed, and stays uncompressed;
+- has a `log.json` that is not a single JSON object;
 - has a stream file shorter than `timing` says it was at the resume point: data
   has been lost, and resuming would bury the damage under new output;
 - was opened with a verified client certificate, and the client asking presents
@@ -941,6 +943,10 @@ not look for a prompt in it and masks input until the next newline, with a
 warning in the server log. It does the same if the stored streams are shorter
 than `timing` says. `sudo_logsrvd` starts a restarted session with nothing
 armed.
+
+A session is marked complete as `sudo_logsrvd` marks it: `timing` gets the
+`iolog_mode` permissions without the write bits, `0400` with the default mode
+and `0440` with `0640`.
 
 A refused restart changes nothing on disk. The `log_id` is not a secret, and
 anyone who holds it can still resume an interrupted session that was opened

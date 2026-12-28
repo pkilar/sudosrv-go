@@ -9,19 +9,19 @@
 | Subsystem | Reqs | MATCH | INTENTIONAL | PARTIAL | DIVERGENT | ABSENT | NA |
 |---|--:|--:|--:|--:|--:|--:|--:|
 | [Daemon Architecture & Connection Lifecycle](01-architecture.md) | 45 | 14 | 2 | 16 | 5 | 6 | 2 |
-| [Wire Protocol & Message State Machine](02-protocol.md) | 54 | 25 | 4 | 16 | 6 | 1 | 2 |
+| [Wire Protocol & Message State Machine](02-protocol.md) | 54 | 26 | 4 | 15 | 6 | 1 | 2 |
 | [Configuration Surface & Defaults](03-configuration.md) | 69 | 16 | 17 | 10 | 8 | 13 | 5 |
-| [Local I/O Log Storage Format](04-local-storage.md) | 51 | 25 | 5 | 12 | 7 | 2 | 0 |
+| [Local I/O Log Storage Format](04-local-storage.md) | 51 | 26 | 5 | 11 | 7 | 2 | 0 |
 | [Relay Mode & Store-and-Forward](05-relay.md) | 54 | 24 | 10 | 8 | 6 | 1 | 5 |
 | [TLS, Authentication & Security Posture](06-tls-and-security.md) | 41 | 13 | 2 | 14 | 3 | 8 | 1 |
 | [Producer-Side Recording & Timing](07-producer.md) | 8 | 7 | 0 | 0 | 1 | 0 | 0 |
-| **Total** | **322** | **124** | **40** | **76** | **36** | **31** | **15** |
+| **Total** | **322** | **126** | **40** | **74** | **36** | **31** | **15** |
 
-Severity of the 183 requirements that are not `MATCH`/`NA`:
+Severity of the 181 requirements that are not `MATCH`/`NA`:
 
 | breaking | high | medium | low | informational |
 |--:|--:|--:|--:|--:|
-| 0 | 0 | 0 | 145 | 38 |
+| 0 | 0 | 0 | 143 | 38 |
 
 ## Priority findings
 
@@ -112,7 +112,7 @@ Spec: [`02-protocol.md`](02-protocol.md)
 | `PROTO-021` | RestartMessage is valid only in `INITIAL` and requires a no… | PARTIAL | low | `internal/storage/session.go (resumeDuration), internal/rela…` | Local mode refuses a missing or malformed resume_point as C does. Relay mode still treats resume_point as advisory and does not validate it. |
 | `PROTO-022` | A failed restart sends an `error` and closes; a successful… | DIVERGENT | low | `internal/connection/handler.go:673-676,691-694; internal/co…` | Diagnosability only, and only for sudo_sendlog -R since production sudo never sends RestartMessage: every handleRestart failure path returns an error and the caller sends one generic 'Inter… |
 | `PROTO-023` | Restart `log_id` decoding: 16-byte UUID prefix, path with n… | PARTIAL | low | `internal/storage/session.go:1366-1380,1508-1567,446,1035` | A C sudo_logsrvd pointed at a Go-written iolog tree refuses to restart those sessions ("unable to restart log"); sudoreplay never reads the uuid file so replay is unaffected. |
-| `PROTO-024` | A restart of a completed log is refused; completion is sign… | PARTIAL | low | `internal/storage/session.go:1710,1560-1567` | With file_permissions tightened to 0600 the completed timing file becomes group-readable (0440) instead of 0400 — a small permission widening of a file that holds only byte counts and delay… |
+| `PROTO-024` | A restart of a completed log is refused; completion is sign… | MATCH | none | `internal/storage/session.go (finalize, NewRestartSession)` | — |
 | `PROTO-025` | `resume_point` must land exactly on a timing-record boundary | MATCH | none | `internal/storage/session.go (computeResumeOffsetsAt, NewRes…` | — |
 | `PROTO-026` | A successful restart seeds the connection's elapsed time fr… | MATCH | none | `internal/storage/session.go:1626-1641; internal/relay/sessi…` | — |
 | `PROTO-027` | IoBuffer is valid only in `RUNNING` with `log_io`, and must… | MATCH | none | `internal/storage/session.go writeIoEntry` | — |
@@ -252,7 +252,7 @@ Spec: [`04-local-storage.md`](04-local-storage.md)
 | `IOLOG-024` | The `timestamp` object holds the client's submit time in se… | MATCH | none | `internal/storage/session.go:1016-1029` | — |
 | `IOLOG-025` | `log.json` is written once at accept time and not updated d… | MATCH | none | `internal/storage/session.go:1433,2128` | — |
 | `IOLOG-026` | Exit info is appended to `log.json` by overwriting its fina… | DIVERGENT | low | `internal/storage/session.go:1673-1700,1113-1152` | Resulting JSON is semantically equivalent and still ends "\n}\n". Differences: a log.json deleted mid-session is recreated from memory (C no-ops), a zero run_time is emitted, and a signalle… |
-| `IOLOG-027` | Completion is marked by clearing the write bits on `timing` | PARTIAL | low | `internal/storage/session.go:1710` | timing is the one file whose final mode ignores configuration: file_permissions 0600 still yields 0440. Group-readable where C would be 0400. Same class as IOLOG-015 - a looser default, not… |
+| `IOLOG-027` | Completion is marked by clearing the write bits on `timing` | MATCH | none | `internal/storage/session.go (finalize)` | — |
 | `IOLOG-028` | I/O timing records are `"%d %lld.%09d %zu\n"` | MATCH | none | `internal/storage/session.go:1209-1213` | — |
 | `IOLOG-029` | Timing event type numbers are fixed | MATCH | none | `internal/storage/session.go:88-97,100-109` | — |
 | `IOLOG-030` | Window-size records are `"%d %lld.%09d %d %d\n"` with event… | MATCH | none | `internal/storage/session.go:1248-1263` | — |

@@ -957,7 +957,7 @@
    "status": "DIVERGENT",
    "severity": "low",
    "go_source": "internal/storage/session.go:1293-1440",
-   "notes": "sudoreplay parses Go-written log.json. Go-only keys (server_log_id, submit_time) are unknown scalars it ignores. Alerts, sub-commands and restarts go to events.jsonl: arrays of objects stop it. C writes a byte that is not valid UTF-8 into log.json raw (lib/util/json.c). Go writes it as the text \\xHH, because encoding/json would otherwise replace it with U+FFFD; the plain log file has it in octal. Path components keep the raw byte, as C does."
+   "notes": "sudoreplay parses Go-written log.json. Go-only keys (server_log_id, submit_time) are unknown scalars it ignores. Alerts, sub-commands and restarts go to events.jsonl: arrays of objects stop it. C writes a byte that is not valid UTF-8 into log.json raw (lib/util/json.c). Go writes it as the text \\xHH, because encoding/json would otherwise replace it with U+FFFD; the plain log file has it in octal. U+2028 and U+2029 are written raw, since C's parser decodes only \\u00XX escapes. Path components keep the raw byte, as C does."
   },
   {
    "id": "IOLOG-024",
@@ -982,10 +982,10 @@
   },
   {
    "id": "IOLOG-027",
-   "status": "PARTIAL",
-   "severity": "low",
-   "go_source": "internal/storage/session.go:1710",
-   "notes": "timing is the one file whose final mode ignores configuration: file_permissions 0600 still yields 0440. Group-readable where C would be 0400. Same class as IOLOG-015 - a looser default, not…"
+   "status": "MATCH",
+   "severity": "none",
+   "go_source": "internal/storage/session.go (finalize)",
+   "notes": "Once log.json records the exit, timing is given the iolog_mode file mode with every write bit removed: 0400 by default, as C."
   },
   {
    "id": "IOLOG-028",
@@ -1318,10 +1318,10 @@
   },
   {
    "id": "PROTO-024",
-   "status": "PARTIAL",
-   "severity": "low",
-   "go_source": "internal/storage/session.go:1710,1560-1567",
-   "notes": "With file_permissions tightened to 0600 the completed timing file becomes group-readable (0440) instead of 0400 — a small permission widening of a file that holds only byte counts and delay… Go additionally refuses a restart when log.json records an exit_value."
+   "status": "MATCH",
+   "severity": "none",
+   "go_source": "internal/storage/session.go (finalize, NewRestartSession)",
+   "notes": "A completed timing file has no write bit (iolog_mode less write bits, as C) and a restart of it is refused. Stricter than C: a restart is also refused when log.json records an exit_value."
   },
   {
    "id": "PROTO-025",

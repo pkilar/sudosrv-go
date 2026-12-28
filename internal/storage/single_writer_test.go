@@ -312,11 +312,7 @@ func TestRefusedRestartDoesNotHoldTheSession(t *testing.T) {
 		point *pb.TimeSpec
 	}{
 		{name: "misaligned resume_point", point: &pb.TimeSpec{TvNsec: 1}},
-		{name: "compression enabled", spoil: func(_ *testing.T, cfg *config.LocalStorageConfig, _ string) (*config.LocalStorageConfig, func()) {
-			bad := *cfg
-			bad.Compress = true
-			return &bad, func() {}
-		}},
+		{name: "recorded compressed", spoil: replaceFile(fileLogJSON, `{"server_compressed": true}`)},
 		{name: "unusable password prompt pattern", spoil: func(_ *testing.T, cfg *config.LocalStorageConfig, _ string) (*config.LocalStorageConfig, func()) {
 			bad := *cfg
 			bad.PasswordFilter, bad.PassPromptRegex = true, []string{"("}

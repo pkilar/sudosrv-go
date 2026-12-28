@@ -1165,7 +1165,7 @@ func TestNewRestartSession(t *testing.T) {
 		}
 	})
 
-	t.Run("CompressedSessionFails", func(t *testing.T) {
+	t.Run("CompressTurnedOnSinceRecording", func(t *testing.T) {
 		_, cfg, logID := setupSession(t, false)
 		cfg.Compress = true
 
@@ -1174,12 +1174,13 @@ func TestNewRestartSession(t *testing.T) {
 			ResumePoint: &pb.TimeSpec{TvSec: 1, TvNsec: 0},
 		}
 
-		_, err := NewRestartSession(t.Context(), restartMsg, cfg)
-		if err == nil {
-			t.Fatal("Expected error for compressed restart")
+		// What the session was recorded with decides, not the setting now.
+		session, err := NewRestartSession(t.Context(), restartMsg, cfg)
+		if err != nil {
+			t.Fatalf("restart of an uncompressed session: %v", err)
 		}
-		if !strings.Contains(err.Error(), "compressed") {
-			t.Errorf("Expected 'compressed' in error, got: %v", err)
+		if err := session.Close(); err != nil {
+			t.Fatal(err)
 		}
 	})
 

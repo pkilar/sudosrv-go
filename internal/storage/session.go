@@ -62,7 +62,9 @@ type Session struct {
 	// Closed by Close() after every file handle inside it. See openSessionRoot.
 	root *os.Root
 	// claim makes this the only writer of sessionDir until Close.
-	claim       *writerClaim
+	claim *writerClaim
+	// compress is whether the streams this session creates are compressed.
+	compress    bool
 	files       map[string]*os.File
 	gzipWriters map[string]*gzip.Writer // Gzip writers for compressed streams
 	timingFile  *os.File
@@ -406,7 +408,7 @@ func writeSessionFileAt(root *os.Root, name string, data []byte, perm os.FileMod
 // the open.
 //
 // Without this, dropping O_EXCL (IOLOG-049) only half-fixes directory re-use.
-// finalize() chmods `timing` to 0440 to mark the session complete, exactly as C
+// finalize() takes the write bits off `timing` to mark the session complete, as C
 // does (logsrvd/logsrvd_local.c:427-431), so every NORMALLY COMPLETED session
 // leaves a read-only timing file behind. A later session landing on that
 // directory then gets EACCES from the O_TRUNC open instead of the old EEXIST —
@@ -548,6 +550,7 @@ func NewSession(sessionUUID uuid.UUID, acceptMsg *pb.AcceptMessage, cfg *config.
 		sessionDir:  sessionDir,
 		root:        root,
 		claim:       claim,
+		compress:    cfg.Compress,
 		files:       make(map[string]*os.File),
 		gzipWriters: make(map[string]*gzip.Writer),
 		logMeta:     make(map[string]any),
@@ -1134,16 +1137,27 @@ func readLogJSONAt(root *os.Root, name string) (_ map[string]any, retErr error) 
 	}
 	defer func() { retErr = errors.Join(retErr, f.Close()) }()
 
-	logMeta := make(map[string]any)
+	var logMeta map[string]any
 	decoder := json.NewDecoder(f)
 	// The resumed session writes these back: a number must not pass through a
 	// float64, which rounds anything past 2^53.
 	decoder.UseNumber()
 	if err := decoder.Decode(&logMeta); err != nil {
-		return nil, fmt.Errorf("failed to read existing log.json: %w", err)
+		return nil, fmt.Errorf("%w: %w", errCorruptLogJSON, err)
+	}
+	// The value null decodes without an error and leaves no map.
+	if logMeta == nil {
+		return nil, fmt.Errorf("%w: it is null", errCorruptLogJSON)
+	}
+	// The rewrite would drop whatever follows the object.
+	if _, err := decoder.Token(); !errors.Is(err, io.EOF) {
+		return nil, fmt.Errorf("%w: something follows the object", errCorruptLogJSON)
 	}
 	return logMeta, nil
 }
+
+// errCorruptLogJSON reports a log.json that a session cannot be resumed from.
+var errCorruptLogJSON = errors.New("log.json is not one JSON object")
 
 // getNextSeq generates a sudo-compatible 6-character sequence number with file locking.
 func getNextSeq(baseDir string, cfg *config.LocalStorageConfig) (_ string, retErr error) {
@@ -1540,7 +1554,7 @@ func (s *Session) initialize(acceptMsg *pb.AcceptMessage) (retErr error) {
 	}
 
 	s.logMeta["server_log_id"] = s.logID // Add our own server-side log ID for reference
-	s.logMeta[compressedKey] = s.config.Compress
+	s.logMeta[compressedKey] = s.compress
 	submitTime := time.Unix(acceptMsg.SubmitTime.TvSec, int64(acceptMsg.SubmitTime.TvNsec))
 	s.logMeta["submit_time"] = submitTime.UTC().Format(time.RFC3339Nano)
 	// `timestamp` is the session's START time and must be recorded HERE, at
@@ -1599,7 +1613,7 @@ func (s *Session) initialize(acceptMsg *pb.AcceptMessage) (retErr error) {
 	// "Internal Server Error" and killed the user's privileged command.
 	//
 	// And openSessionFileAt rather than root.OpenFile, because O_TRUNC alone is
-	// not enough here: finalize() leaves this file 0440 on every completed
+	// not enough here: finalize() leaves this file read-only on every completed
 	// session, so the O_TRUNC open of a re-used directory fails EACCES instead.
 	// C restores the write bit and retries (lib/iolog/iolog_openat.c:58-67).
 	// Conformance: docs/logsrvd-reference/ IOLOG-049.
@@ -1646,10 +1660,10 @@ func (s *Session) ensureStreamFile(streamName string) error {
 		return err
 	}
 	slog.Debug("Created IO stream file", "log_id", s.logID, "stream", streamName,
-		"path", filepath.Join(s.sessionDir, streamInfo.filename), "compressed", s.config.Compress)
+		"path", filepath.Join(s.sessionDir, streamInfo.filename), "compressed", s.compress)
 	s.files[streamName] = f
 
-	if s.config.Compress {
+	if s.compress {
 		s.gzipWriters[streamName] = gzip.NewWriter(f)
 	}
 	return nil
@@ -2275,18 +2289,13 @@ func NewRestartSession(ctx context.Context, restartMsg *pb.RestartMessage, cfg *
 		return nil, fmt.Errorf("UUID mismatch: log_id contains %s but session has %s", sessionUUID.String(), storedUUID)
 	}
 
-	// Check timing file is writable (not completed — finalize() sets 0440)
+	// Check timing file is writable (not completed — finalize() makes it read-only)
 	timingInfo, err := statFileAt(root, fileTiming)
 	if err != nil {
 		return nil, fmt.Errorf("failed to stat timing file: %w", err)
 	}
 	if timingFinalised(timingInfo) {
 		return nil, errTimingReadOnly
-	}
-
-	// Reject compressed restarts — complexity of resuming mid-gzip-stream not worth it
-	if cfg.Compress {
-		return nil, fmt.Errorf("restart not supported for compressed sessions")
 	}
 
 	// Keep other processes out for as long as this one writes the session.
@@ -2320,7 +2329,9 @@ func NewRestartSession(ctx context.Context, restartMsg *pb.RestartMessage, cfg *
 	if err := o.mayResume(logMeta); err != nil {
 		return nil, fmt.Errorf("cannot restart %s: %w", restartMsg.GetLogId(), err)
 	}
-	// What the session was recorded with decides, not the setting now.
+	// A compressed session is not resumed: its offsets in timing count
+	// uncompressed bytes. What it was recorded with decides, not the setting
+	// now, and a resumed session stays uncompressed.
 	compressed, compressionRecorded := logMeta[compressedKey].(bool)
 	if compressed {
 		return nil, fmt.Errorf("restart not supported for compressed sessions: it was recorded compressed")
@@ -2405,7 +2416,7 @@ func NewRestartSession(ctx context.Context, restartMsg *pb.RestartMessage, cfg *
 		root:        root,
 		claim:       claim,
 		files:       files,
-		gzipWriters: make(map[string]*gzip.Writer), // empty — no compression for restart
+		gzipWriters: make(map[string]*gzip.Writer), // empty: only an uncompressed session is resumed
 		// Commit points after the restart continue from where the prior
 		// session left off.
 		cumulativeDelay: resumeDur,
@@ -2522,7 +2533,9 @@ func (s *Session) finalize(exitMsg *pb.ExitMessage) (retErr error) {
 
 	// Mark the timing file read-only to indicate completion, per sudo spec.
 	slog.Debug("Setting timing file to read-only", "log_id", s.logID, "path", filepath.Join(s.sessionDir, fileTiming))
-	if err := chmodFileAt(s.root, fileTiming, 0440); err != nil {
+	// As C does: iolog_mode without its write bits.
+	sealed := os.FileMode(s.config.EffectiveFileMode()).Perm() &^ 0o222
+	if err := chmodFileAt(s.root, fileTiming, sealed); err != nil {
 		return fmt.Errorf("%w: failed to make the timing file read-only: %w", ErrNotSealed, err)
 	}
 	return nil
