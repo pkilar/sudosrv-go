@@ -505,6 +505,13 @@ that cannot get that far is renamed and kept, and nothing retries or removes it:
   If even the rename fails, an `ERROR` says so: restarts are refused until the
   daemon is restarted, and repair the disk before restarting it.
 
+**Waiting for a commit point.** The relay waits for the upstream's commit point
+for as long as the upstream is getting somewhere: a commit point later than any
+before it, or (on Linux) more data acknowledged, starts `response_timeout` over.
+A repeated or earlier commit point does not. A delivery that makes no progress
+for that long fails, gives up its place among the eight and is retried behind the
+journals that have not been tried. `logsh` waits for its server by the same rule.
+
 **Sending an unfinished I/O session.** Nothing sends a parked journal again, so
 before an I/O session with no `ExitMessage` is parked the upstream has to show
 that it has all of it. The relay sends the records, holds the last I/O record
@@ -517,7 +524,7 @@ deliver to such a server and about 30 to `sudo_logsrvd`, occupying one of the
 eight deliveries that can run at once.
 
 If the upstream refuses the session the journal is parked as `*.log.rejected`.
-If it does not send that commit point within `response_timeout` plus 10
+If it makes no progress towards that commit point for `response_timeout` plus 10
 seconds, does not close the connection, or resets it, the journal stays
 `*.log` and is sent again from the start under the usual retry rules. Each
 attempt is a new session to the upstream, so it can then hold more than one copy

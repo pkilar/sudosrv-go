@@ -26,6 +26,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"math"
 	"net"
 	"os"
 	"sudosrv/internal/config"
@@ -283,14 +284,22 @@ func buildTLSConfig(cfg Config) (*tls.Config, error) {
 // A commit point carries the elapsed time the server has committed, so the
 // final one is identified the way C's client identifies it: committed >=
 // elapsed, where elapsed is the sum of the delays the client itself sent.
+//
+// The wait is not bounded as a whole, only by progress: it fails, with an error
+// that is context.DeadlineExceeded, once OperationTimeout has passed without a
+// commit point later than every one before it and, on Linux, without the server
+// acknowledging more data. A server that repeats a commit point, or goes back
+// to an earlier one, is getting nowhere.
 func ReadCommitAtLeast(ctx context.Context, proc protocol.Processor, cfg Config, minElapsed time.Duration) error {
+	wait := watchProgress(ctx, proc, cfg.OperationTimeout())
+	defer wait.stop()
+
+	latest := time.Duration(math.MinInt64)
 	for {
-		var srvMsg *pb.ServerMessage
-		err := cfg.WithTimeout(ctx, func(opCtx context.Context) error {
-			var readErr error
-			srvMsg, readErr = proc.ReadServerMessageContext(opCtx)
-			return readErr
-		})
+		srvMsg, err := proc.ReadServerMessageContext(wait.ctx)
+		if err != nil && ctx.Err() == nil && wait.ctx.Err() != nil {
+			err = context.Cause(wait.ctx)
+		}
 		if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
 			return fmt.Errorf("server closed the connection before acknowledging the session: %w", err)
 		}
@@ -304,20 +313,17 @@ func ReadCommitAtLeast(ctx context.Context, proc protocol.Processor, cfg Config,
 		case *pb.ServerMessage_Abort:
 			return fmt.Errorf("%w (abort): %s", ErrUpstreamRejected, m.Abort)
 		case *pb.ServerMessage_CommitPoint:
-			if commitDuration(m.CommitPoint) >= minElapsed {
+			committed := protocol.DelayDuration(m.CommitPoint)
+			if committed >= minElapsed {
 				return nil
 			}
 			// An interim commit point from earlier in the session. Keep reading.
+			if committed > latest {
+				latest = committed
+				wait.advanced()
+			}
 		}
 	}
-}
-
-// commitDuration reads a commit point's elapsed time.
-func commitDuration(ts *pb.TimeSpec) time.Duration {
-	if ts == nil {
-		return 0
-	}
-	return time.Duration(ts.GetTvSec())*time.Second + time.Duration(ts.GetTvNsec())
 }
 
 func ReadAck(ctx context.Context, proc protocol.Processor, cfg Config, waitCommit bool) error {
