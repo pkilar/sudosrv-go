@@ -171,6 +171,7 @@ func keepTail(journal io.ReaderAt, path string, end, size int64) (string, error)
 		// The journal is still whole, so this partial copy holds nothing else.
 		return "", errors.Join(err, os.Remove(name))
 	}
+	noteCut(name)
 	return name, nil
 }
 

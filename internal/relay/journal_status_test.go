@@ -44,6 +44,7 @@ func requireCounts(t *testing.T, want JournalCounts) {
 		Rejected:   metrics.Global.GetRelayJournalsRejected(),
 		Incomplete: metrics.Global.GetRelayJournalsIncomplete(),
 		Failed:     metrics.Global.GetRelayJournalsFailed(),
+		Cut:        want.Cut, // it has no gauge
 	}
 	if gauges != want {
 		t.Errorf("journal gauges = %+v, want %+v", gauges, want)
@@ -616,7 +617,7 @@ func TestStartupCountsTheJournalsInTheCache(t *testing.T) {
 		"a.log", "b.log.flushing",
 		"c.log" + RejectedSuffix, "d.log" + RejectedSuffix,
 		"e.log" + IncompleteSuffix, "f.log" + FailedSuffix,
-		// Neither waiting nor parked.
+		// Neither waiting nor parked; the second is counted as a cut copy.
 		"g.log" + DeliveredSuffix, "h.log.cut1", "notes.rejected",
 	} {
 		if err := os.WriteFile(filepath.Join(dir, name), []byte("x"), 0600); err != nil {
@@ -629,14 +630,14 @@ func TestStartupCountsTheJournalsInTheCache(t *testing.T) {
 		if _, err := ScanOrphans(cfg); err != nil {
 			t.Fatalf("ScanOrphans: %v", err)
 		}
-		requireCounts(t, JournalCounts{Waiting: 2, Rejected: 2, Incomplete: 1, Failed: 1})
+		requireCounts(t, JournalCounts{Waiting: 2, Rejected: 2, Incomplete: 1, Failed: 1, Cut: 1})
 	}
 
 	found := logs.find("parked journals")
 	if len(found) != 2 {
 		t.Fatalf("startup warnings = %v, want one per scan", found)
 	}
-	want := map[string]string{"directory": dir, "waiting": "2", "rejected": "2", "incomplete": "1", "failed": "1"}
+	want := map[string]string{"directory": dir, "waiting": "2", "rejected": "2", "incomplete": "1", "failed": "1", "cut": "1"}
 	for key, value := range want {
 		if found[0].attrs[key] != value {
 			t.Errorf("startup warning %s = %q, want %q", key, found[0].attrs[key], value)

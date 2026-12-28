@@ -486,7 +486,7 @@ records behind it, so a restart first copies what it is about to cut to
 restart if that fails. A `WARN` names the copy and how many bytes it holds. The
 relay never sends or removes these files: look for them, along with the parked
 journals below, check them for records that did not reach the upstream, and
-delete them yourself.
+delete them yourself. The startup line counts the copies as `cut`.
 
 A journal is deleted only once it has been read to its end and delivered. One
 that cannot get that far is renamed and kept, and nothing retries or removes it:
@@ -551,7 +551,10 @@ TLS terminator in front of the upstream that drops connections without
 
 One limit remains, because the protocol has no acknowledgement for these
 sessions: an upstream that receives a record and then fails or dies before
-storing it, yet closes the connection normally, cannot be detected.
+storing it, yet closes the connection normally, cannot be detected. Nor does the
+TCP evidence reach past a TCP proxy or load balancer in front of the upstream:
+it acknowledges on the upstream's behalf, so it then proves delivery to the
+proxy only.
 
 A server of this project that shuts down (a relay is another one's upstream)
 tells every client whose exchange is unfinished `server shutting down` before it
