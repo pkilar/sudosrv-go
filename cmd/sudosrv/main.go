@@ -220,6 +220,9 @@ func validateConfiguration(cfg *config.Config) error {
 	if err := config.Validate(cfg); err != nil {
 		return err
 	}
+	if err := server.CheckTLS12CipherNames(cfg); err != nil {
+		return err
+	}
 	return eventlog.Validate(eventlog.SettingsFrom(cfg))
 }
 

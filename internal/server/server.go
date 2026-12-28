@@ -493,6 +493,9 @@ func (s *Server) buildReload() (*config.Config, *reloadPlan, error) {
 	if err := config.Validate(cfg); err != nil {
 		return nil, nil, fmt.Errorf("validation failed: %w", err)
 	}
+	if err := CheckTLS12CipherNames(cfg); err != nil {
+		return nil, nil, fmt.Errorf("validation failed: %w", err)
+	}
 	if reason := restartRequiredReloadChange(s.config.Load(), cfg); reason != "" {
 		return nil, nil, fmt.Errorf("change requires restart: %s", reason)
 	}

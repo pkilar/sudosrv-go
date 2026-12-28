@@ -304,7 +304,8 @@ asked.
 
 **TLS 1.2 cipher suites.** Only forward-secret AEAD suites (GCM, CHACHA20-POLY1305) are
 negotiated, whether or not `tls_ciphers_v12` is set; a list that names a CBC suite is
-refused. This matters only with `tls_min_version: "1.2"`.
+refused, and so is one that names a TLS 1.3 suite, since TLS 1.3 suites are not
+configurable. This matters only with `tls_min_version: "1.2"`.
 
 It is **off by default**, matching `sudo_logsrvd`, whose `tls_checkpeer` also defaults to
 false. Turning it on rejects every client that is not already provisioned with a

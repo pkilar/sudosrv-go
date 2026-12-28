@@ -25,7 +25,8 @@ server:
   #                             # certificate from any CA in the system trust store,
   #                             # which includes every publicly issued one
   # tls_ciphers_v12:            # TLS 1.2 suites by IANA name; unset = every AEAD
-  #                             # suite Go has. CBC suites are refused.
+  #                             # suite Go has. CBC suites are refused, as are TLS 1.3
+  #                             # suites: those are not configurable.
   #   - "TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384"
   #   - "TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384"
   # NOTE: not an OpenSSL cipher string -- "HIGH:!aNULL" is not accepted. There is
