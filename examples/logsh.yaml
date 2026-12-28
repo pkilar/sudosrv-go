@@ -38,6 +38,11 @@ shells:
 # other account with the same uid, so listing root records a second uid-0
 # account too.
 #
+# There is no group or wildcard syntax: an entry such as "%wheel" or "ALL", or
+# anything else that is neither an account name nor a plain decimal uid, is
+# refused, and sessions with it. -validate warns about a name that has no
+# account in /etc/passwd.
+#
 # The key is required. To record nobody on purpose, write `record_users: []`; a
 # key with nothing after it is refused.
 record_users:

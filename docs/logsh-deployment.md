@@ -210,7 +210,16 @@ A file logsh cannot account for in full is unusable, not partly applied:
 - a second YAML document (a `---` with anything after it);
 - an empty file, or one holding only comments;
 - a `record_users` that is absent or empty-handed (`record_users:` with
-  nothing after it), or that has an empty entry.
+  nothing after it), or that has an empty entry;
+- a `record_users` entry that could never name an account.
+
+An entry is an account name (letters, digits, `_`, `-` and `.`, not starting
+with `-`, with an optional final `$`) or a uid in plain decimal. There is no
+group or wildcard syntax: `%wheel`, `ALL`, `*`, `root,alice`, a name with a
+space or an `@` in it, and numbers written as `00` or `0x0` are refused, since
+each would record nobody. An account whose name has other characters is listed
+by its uid. `-validate` also warns about a name that has no account in
+`/etc/passwd`; that is only a warning.
 
 **Recording nobody has to be written as `record_users: []`.** Earlier releases
 read each of the files above without complaint and recorded nobody, which is

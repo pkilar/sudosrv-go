@@ -8,9 +8,11 @@ import (
 	"fmt"
 	"io"
 	"maps"
+	"math"
 	"os"
 	"path/filepath"
 	"reflect"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -152,6 +154,9 @@ type Config struct {
 	// recordUIDs are the uids of the accounts RecordUsers names, resolved at
 	// load, so that another account sharing one of them is recorded too.
 	recordUIDs []int
+	// unknownRecordUsers are the names among them with no account in the passwd
+	// file, which therefore record nobody for now.
+	unknownRecordUsers []string
 
 	// SessionExpirationReminders lists positive durations before certificate
 	// expiration at which terminal reminders appear. Empty disables reminders.
@@ -510,8 +515,36 @@ func checkRecordUsers(data []byte) error {
 		if name == nil || *name == "" {
 			return fmt.Errorf("record_users: entry %d is empty", i+1)
 		}
+		if !canMatchAccount(*name) {
+			return fmt.Errorf("record_users: entry %d (%q) is neither an account name nor a numeric uid, "+
+				"so it would record nobody; group and wildcard syntax is not supported", i+1, *name)
+		}
 	}
 	return nil
+}
+
+// recordUserName is what useradd accepts: letters, digits, "_", "-" and ".", not
+// starting with "-", with an optional "$" at the end.
+var recordUserName = regexp.MustCompile(`^[A-Za-z0-9_.][A-Za-z0-9_.-]*\$?$`)
+
+// canMatchAccount reports whether entry can name an account to ShouldRecord: a
+// uid written as strconv writes it, or an account name. A number written any
+// other way is neither, and nor is sudoers' "ALL".
+func canMatchAccount(entry string) bool {
+	if uid, ok := entryUID(entry); ok {
+		// The last value is the kernel's "no uid".
+		return uid < math.MaxUint32
+	}
+	if _, err := strconv.ParseUint(entry, 0, 64); err == nil || errors.Is(err, strconv.ErrRange) {
+		return false
+	}
+	return entry != "ALL" && entry != "." && entry != ".." && recordUserName.MatchString(entry)
+}
+
+// entryUID is the uid a record_users entry writes in canonical decimal.
+func entryUID(entry string) (uint64, bool) {
+	uid, err := strconv.ParseUint(entry, 10, 64)
+	return uid, err == nil && strconv.FormatUint(uid, 10) == entry
 }
 
 // LoadUnchecked parses and validates the CONTENT of a configuration file,
@@ -807,6 +840,10 @@ func (c *Config) Warnings() []string {
 	if len(c.RecordUsers) == 0 {
 		w = append(w, "record_users is empty: no session will be recorded")
 	}
+	for _, name := range c.unknownRecordUsers {
+		w = append(w, fmt.Sprintf("record_users[%s]: no such account in the passwd file of this host, "+
+			"so it records nobody for now; list an account from LDAP or SSSD by its numeric uid", name))
+	}
 	if !c.LogTTYOut {
 		w = append(w, "log_ttyout is false: an interactive session records essentially nothing")
 	}
@@ -987,21 +1024,28 @@ func (c *Config) ShouldRecord(username string, uid int) bool {
 
 // resolveRecordUIDs looks up the uid of each account RecordUsers names. A name
 // with no entry in passwdPath -- an NSS account, which a CGO-free build cannot
-// resolve, or a typo -- still matches by name; -selftest warns about it. A file
+// resolve, or a typo -- still matches by name, and Warnings names it. A file
 // that cannot be read leaves name and literal uid matching as they were.
 func (c *Config) resolveRecordUIDs(passwdPath string) {
-	c.recordUIDs = nil
+	c.recordUIDs, c.unknownRecordUsers = nil, nil
 	raw, err := os.ReadFile(passwdPath) // #nosec G304 -- PasswdPath, or a test's copy of it
 	if err != nil {
 		return
 	}
+	known := map[string]bool{}
 	for line := range strings.SplitSeq(string(raw), "\n") {
 		fields := strings.Split(line, ":")
 		if len(fields) != 7 || !slices.Contains(c.RecordUsers, fields[0]) {
 			continue
 		}
+		known[fields[0]] = true
 		if uid, err := strconv.Atoi(fields[2]); err == nil {
 			c.recordUIDs = append(c.recordUIDs, uid)
+		}
+	}
+	for _, name := range c.RecordUsers {
+		if _, isUID := entryUID(name); !isUID && !known[name] {
+			c.unknownRecordUsers = append(c.unknownRecordUsers, name)
 		}
 	}
 }

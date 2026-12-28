@@ -525,19 +525,6 @@ func runSelftest(path string) int {
 			logshell.SshdConfigPath, subsystemProg)
 	}
 
-	if len(cfg.RecordUsers) == 0 {
-		fmt.Fprintf(os.Stderr, "warn  record_users is empty: no session would be recorded\n")
-	}
-	for _, u := range cfg.RecordUsers {
-		if _, err := user.Lookup(u); err != nil {
-			if _, numErr := strconv.Atoi(u); numErr != nil {
-				fmt.Fprintf(os.Stderr,
-					"warn  record_users[%s]: no such account on this host (list a numeric uid "+
-						"if this is an NSS-provided account)\n", u)
-			}
-		}
-	}
-
 	if logshell.BreakGlassActive(cfg) {
 		fmt.Fprintf(os.Stderr,
 			"warn  break-glass marker %s is PRESENT: recording is currently disabled\n",
