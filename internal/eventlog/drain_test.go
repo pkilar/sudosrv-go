@@ -235,8 +235,11 @@ func TestReplacingOrClosingATricklingDestinationIsBounded(t *testing.T) {
 				for _, message := range finish() {
 					if match := drainedCommand.FindStringSubmatch(message); match != nil {
 						// A split record is delivered once all of it is, and
-						// the trickle is too slow for that.
-						if len(message) > 1000 && d.format == FormatSudo {
+						// the trickle is too slow for that: the messages that
+						// did go are reported as well. They alone hold the
+						// long argument. Their size, at most maxlen and a
+						// header, does not set them apart.
+						if strings.Contains(message, long[:64]) {
 							continue
 						}
 						delivered = append(delivered, match[1])
