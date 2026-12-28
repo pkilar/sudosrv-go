@@ -23,6 +23,11 @@ type session struct {
 	// Config governs recording, the command log and the failure policy.
 	Config *logshell.Config
 
+	// Unusable is empty unless the configuration could not be loaded, in which
+	// case Config is logshell.FallbackConfig and this says why. The session is
+	// then subject to the failure policy, whoever it belongs to.
+	Unusable string
+
 	// Target is what to exec: the program, its argv, and the value to publish
 	// as $SHELL. It is also what the unrecorded and break-glass paths run, so
 	// an sftp session degrading through fail-open stays an sftp session.
@@ -124,13 +129,17 @@ func runSession(s session) int {
 	refuseRecording := func(reason string) int {
 		return refuseWithFallback(s.Config, s.Target, reason, fallback)
 	}
+	// Who to record is unknown, so this comes before the question.
+	if s.Unusable != "" {
+		return refuseRecording(s.Unusable)
+	}
 	if !s.Config.ShouldRecord(s.Username, s.UID) {
 		return fallback()
 	}
 
-	// The command log is independent of session recording in every direction:
-	// its own toggle, local syslog rather than the log server, and it runs
-	// whether the session is recorded, journalled, or not recorded at all.
+	// The command log has its own toggle and goes to local syslog rather than
+	// the log server. It is opened only from here on: a session that is not to
+	// be recorded, or that falls back to running unrecorded, has none.
 	cmdLog, cmdLogErr := logshell.OpenCommandLog(s.Config)
 	if cmdLogErr != nil {
 		if s.Config.CommandLog.Required {

@@ -358,7 +358,8 @@ func TestStreamToggleParsing(t *testing.T) {
 	load := func(t *testing.T, body string) (*Config, error) {
 		t.Helper()
 		path := filepath.Join(t.TempDir(), "logsh.yaml")
-		if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
+		// A file has to say who is recorded before it loads at all.
+		if err := os.WriteFile(path, []byte("record_users: []\n"+body), 0o600); err != nil {
 			t.Fatal(err)
 		}
 		return LoadUnchecked(path)

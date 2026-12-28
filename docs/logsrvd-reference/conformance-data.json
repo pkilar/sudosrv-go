@@ -480,8 +480,8 @@
    "id": "CONF-024",
    "status": "DIVERGENT",
    "severity": "low",
-   "go_source": "internal/server/server.go:78,104; internal/config/config.go…",
-   "notes": "Both failures are visible; neither is silent data loss."
+   "go_source": "internal/config/safety.go (validateListenAddresses); internal/server/listeners.go",
+   "notes": "A \"*\" host in a listen address is not accepted: the configuration is refused when loaded, by -validate too, with a message to leave the host empty, which listens on all interfaces. A \"*\" upstream_host is not refused at load and fails when dialled. Both failures are visible; neither is silent data loss."
   },
   {
    "id": "CONF-025",
@@ -558,7 +558,7 @@
    "status": "INTENTIONAL",
    "severity": "informational",
    "go_source": "internal/config/config.go TLSCheckPeer",
-   "notes": "Stricter than C: tls_check_peer with a plaintext listener off loopback is refused, and one on loopback is warned about, since it admits clients with no certificate."
+   "notes": "Stricter than C: tls_check_peer with a plaintext listener off loopback is refused, and one on loopback is warned about, since it admits clients with no certificate. Extension with no C equivalent: tls_check_submithost (off by default) refuses an accept whose submithost is not a DNS name or IP address of the verified client certificate."
   },
   {
    "id": "CONF-036",
@@ -695,10 +695,10 @@
   },
   {
    "id": "CONF-055",
-   "status": "MATCH",
-   "severity": "none",
-   "go_source": "internal/config/config.go (DeriveIologModes, EffectiveFileMode, EffectiveDirMode)",
-   "notes": ""
+   "status": "INTENTIONAL",
+   "severity": "low",
+   "go_source": "internal/config/config.go (DeriveIologModes, ValidatePermissions), internal/config/mode.go (parseMode)",
+   "notes": "Parsing (octal, leading 0 optional, at most 0777) and derivation match C; 0o is also accepted. Stricter than C: a mode that leaves session files or directories group-writable is refused at load, as world access already was, so a sudo_logsrvd.conf with iolog_mode 0660 must drop to 0640."
   },
   {
    "id": "CONF-056",
@@ -737,10 +737,10 @@
   },
   {
    "id": "CONF-061",
-   "status": "MATCH",
-   "severity": "none",
+   "status": "INTENTIONAL",
+   "severity": "informational",
    "go_source": "internal/eventlog/sink.go (splitSyslogLine); internal/config/config.go (SyslogConfig.MaxLen)",
-   "notes": "Messages after a record's first carry C's \"(command continued)\" marker."
+   "notes": "Lines are broken at the last space that fits and messages after a record's first carry C's \"(command continued)\" marker. Deliberately different in two details: no character and no escape sequence (#ooo, \\\\, \\') is divided, where C cuts at the byte; and the space at a break stays at the end of its message instead of being dropped, so the messages without their prefixes join up to the line."
   },
   {
    "id": "CONF-062",
@@ -761,7 +761,7 @@
    "status": "INTENTIONAL",
    "severity": "informational",
    "go_source": "internal/config/config.go (LogFileConfig); internal/eventlog/sink.go (newFileSink)",
-   "notes": "logfile.path is implemented, opened O_WRONLY|O_APPEND|O_CREAT|O_NOFOLLOW as C does and flock'd per write. Deliberately different for time_format: this takes a Go reference-time layout rather than C's strftime string, because translating strftime would mean shipping a parser for a format nothing else in this config uses. C's default '%h %e %T' is 'Jan _2 15:04:05' here, and is the default."
+   "notes": "logfile.path is implemented, opened O_WRONLY|O_APPEND|O_CREAT|O_NOFOLLOW as C does and flock'd per write. Deliberately different for time_format: this takes a Go reference-time layout rather than C's strftime string, because translating strftime would mean shipping a parser for a format nothing else in this config uses. C's default '%h %e %T' is 'Jan _2 15:04:05' here, and is the default. A path that is not a regular file (a FIFO, device or socket) is refused when it is opened; C opens whatever is there, and writing to such a thing can block with no deadline or go nowhere."
   },
   {
    "id": "CONF-065",
@@ -866,7 +866,7 @@
    "status": "PARTIAL",
    "severity": "low",
    "go_source": "internal/storage/session.go:753-874",
-   "notes": "Downgraded: C's OWN default iolog_dir is _PATH_SUDO_IO_LOGDIR with no escapes (logsrvd_conf.c:1696), so at C's default the seq file sits in exactly the place Go puts it - the divergence onl…"
+   "notes": "Downgraded: C's OWN default iolog_dir is _PATH_SUDO_IO_LOGDIR with no escapes (logsrvd_conf.c:1696), so at C's default the seq file sits in exactly the place Go puts it - the divergence onl… An empty, short, overlong or otherwise malformed seq file is an error here and stops %{seq} sessions; C counts from zero again. A new seq file is therefore never created empty: it is written under a temporary name and hard-linked into place."
   },
   {
    "id": "IOLOG-011",
@@ -884,10 +884,10 @@
   },
   {
    "id": "IOLOG-013",
-   "status": "DIVERGENT",
+   "status": "INTENTIONAL",
    "severity": "informational",
    "go_source": "internal/storage/session.go:624",
-   "notes": "Downgraded to informational: the shipped default iolog_file is '%{seq}' (config.go:170), so the normal path uses the value it allocates. For a %{seq}-free template the only artifact is a 's…"
+   "notes": "A number is drawn only for a template that holds %{seq}. Unlike C, a session whose numbered directory already exists draws the next number instead of sharing it."
   },
   {
    "id": "IOLOG-014",
@@ -1080,10 +1080,10 @@
   },
   {
    "id": "IOLOG-041",
-   "status": "MATCH",
-   "severity": "none",
-   "go_source": "internal/storage/filter.go",
-   "notes": "Per-session filter state (PasswordFilter is constructed per session in session.go and owns isFiltering plus the rolling tail). Upstream converged on this model in bcecbce99, which moved is_filtered out of the process-wide pwfilt handle into per-connection closure->pwfilt_active."
+   "status": "INTENTIONAL",
+   "severity": "informational",
+   "go_source": "internal/storage/filter.go, internal/storage/filter_prime.go",
+   "notes": "Per-session filter state (PasswordFilter is constructed per session in session.go and owns isFiltering plus the rolling tail). Upstream converged on this model in bcecbce99, which moved is_filtered out of the process-wide pwfilt handle into per-connection closure->pwfilt_active. Deviates from C on a restart: closure->pwfilt_active starts off, so a password re-sent after its prompt is stored in clear. Here the end of the stored ttyout and ttyin that decides the state, from the last newline in ttyin to the resume point, is replayed to restore it. The replay is bounded (about 4 MiB searched); beyond that, or if the streams cannot be read, the filter is left armed. A shutdown cancels it."
   },
   {
    "id": "IOLOG-042",
@@ -1097,7 +1097,7 @@
    "status": "PARTIAL",
    "severity": "low",
    "go_source": "internal/storage/session.go:1551-1558",
-   "notes": "none beyond IOLOG-020's mixed-tree case. The security-relevant half (a caller cannot resume a directory whose UUID it does not already hold) is intact."
+   "notes": "none beyond IOLOG-020's mixed-tree case. The security-relevant half (a caller cannot resume a directory whose UUID it does not already hold) is intact. Beyond C, the client's address and verified certificate identity are stored with each session (log.json server_peer; beside the journal in relay mode), and a session opened with a client certificate is resumed only by a client presenting the same subject and subject alternative names. C accepts the restart from any client holding the log_id."
   },
   {
    "id": "IOLOG-044",
@@ -1108,10 +1108,10 @@
   },
   {
    "id": "IOLOG-045",
-   "status": "MATCH",
-   "severity": "none",
-   "go_source": "internal/storage/session.go (computeResumeOffsetsAt, openForRestartAt)",
-   "notes": "Seeks without truncating and requires an exact record boundary; every iolog_seekto-equivalent failure refuses the restart and leaves the stored files untouched."
+   "status": "INTENTIONAL",
+   "severity": "low",
+   "go_source": "internal/storage/session.go (computeResumeOffsetsAt, openForRestartAt, cutAtResumePoint)",
+   "notes": "Seeks to an exact record boundary as C does, and every iolog_seekto-equivalent failure refuses the restart and leaves the stored files untouched. Deviates from C, which never truncates: before the first resumed record is written, timing and every stream file are truncated at the resume offsets. Overwriting alone leaves the tail of a longer old record behind a shorter new one, and replay stops at such a line. The bytes cut off are first copied to <name>.cut<n> beside the file, because a log_id is not a secret. A restart that sends no I/O cuts nothing. An unterminated timing line is not counted as a record. Compressed sessions are refused, including ones recorded compressed before compression was turned off; log.json records it in server_compressed (a member sudoreplay ignores), and a session without the member is judged by the gzip header of its streams. A stream shorter than timing gives it at the resume point also refuses the restart; C seeks past its end."
   },
   {
    "id": "IOLOG-046",
@@ -1136,10 +1136,10 @@
   },
   {
    "id": "IOLOG-049",
-   "status": "MATCH",
-   "severity": "none",
+   "status": "INTENTIONAL",
+   "severity": "low",
    "go_source": "internal/storage/session.go",
-   "notes": ""
+   "notes": "As C for a template with nothing unique. With %{seq}, %{rand} or an XXXXXX suffix the session's directory is created exclusively, and an existing one is skipped rather than truncated into."
   },
   {
    "id": "IOLOG-050",
@@ -1251,7 +1251,7 @@
    "status": "PARTIAL",
    "severity": "low",
    "go_source": "internal/connection/handler.go:717-728; internal/storage/se…",
-   "notes": "A hand-built or replayed Accept missing one of the four keys is refused with \"Internal Server Error\" instead of being stored; sudo and sudo_sendlog on live logs are unaffected."
+   "notes": "A hand-built or replayed Accept missing one of the four keys is refused with \"Internal Server Error\" instead of being stored; sudo and sudo_sendlog on live logs are unaffected. An AcceptMessage that opens an I/O session (expect_iobufs) without a runargv key is also refused, in both modes: released sudo_logsrvd 1.9.17p2 dies of a segmentation fault on one, which C does not do by design, and a relay that journalled it would take its upstream down and then resend it for ever. An empty runargv list, an event-only accept and a sub-command accept without the key are stored, as they do not crash it. sudo and sudo_sendlog always send it."
   },
   {
    "id": "PROTO-015",
@@ -1514,24 +1514,24 @@
   },
   {
    "id": "PROTO-052",
-   "status": "PARTIAL",
+   "status": "INTENTIONAL",
    "severity": "low",
-   "go_source": "internal/protocol/infomsg.go:19-39; internal/storage/sessio…",
-   "notes": "An InfoMessage carrying an int64 list vanishes from log.json where C would record it; forward-compatibility gap only, plus a Debug-level skip where C warns \"protocol error: NULL value found…"
+   "go_source": "internal/protocol/validate.go (ValidateInfoBounds); internal/protocol/infomsg.go",
+   "notes": "Stricter than C on the info list of an Accept, Reject or Alert. The server refuses the whole message, in both modes, with nothing stored or journalled, when a key is sent twice, contains a NUL, or is one the server writes itself (C's reserved keys, which it skips, plus dumped_core, event_type, exit_value, expect_iobufs, iolog_file, received_at, run_time, server_compressed, server_log_id, signal, timestamp and type). An entry with no value, or with another value type than its key has, is left out of every record as C's evlog_new leaves it out, with one warning per message; it still counts towards a repeated key. C additionally copies such a value into its json event log, and this server does not. A relay journals and forwards the entry as sent. Unknown keys keep any value: int64 lists (rungids, submitgids) are written to log.json and events.jsonl as arrays of numbers. The json event log still leaves them out where C includes them."
   },
   {
    "id": "PROTO-053",
-   "status": "MATCH",
-   "severity": "none",
-   "go_source": "pkg/sudosrv_proto/sudo_logsrv.proto:42-45; internal/storage…",
-   "notes": ""
+   "status": "INTENTIONAL",
+   "severity": "low",
+   "go_source": "internal/protocol/validate.go (checkEventTime, validTimeSpec)",
+   "notes": "The field types match. Unlike C, which checks no range on submit_time or alert_time, both must be normalised and non-negative like every other TimeSpec; a message that fails is refused."
   },
   {
    "id": "PROTO-054",
-   "status": "MATCH",
+   "status": "INTENTIONAL",
    "severity": "low",
-   "go_source": "internal/connection/handler.go:468,956-990",
-   "notes": "Ported from upstream 5e3b8b04a. Limits are inclusive (255 user/group, 1023 host, 4095 path) and runuid/rungid must be 0 <= id < 4294967295, matching C exactly: submituid/submitgid are left unchecked and unknown keys are unbounded. Applied to Accept, Reject and Alert from a single chokepoint at the top of processMessage (468), so the bounds also cover the sub-command Accept/Reject and the Alert that arrive mid-session -- C validates those too, since handle_accept gates only on EXITED/FINISHED before calling cms->accept. Covered by TestValidateEvlogInfo and TestEvlogBoundsApplyOnEveryPath."
+   "go_source": "internal/protocol/validate.go (ValidateInfoBounds)",
+   "notes": "The string limits match upstream 5e3b8b04a and are inclusive (255 user/group, 1023 host, 4095 path); a longer string refuses the message. A runuid or rungid outside 0 <= id < 4294967295, and lines or columns outside 1..INT_MAX, are left out of the record as C leaves them out, so an I/O session is recorded as 24x80; submituid/submitgid are left unchecked. Additionally, where C is bounded only by the message size, an info list is limited to 1024 entries and a key to 255 bytes, and a message over either is refused. Applied to Accept, Reject and Alert in every session state."
   },
   {
    "id": "RELAY-001",
@@ -1808,10 +1808,10 @@
   },
   {
    "id": "RELAY-040",
-   "status": "MATCH",
-   "severity": "none",
-   "go_source": "internal/relay/session.go:256-373,281-289",
-   "notes": ""
+   "status": "INTENTIONAL",
+   "severity": "informational",
+   "go_source": "internal/relay/pool.go (maxDeliveries); internal/relay/session.go (run)",
+   "notes": "A finished session is relayed at once, and several concurrently, while fewer than eight deliveries are under way; beyond that its journal waits its turn. C starts a connection for every one. The bound keeps an outage or a backlog from opening a goroutine and a connection per session (TestOutageHoldsNoMoreThanThePoolOfGoroutines)."
   },
   {
    "id": "RELAY-041",
@@ -1825,28 +1825,28 @@
    "status": "INTENTIONAL",
    "severity": "low",
    "go_source": "internal/relay/session.go (flushFile retirement switch, deadLetter)",
-   "notes": "A journal is removed only after it parsed to its end and the upstream's final commit_point arrived (I/O), or the upstream took the whole of it and closed without an error (event-only, which C never acknowledges; over TLS the close must carry close_notify, and on Linux the upstream's TCP stack must have acknowledged everything sent and not ended its side before the last record was written). One that can never get there -- an I/O session with no ExitMessage, or any journal holding a damaged record (a length over the limit, content that does not parse, no message type, or an end inside it) -- has the records before the damage sent once and is renamed to *.incomplete, so the bytes survive for an operator and nothing replays them forever; C retries such a journal on every start. The journal of an unfinished session on which a write or fsync failed here is renamed to *.failed at once: it is neither resumed nor replayed, since what it holds may not be on disk. Guarded by TestIOSessionWithoutExitIsParkedNotRemoved, TestFlushParksTornJournalWithItsWholeRecords, TestEventOnlyJournalIsKeptWhenTheCloseIsNotClean and TestAwaitCloseWaitsForTheRecordsToBeAcknowledged. The wait for that close is relay.response_timeout plus 100ms for each record sent, extended while the upstream goes on acknowledging data, and a journal sent without being confirmed is logged at WARN with the number of times it has been sent."
+   "notes": "A journal is removed only after it parsed to its end and the upstream's final commit_point arrived (I/O), or the upstream took the whole of it and closed without an error (event-only, which C never acknowledges; over TLS the close must carry close_notify, and on Linux the upstream's TCP stack must have acknowledged everything sent and not ended its side before the last record was written). One that can never get there -- an I/O session with no ExitMessage, or any journal holding a damaged record (a length over the limit, content that does not parse, no message type, or an end inside it) -- has the records before the damage sent once and is renamed to *.incomplete, so the bytes survive for an operator and nothing replays them forever; C retries such a journal on every start. An I/O session with no ExitMessage (which C's relay leaves in relay_dir/incoming and never forwards) is renamed only after the upstream has confirmed what was sent: the relay holds the last I/O record until no new commit point has arrived for 1.1 times ACK_FREQUENCY (a server of this project commits only as it stores a record that long after the previous commit), waits for a commit point covering it, then half-closes and requires the same clean close as an event-only session; otherwise the journal is kept and sent again from the start, as a new session upstream (TestUnfinishedSessionIsStoredWholeBeforeItsJournalIsSetAside, TestUnfinishedSessionIsKeptUntilTheUpstreamConfirmsIt). The journal of an unfinished session on which a write or fsync failed here is renamed to *.failed at once: it is neither resumed nor replayed, since what it holds may not be on disk. Guarded by TestIOSessionWithoutExitIsParkedNotRemoved, TestFlushParksTornJournalWithItsWholeRecords, TestEventOnlyJournalIsKeptWhenTheCloseIsNotClean and TestAwaitCloseWaitsForTheRecordsToBeAcknowledged. The wait for that close is relay.response_timeout plus 100ms for each record sent, extended while the upstream goes on acknowledging data, and a journal sent without being confirmed is logged at WARN with the number of times it has been sent. A session whose client disconnects without an ExitMessage is not left to the next start: its journal waits for a RestartMessage for five times relay.max_reconnect_interval (at least a minute) and the running daemon then delivers it under these rules. Every parking is logged at WARN, and waiting and parked journals are counted in the metrics and in GET /api/v1/relay (TestAbandonedSessionIsDeliveredAfterGracePeriod, TestStartupCountsTheJournalsInTheCache)."
   },
   {
    "id": "RELAY-043",
    "status": "DIVERGENT",
    "severity": "low",
-   "go_source": "internal/relay/session.go:319-372",
-   "notes": "Failures C strands until the next daemon start are retried here, which is more delivery — but see RELAY-044: those in-process retries carry no backoff, so 'strictly better' is only true for…"
+   "go_source": "internal/relay/pool.go (try); internal/relay/delivery.go (attempt)",
+   "notes": "Failures C strands until the next daemon start are retried here, for journals found by startup recovery as well as new ones, each after the backoff of RELAY-044, which is more delivery."
   },
   {
    "id": "RELAY-044",
    "status": "MATCH",
    "severity": "none",
-   "go_source": "internal/relay/session.go run",
+   "go_source": "internal/relay/pool.go (try); internal/relay/delivery.go (backoff)",
    "notes": ""
   },
   {
    "id": "RELAY-045",
    "status": "DIVERGENT",
    "severity": "low",
-   "go_source": "internal/relay/session.go:724-780,256-373",
-   "notes": "Higher upstream concurrency after an outage than C would produce, capped at 5 for the recovery path; C's stall-until-some-other-event failure mode is absent."
+   "go_source": "internal/relay/pool.go (maxDeliveries)",
+   "notes": "Higher upstream concurrency after an outage than C would produce, capped at eight across completed sessions, abandoned ones and startup recovery; C's stall-until-some-other-event failure mode is absent."
   },
   {
    "id": "RELAY-046",
@@ -1873,7 +1873,7 @@
    "id": "RELAY-049",
    "status": "INTENTIONAL",
    "severity": "informational",
-   "go_source": "internal/relay/session.go (ErrUpstreamRejected, deadLetter, FlushOrphanedFile)",
+   "go_source": "internal/relay/session.go (ErrUpstreamRejected, deadLetter); internal/relay/delivery.go (deliver, attemptRecovered)",
    "notes": "This requirement documents a C behavior rather than a contract: a journal the upstream answers with an error stays in outgoing/ and is retried on every subsequent start, forever, with no poison-message or dead-letter handling. Deliberately NOT reproduced. An error or abort ServerMessage is a definitive refusal -- the upstream parsed the session and said no -- and is distinguished from a failure to be reached: the journal is renamed to *.rejected, which matches neither orphan-recovery glob, and the retry loop ends. That includes a refusal of an event-only session, read while waiting for the upstream to close. Transient failures still retry forever, which is the store-and-forward behavior operators expect. The one error that is not a refusal is 'server shutting down', which this project's server sends to an unfinished exchange at shutdown (C sends nothing); the journal is kept and retried. Guarded by TestRejectedOrphanIsParkedNotRetried and TestRefusedEventOnlyJournalIsParkedAsRejected."
   },
   {

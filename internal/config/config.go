@@ -153,6 +153,12 @@ type ServerConfig struct {
 	// by default would reject every existing client at the handshake.
 	// Conformance: docs/logsrvd-reference/ TLS-015, CONF-035.
 	TLSCheckPeer bool `yaml:"tls_check_peer"`
+	// TLSCheckSubmitHost refuses an accept whose submithost is not a DNS name
+	// or IP address of the client's verified certificate. It needs
+	// TLSCheckPeer. C has no equivalent. Default false: sudo sends the short
+	// host name unless sudoers sets fqdn, and behind a relay the certificate
+	// is the relay's, so it belongs on the server that sudo clients connect to.
+	TLSCheckSubmitHost bool `yaml:"tls_check_submithost"`
 	// TLSCACertFile is the CA bundle used to verify client certificates when
 	// TLSCheckPeer is set, and the pool the relay uses to verify an upstream.
 	// Empty means the system trust store, matching C's fallback to
@@ -181,8 +187,9 @@ type ServerConfig struct {
 	IdleTimeout   time.Duration `yaml:"idle_timeout"`
 	// ServerTimeout bounds writes to the client and the TLS handshake, mirroring
 	// C's [server] timeout (default 30s). It is NOT an idle read deadline — see
-	// IdleTimeout, which is a different knob with the opposite default. 0 or
-	// negative disables it, matching C's "A value of 0 will disable the timeout".
+	// IdleTimeout, which is a different knob with the opposite default. 0
+	// disables it, matching C's "A value of 0 will disable the timeout";
+	// Validate refuses a negative value.
 	ServerTimeout             time.Duration `yaml:"server_timeout"`
 	MaxConnections            int           `yaml:"max_connections"`              // 0 disables the cap
 	ServerOperationalLogLevel string        `yaml:"server_operational_log_level"` // e.g., "debug", "info", "warn", "error"
@@ -264,6 +271,11 @@ type APIConfig struct {
 	AuthTokenFile string `yaml:"auth_token_file"` // path to file containing the token (preferred)
 	TLSCertFile   string `yaml:"tls_cert_file"`
 	TLSKeyFile    string `yaml:"tls_key_file"`
+	// ExposeSensitiveFields adds to session responses what they leave out by
+	// default: the server's paths (session_dir, cache_file) and the
+	// environment variables in info. Every token holder sees them, for every
+	// host. The log_id is not among them.
+	ExposeSensitiveFields bool `yaml:"expose_sensitive_fields"`
 }
 
 // LocalStorageConfig holds settings for local storage mode.
@@ -274,18 +286,21 @@ type LocalStorageConfig struct {
 	// IologMode is C's single [iolog] iolog_mode knob (default 0600). Both the
 	// file mode and the directory mode are DERIVED from it by DeriveIologModes
 	// rather than configured independently -- see that function for the rule.
+	//
+	// The three mode fields are not decoded from YAML directly: see modeKeys.
 	// Conformance: docs/logsrvd-reference/ CONF-055.
-	IologMode uint32 `yaml:"iolog_mode"`
+	IologMode uint32 `yaml:"-"`
 	// DirPermissions and FilePermissions are pre-CONF-055 overrides, retained
 	// because the strict decoder (see unmarshalConfig) turns a removed key into a
 	// startup failure for every config that still sets one. Zero means "unset,
 	// derive from IologMode"; a non-zero value wins for that dimension alone and
 	// logs a deprecation warning. Read the effective values through
 	// EffectiveDirMode/EffectiveFileMode, never these fields directly.
-	DirPermissions  uint32 `yaml:"dir_permissions"`  // deprecated; overrides the derived directory mode
-	FilePermissions uint32 `yaml:"file_permissions"` // deprecated; overrides the derived file mode
-	Compress        bool   `yaml:"compress"`         // Enable gzip compression for I/O log files
-	PasswordFilter  bool   `yaml:"password_filter"`  // Enable regex-based password filtering
+	DirPermissions  uint32 `yaml:"-"` // deprecated; overrides the derived directory mode
+	FilePermissions uint32 `yaml:"-"` // deprecated; overrides the derived file mode
+	modeKeys        `yaml:",inline"`
+	Compress        bool `yaml:"compress"`        // Enable gzip compression for I/O log files
+	PasswordFilter  bool `yaml:"password_filter"` // Enable regex-based password filtering
 	// PassPromptRegex replaces the built-in password-prompt pattern set when
 	// non-empty -- it does not add to it, matching C, where the first
 	// passprompt_regex line discards the default and later lines append
@@ -501,6 +516,10 @@ func unmarshalConfig(data []byte, config *Config) error {
 		}
 	}
 
+	if err := config.LocalStorage.parseModeKeys(); err != nil {
+		return err
+	}
+
 	if err := applyListenerChoice(data, config); err != nil {
 		return err
 	}
@@ -620,18 +639,9 @@ func applyZeroValueDefaults(cfg *Config) {
 		cfg.Relay.MaxReconnectInterval = 1 * time.Minute
 	}
 
-	// YAML 1.2 (gopkg.in/yaml.v3) treats 0750 as decimal 750, not octal.
-	// Auto-correct values where all digits are 0-7, which strongly indicates
-	// the user intended octal (e.g., decimal 750 → octal 0750 = 488).
-	//
-	// iolog_mode needs no zero-value default above: 0 derives to file 0600 and
+	// iolog_mode needs no zero-value default: 0 derives to file 0600 and
 	// directory 0700 because DeriveIologModes forces owner read+write on, which
-	// is exactly the documented default. A yaml-zeroed iolog_mode is therefore
-	// indistinguishable from an omitted one, by construction rather than by luck.
-	cfg.LocalStorage.IologMode = reinterpretDecimalAsOctal(cfg.LocalStorage.IologMode, "iolog_mode")
-	cfg.LocalStorage.DirPermissions = reinterpretDecimalAsOctal(cfg.LocalStorage.DirPermissions, "dir_permissions")
-	cfg.LocalStorage.FilePermissions = reinterpretDecimalAsOctal(cfg.LocalStorage.FilePermissions, "file_permissions")
-
+	// is exactly the documented default.
 	if cfg.LocalStorage.DirPermissions != 0 {
 		slog.Warn("local_storage.dir_permissions is deprecated; set local_storage.iolog_mode instead and let the directory mode be derived from it",
 			"dir_permissions", fmt.Sprintf("0%o", cfg.LocalStorage.DirPermissions))
@@ -649,6 +659,13 @@ func Validate(cfg *Config) error {
 	if cfg.Server.Mode != "local" && cfg.Server.Mode != "relay" {
 		return fmt.Errorf("invalid server mode: %s (must be 'local' or 'relay')", cfg.Server.Mode)
 	}
+	// Checked here, whether or not -log-level overrides it, so that startup
+	// refuses whatever a reload would refuse. Empty means the default.
+	if level := cfg.Server.ServerOperationalLogLevel; level != "" {
+		if _, err := ParseLogLevel(level); err != nil {
+			return fmt.Errorf("server.server_operational_log_level: %w", err)
+		}
+	}
 	if cfg.Server.ListenAddress == "" && cfg.Server.ListenAddressTLS == "" {
 		return fmt.Errorf("at least one listen address must be configured")
 	}
@@ -663,6 +680,10 @@ func Validate(cfg *Config) error {
 	// Conformance: docs/logsrvd-reference/ TLS-015.
 	if cfg.Server.TLSCheckPeer && cfg.Server.ListenAddressTLS == "" {
 		return fmt.Errorf("server.tls_check_peer requires a TLS listener; set listen_address_tls")
+	}
+	if cfg.Server.TLSCheckSubmitHost && !cfg.Server.TLSCheckPeer {
+		return fmt.Errorf("server.tls_check_submithost requires tls_check_peer: " +
+			"without a verified client certificate every command would be refused")
 	}
 	// The plaintext listener asks for no certificate at all, so next to
 	// tls_check_peer it is a way round it. From the network that is refused; on
@@ -737,10 +758,13 @@ func Validate(cfg *Config) error {
 				"a relative one resolves against the daemon's working directory",
 				cfg.LocalStorage.LogDirectory)
 		}
-		if err := ValidatePermissions(&cfg.LocalStorage); err != nil {
+		if err := ValidatePassPromptRegex(cfg.LocalStorage.PassPromptRegex); err != nil {
 			return err
 		}
-		if err := ValidatePassPromptRegex(cfg.LocalStorage.PassPromptRegex); err != nil {
+	}
+	// The modes also apply to the event logfile, which relay mode writes too.
+	if cfg.Server.Mode == "local" || cfg.EventLog.LogType == "logfile" {
+		if err := ValidatePermissions(&cfg.LocalStorage); err != nil {
 			return err
 		}
 	}
@@ -766,6 +790,12 @@ func Validate(cfg *Config) error {
 				"listen_address", cfg.API.ListenAddress)
 		}
 	}
+	for _, check := range []func(*Config) error{validateListenAddresses, validatePaths, validateDurations} {
+		if err := check(cfg); err != nil {
+			return err
+		}
+	}
+	warnExposure(cfg)
 	return nil
 }
 
@@ -811,11 +841,16 @@ func validateAuthTokenFile(path string) error {
 }
 
 // ValidatePermissions rejects permission combinations that would expose sudo
-// session transcripts to unprivileged users. Returns an error rather than a
+// session transcripts to unprivileged users, or let anyone but the server's own
+// user change them. Returns an error rather than a
 // warning — misconfigured permissions are a security incident waiting to
 // happen and should block startup.
 // It validates the EFFECTIVE modes, so it covers a value that arrived via
 // iolog_mode as well as one set through the deprecated overrides.
+//
+// Refusing group write is stricter than C, which honors it. A member of the
+// group could otherwise rewrite a transcript or, through the directory, remove
+// and replace one. Conformance: docs/logsrvd-reference/ CONF-055.
 func ValidatePermissions(cfg *LocalStorageConfig) error {
 	dirMode, fileMode := cfg.EffectiveDirMode(), cfg.EffectiveFileMode()
 	// World-writable (o+w, 0002) on any session artefact lets another local
@@ -830,6 +865,19 @@ func ValidatePermissions(cfg *LocalStorageConfig) error {
 	// (which may contain sensitive command output) to any local user.
 	if fileMode&0004 != 0 {
 		return fmt.Errorf("effective file mode 0%o is world-readable; sudo transcripts may contain secrets — refusing to start", fileMode)
+	}
+	// Group write (g+w, 0020) does the same for every member of the group.
+	if fileMode&0020 != 0 {
+		return fmt.Errorf("effective file mode 0%o is group-writable, so group members could rewrite transcripts; refusing to start", fileMode)
+	}
+	if dirMode&0020 != 0 {
+		return fmt.Errorf("effective directory mode 0%o is group-writable, so group members could remove or replace transcripts; refusing to start", dirMode)
+	}
+	// Only reachable through the deprecated overrides. Root ignores these bits,
+	// so it is not refused outright.
+	if fileMode&0200 == 0 || dirMode&0200 == 0 {
+		slog.Warn("effective I/O log modes lack owner write: unless it runs as root the server cannot write or reopen its own logs",
+			"file_mode", fmt.Sprintf("0%o", fileMode), "dir_mode", fmt.Sprintf("0%o", dirMode))
 	}
 	// Directories without owner-exec are not traversable; this catches the
 	// classic `dir_permissions: 644` mistake (auto-octalled from decimal),
@@ -859,40 +907,6 @@ func ValidatePassPromptRegex(patterns []string) error {
 		}
 	}
 	return nil
-}
-
-// reinterpretDecimalAsOctal detects values where YAML 1.2 parsed an intended
-// octal literal (e.g., 0750) as decimal 750 and converts it to the correct
-// octal value (0o750 = 488). Only converts when every decimal digit is 0-7,
-// which is a strong signal the user intended octal notation. Values already
-// within 0-0o777 (0-511) are returned unchanged.
-//
-// ValidatePermissions runs after this conversion, so any resulting value that
-// would be unsafe (world-writable, world-readable file, dir without owner-exec)
-// still blocks startup with a clear error.
-func reinterpretDecimalAsOctal(val uint32, fieldName string) uint32 {
-	if val <= 0o777 {
-		return val // Already a valid permission value
-	}
-	// Check if all decimal digits are 0-7 (i.e., looks like an octal literal)
-	tmp := val
-	var octalVal uint32
-	multiplier := uint32(1)
-	for tmp > 0 {
-		digit := tmp % 10
-		if digit > 7 {
-			// Contains 8 or 9 — not an octal literal, just a bad value
-			slog.Warn("permission value exceeds 0777 and contains non-octal digits; use quoted octal (e.g., \"0750\")",
-				"field", fieldName, "value", val)
-			return val
-		}
-		octalVal += digit * multiplier
-		multiplier *= 8
-		tmp /= 10
-	}
-	slog.Warn("auto-corrected YAML 1.2 decimal to octal; quote the value in config to silence this warning",
-		"field", fieldName, "decimal", val, "octal", fmt.Sprintf("0o%o", octalVal))
-	return octalVal
 }
 
 // ParseLogLevel converts a string log level to slog.Level with validation.

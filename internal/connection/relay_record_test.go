@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -188,6 +189,11 @@ func cacheEntries(t *testing.T, dir string) []string {
 	return names
 }
 
+// journalFiles drops from names the records of who sent each journal.
+func journalFiles(names []string) []string {
+	return slices.DeleteFunc(names, func(name string) bool { return strings.HasSuffix(name, ".peer.jsonl") })
+}
+
 // waitForEmptyCache waits for the delivered journal to be retired, which
 // happens after the upstream has closed and nothing signals.
 func waitForEmptyCache(t *testing.T, dir string) {
@@ -280,7 +286,7 @@ func TestRelayedRejectIsStoredByALocalUpstream(t *testing.T) {
 // journalled returns the messages of the only journal in dir.
 func journalled(t *testing.T, dir string) []*pb.ClientMessage {
 	t.Helper()
-	names := cacheEntries(t, dir)
+	names := journalFiles(cacheEntries(t, dir))
 	if len(names) != 1 || filepath.Ext(names[0]) != ".log" {
 		t.Fatalf("cache directory holds %v, want one journal", names)
 	}
@@ -373,7 +379,7 @@ func TestRelayRequireUpstreamRefusesRecordsButStillDeliversThem(t *testing.T) {
 			lh.expectClosed(t)
 			// Delivery renames the journal while it tries; only the count is
 			// stable until the upstream is there.
-			if names := cacheEntries(t, cache); len(names) != 1 {
+			if names := journalFiles(cacheEntries(t, cache)); len(names) != 1 {
 				t.Errorf("cache directory holds %v, want one journal", names)
 			}
 

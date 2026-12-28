@@ -349,6 +349,7 @@ func TestOrphanStaysQueuedWhenUpstreamClosesBeforeCommit(t *testing.T) {
 // session.
 func TestTornIOJournalIsParkedIncomplete(t *testing.T) {
 	addr := startAckServer(t, func(proc protocol.Processor) {
+		var elapsed time.Duration
 		for {
 			msg, err := proc.ReadClientMessage()
 			if err != nil {
@@ -356,6 +357,9 @@ func TestTornIOJournalIsParkedIncomplete(t *testing.T) {
 			}
 			if msg.GetAcceptMsg() != nil {
 				_ = proc.WriteServerMessage(&pb.ServerMessage{Type: &pb.ServerMessage_LogId{LogId: "id"}})
+			}
+			if err := ackIO(proc, msg, &elapsed); err != nil {
+				return
 			}
 		}
 	})

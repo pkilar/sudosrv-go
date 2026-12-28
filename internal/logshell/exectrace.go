@@ -10,8 +10,11 @@ import (
 	"os/exec"
 	"runtime"
 	"strconv"
+	"strings"
 	"syscall"
 	"time"
+
+	"golang.org/x/sys/unix"
 )
 
 // Exec tracing: one record per execve inside the recorded session's process
@@ -21,15 +24,21 @@ import (
 // the shell executed. The cheap alternative is a shell hook (bash's DEBUG trap,
 // zsh's preexec) reporting each command as typed, but that only sees what is
 // typed at a prompt, misses everything a script runs, and any user can switch it
-// off with `trap - DEBUG`. Tracing execve catches every command in the tree --
-// from scripts, from subshells, from inside vim -- and cannot be disabled from
-// inside the session. It is also shell-agnostic, so dash and fish are covered
-// for free.
+// off with `trap - DEBUG`. Tracing execve catches commands from scripts, from
+// subshells and from inside vim, and is shell-agnostic, so dash and fish are
+// covered for free.
 //
-// WHAT IT COSTS, stated plainly because operators will hit all three:
+// IT IS BEST-EFFORT. The session user can get commands past it: clone with
+// CLONE_UNTRACED, a background job that outlives the shell, a setuid program
+// (see exectrace_setuid.go), or killing logsh. Kernel audit (auditd execve
+// rules) is the control a session cannot switch off.
+//
+// WHAT IT COSTS, stated plainly because operators will hit all of these:
 //
 //   - Every exec stops the process until logsh resumes it. Unmeasurable in an
 //     interactive session; noticeable in a build that spawns 100k processes.
+//   - For a user other than root, shells and newly forked processes are also
+//     stopped at every system call (see exectrace_setuid.go).
 //   - A process can have only ONE tracer, so strace and gdb DO NOT WORK inside a
 //     traced session. For an admin shell that is a real loss.
 //   - Yama ptrace_scope of 2 or 3 blocks it outright. logsh runs unprivileged, so
@@ -66,6 +75,19 @@ type ExecEvent struct {
 	PID  int
 	Exe  string   // resolved binary, from /proc/<pid>/exe
 	Argv []string // from /proc/<pid>/cmdline
+
+	// Unfollowed is set when the tracer released the process before this
+	// exec, and says why. Nothing the program does afterwards is reported.
+	Unfollowed string
+	// Unprivileged is set when a setuid program was executed while traced,
+	// and so ran without its privilege, and says which privilege it lost.
+	Unprivileged string
+	// Failed is set when the tracer released the process for this exec and the
+	// exec failed, so the process is traced again, and says what it was.
+	Failed string
+	// Cut is set when Argv does not hold the whole argument vector, and says
+	// what is missing.
+	Cut string
 }
 
 func ptraceRaw(req, pid int, addr, data uintptr) error {
@@ -176,6 +198,15 @@ func startTraced(cmd *exec.Cmd, onExec func(ExecEvent), hooks ...childStartHooks
 	return tc, nil
 }
 
+// traceOptions are what every tracee is seized with. TRACESYSGOOD marks a
+// system-call stop apart from a real SIGTRAP.
+const traceOptions = uintptr(syscall.PTRACE_O_TRACESYSGOOD |
+	syscall.PTRACE_O_TRACEEXEC |
+	syscall.PTRACE_O_TRACEFORK |
+	syscall.PTRACE_O_TRACEVFORK |
+	syscall.PTRACE_O_TRACECLONE |
+	syscall.PTRACE_O_TRACEEXIT)
+
 // upgradeToSeize converts the initial PTRACE_TRACEME attachment into a SEIZE
 // attachment, which is the only one with usable group-stop semantics.
 //
@@ -202,12 +233,7 @@ func upgradeToSeize(pid int) error {
 		return fmt.Errorf("waiting for the stop before seize: %w", err)
 	}
 
-	opts := uintptr(syscall.PTRACE_O_TRACEEXEC |
-		syscall.PTRACE_O_TRACEFORK |
-		syscall.PTRACE_O_TRACEVFORK |
-		syscall.PTRACE_O_TRACECLONE |
-		syscall.PTRACE_O_TRACEEXIT)
-	if err := ptraceRaw(ptraceSeize, pid, 0, opts); err != nil {
+	if err := ptraceRaw(ptraceSeize, pid, 0, traceOptions); err != nil {
 		// The usual cause is Yama ptrace_scope >= 2, which logsh cannot work
 		// around because it runs unprivileged.
 		return fmt.Errorf("PTRACE_SEIZE failed (kernel.yama.ptrace_scope may be 2 or 3): %w", err)
@@ -222,11 +248,100 @@ func upgradeToSeize(pid int) error {
 func traceLoop(top int, onExec func(ExecEvent), beforeExit ...func()) Outcome {
 	tracked := map[int]bool{top: true}
 	var outcome Outcome
+	// A privileged tracer does not cost a setuid program anything, so it has
+	// no reason to stop at system calls.
+	release := os.Geteuid() != 0
+	// free holds the processes resumed to their next event rather than their
+	// next system call. A process not listed is stopped at system calls.
+	free := map[int]bool{}
+	resume := func(pid int, sig uintptr) {
+		request := syscall.PTRACE_SYSCALL
+		if !release || free[pid] {
+			request = syscall.PTRACE_CONT
+		}
+		_ = ptraceRaw(request, pid, 0, sig)
+	}
+
+	// released holds the processes let go of for a privileged exec, by process
+	// id, until it is known what became of it; retaken the threads that have
+	// been seized again and still wait for a SIGCONT.
+	released := map[int]*releasedExec{}
+	retaken := map[int]bool{}
+	// report records what became of a release, attaching again after a failed
+	// exec.
+	report := func(r *releasedExec, result execResult) execResult {
+		if result == execFailed {
+			// Read before seizing, which changes it.
+			stopped := r.held && strings.HasPrefix(procStatus(r.tid, "State"), "T")
+			if err := ptraceRaw(ptraceSeize, r.tid, 0, traceOptions); err != nil {
+				result = execUnknown
+				Alertf(syslogWarning, "command log: the exec of a %s program by process %d failed and it cannot be traced again: %v",
+					r.privilege, r.pid, err)
+			} else {
+				tracked[r.tid] = true
+				delete(free, r.tid)
+				if stopped {
+					retaken[r.tid] = true // continued once its stop is seen
+				} else {
+					_ = ptraceRaw(ptraceInterrupt, r.tid, 0, 0)
+				}
+				Alertf(syslogWarning, "command log: the exec of a %s program (%s) by process %d failed; tracing resumed",
+					r.privilege, r.ev.Exe, r.pid)
+				onExec(r.event(result, r.pid == top))
+				return result
+			}
+		}
+		r.resume()
+		onExec(r.event(result, r.pid == top))
+		return result
+	}
+	// abandon reports what is still unsettled when the tracer stops, and
+	// leaves nothing stopped on its account.
+	abandon := func() {
+		for tid := range retaken {
+			_ = unix.Kill(tid, syscall.SIGCONT)
+		}
+		for pid, r := range released {
+			delete(released, pid)
+			onExec(r.abandoned(pid == top))
+		}
+	}
 
 	for {
+		for pid, r := range released {
+			result := r.result()
+			if result == execPending {
+				continue
+			}
+			delete(released, pid)
+			if report(r, result) != execFailed && pid == top {
+				// The session's own process is no longer traced, so there is
+				// nothing left to drive this loop.
+				abandon()
+				detachTracees(tracked, top)
+				return waitReleased(top, beforeExit...)
+			}
+		}
+
+		// A released process is not reported by wait, so it is polled. While
+		// the session's own process is one, waiting for any child could reap it
+		// before beforeExit has run, so each tracee is waited for by name.
 		var ws syscall.WaitStatus
-		pid, err := syscall.Wait4(-1, &ws, waitAll, nil)
-		if err == syscall.EINTR {
+		var pid int
+		var err error
+		switch {
+		case released[top] != nil:
+			pid, err = waitListed(tracked, &ws)
+		case len(released) > 0:
+			pid, err = syscall.Wait4(-1, &ws, waitAll|syscall.WNOHANG, nil)
+		default:
+			pid, err = syscall.Wait4(-1, &ws, waitAll, nil)
+		}
+		if errors.Is(err, syscall.EINTR) {
+			continue
+		}
+		if pid == 0 && err == nil {
+			time.Sleep(releasePollInterval)
 			continue
 		}
 		if err != nil || pid <= 0 {
@@ -236,6 +351,8 @@ func traceLoop(top int, onExec func(ExecEvent), beforeExit ...func()) Outcome {
 
 		if ws.Exited() || ws.Signaled() {
 			delete(tracked, pid)
+			delete(free, pid)
+			delete(retaken, pid)
 			if pid == top {
 				outcome = outcomeFromStatus(ws)
 				break
@@ -250,53 +367,209 @@ func traceLoop(top int, onExec func(ExecEvent), beforeExit ...func()) Outcome {
 		sig := ws.StopSignal()
 		switch event := int(ws) >> 16; event {
 		case ptraceEventExec:
-			onExec(readExecEvent(pid))
-			_ = ptraceRaw(syscall.PTRACE_CONT, pid, 0, 0)
+			ev := readExecEvent(pid)
+			if release && free[pid] {
+				// Too late to release this one.
+				ev.Unprivileged = privilegeOf("/proc/" + strconv.Itoa(pid) + "/exe")
+			}
+			free[pid] = !isLauncher(ev.Exe)
+			onExec(ev)
+			resume(pid, 0)
 
 		case ptraceEventFork, ptraceEventVfork, ptraceEventClone:
 			// Track the new tracee immediately, even if the shell exits before
 			// its initial stop has been consumed by this loop.
 			if child, err := syscall.PtraceGetEventMsg(pid); err == nil {
 				tracked[int(child)] = true
+				// A thread runs the same program as its creator. A new
+				// process is stopped at system calls until it execs.
+				if event == ptraceEventClone && free[pid] && processID(pid) == processID(int(child)) {
+					free[int(child)] = true
+				} else {
+					delete(free, int(child))
+				}
 			}
-			_ = ptraceRaw(syscall.PTRACE_CONT, pid, 0, 0)
+			resume(pid, 0)
 
 		case ptraceEventVforkDone:
-			_ = ptraceRaw(syscall.PTRACE_CONT, pid, 0, 0)
+			resume(pid, 0)
 
 		case ptraceEventExit:
+			// While the session's process is released, the first thread of it
+			// ends when another one execs, and the process does not.
+			if pid == top && released[top] != nil {
+				// Its pid is about to belong to the released thread.
+				resume(pid, 0)
+				delete(tracked, pid)
+				continue
+			}
 			if pid == top {
 				for _, fn := range beforeExit {
 					fn()
 				}
 			}
-			_ = ptraceRaw(syscall.PTRACE_CONT, pid, 0, 0)
+			resume(pid, 0)
 
 		case ptraceEventStop:
 			// Either a group-stop or a newly attached tracee reporting in.
 			// A group-stop must be LEFT stopped -- resuming it here is what
 			// silently breaks ^Z inside a recorded session.
-			if isStopSignal(sig) {
+			if retaken[pid] {
+				// Stopped by the tracer, not by the session.
+				delete(retaken, pid)
+				_ = unix.Kill(pid, syscall.SIGCONT)
+				resume(pid, 0)
+			} else if isStopSignal(sig) {
 				if err := ptraceRaw(ptraceListen, pid, 0, 0); err != nil {
-					_ = ptraceRaw(syscall.PTRACE_CONT, pid, 0, 0)
+					resume(pid, 0)
 				}
 			} else {
-				_ = ptraceRaw(syscall.PTRACE_CONT, pid, 0, 0)
+				resume(pid, 0)
 			}
 
 		default:
+			if sig == syscall.SIGTRAP|0x80 {
+				r, err := releaseSetuidExec(pid, top)
+				if errors.Is(err, syscall.EIO) || errors.Is(err, syscall.EINVAL) {
+					// The kernel cannot say which system call this is.
+					release = false
+					Alertf(syslogWarning, "command log: this kernel cannot stop before a setuid program, "+
+						"which will run without its privilege: %v", err)
+				}
+				if r != nil {
+					delete(tracked, pid)
+					delete(free, pid)
+					released[r.pid] = r
+					continue
+				}
+				resume(pid, 0)
+				continue
+			}
 			// Signal-delivery-stop: pass the signal through, or the traced
 			// session would swallow every SIGINT the user sends.
 			inject := uintptr(sig)
 			if sig == syscall.SIGTRAP {
 				inject = 0
 			}
-			_ = ptraceRaw(syscall.PTRACE_CONT, pid, 0, inject)
+			resume(pid, inject)
 		}
 	}
 
+	abandon()
 	detachTracees(tracked, top)
 	return outcome
+}
+
+// waitListed is wait4 without blocking over the named tracees only. It returns
+// 0 when none of them has anything to report.
+func waitListed(tracked map[int]bool, ws *syscall.WaitStatus) (int, error) {
+	for tid := range tracked {
+		pid, err := syscall.Wait4(tid, ws, waitAll|syscall.WNOHANG, nil)
+		switch {
+		case pid > 0:
+			return pid, nil
+		case errors.Is(err, syscall.ECHILD):
+			delete(tracked, tid) // gone
+		}
+	}
+	return 0, nil
+}
+
+// waitReleased waits for the session's process once it is no longer traced,
+// running beforeExit while it is still an unreaped zombie as traceLoop does.
+func waitReleased(pid int, beforeExit ...func()) Outcome {
+	for deadline := time.Now().Add(detachDeadline); releaseThreads(pid) && time.Now().Before(deadline); {
+		time.Sleep(detachPollInterval)
+	}
+	var info unix.Siginfo
+	for {
+		err := unix.Waitid(unix.P_PID, pid, &info, unix.WEXITED|unix.WNOWAIT, nil)
+		if !errors.Is(err, syscall.EINTR) {
+			if err == nil {
+				for _, fn := range beforeExit {
+					fn()
+				}
+			}
+			break
+		}
+	}
+	var ws syscall.WaitStatus
+	for {
+		_, err := syscall.Wait4(pid, &ws, 0, nil)
+		if err == nil {
+			return outcomeFromStatus(ws)
+		}
+		if !errors.Is(err, syscall.EINTR) {
+			return Outcome{ExitCode: 1}
+		}
+	}
+}
+
+// releaseThreads lets go of the threads of process pid that are still traced and
+// have stopped, and reports whether any traced one is left.
+//
+// An exec ends the other threads of a process and waits for each that is still
+// traced: one stopped on its way out, or dead and not collected. detachTracees
+// leaves such behind. It skips the process's first thread, and does not know a
+// thread created since the last stop was read.
+func releaseThreads(pid int) (left bool) {
+	tasks, err := os.ReadDir("/proc/" + strconv.Itoa(pid) + "/task")
+	if err != nil {
+		return false
+	}
+	for _, task := range tasks {
+		tid, err := strconv.Atoi(task.Name())
+		if err != nil {
+			continue
+		}
+		if tracer := procStatus(tid, "TracerPid"); tracer == "" || tracer == "0" {
+			continue // gone, or not traced
+		}
+		// Waiting for the first thread could collect the process itself, which
+		// is for waitReleased to do. So only its stops are taken here.
+		if tid == pid {
+			if strings.HasPrefix(procStatus(tid, "State"), "Z") {
+				continue
+			}
+			var info unix.Siginfo
+			err := unix.Waitid(unix.P_PID, pid, &info, unix.WSTOPPED|unix.WNOHANG|unix.WNOWAIT, nil)
+			if err != nil || info.Signo == 0 {
+				left = true
+				_ = ptraceRaw(ptraceInterrupt, tid, 0, 0)
+				continue
+			}
+		}
+		left = true
+		var ws syscall.WaitStatus
+		switch got, err := syscall.Wait4(tid, &ws, waitAll|syscall.WNOHANG, nil); {
+		case err == nil && got == tid && ws.Stopped():
+			_ = ptraceRaw(syscall.PTRACE_DETACH, tid, 0, detachSignal(ws))
+		case err == nil && got == 0:
+			// Still running, as after an exec that failed: stop it.
+			_ = ptraceRaw(ptraceInterrupt, tid, 0, 0)
+		}
+	}
+	return left
+}
+
+// procStatus is one field of /proc/<tid>/status, or "" when it cannot be read.
+func procStatus(tid int, field string) string {
+	raw, err := os.ReadFile("/proc/" + strconv.Itoa(tid) + "/status")
+	if err != nil {
+		return ""
+	}
+	_, rest, _ := strings.Cut(string(raw), "\n"+field+":")
+	value, _, _ := strings.Cut(rest, "\n")
+	return strings.TrimSpace(value)
+}
+
+// processID is the id of the process thread tid belongs to, or tid itself when
+// that cannot be read.
+func processID(tid int) int {
+	if pid, err := strconv.Atoi(procStatus(tid, "Tgid")); err == nil {
+		return pid
+	}
+	return tid
 }
 
 // detachDeadline bounds how long the tracer spends releasing tracees after the

@@ -206,11 +206,7 @@ func syslogMessages(t *testing.T, line string, breakable bool) []string {
 	t.Cleanup(func() { _ = conn.Close() })
 
 	s := newSyslogSink(syslog.LOG_AUTHPRIV, DefaultSyslogMaxLen)
-	w, err := syslog.Dial("unixgram", path, syslog.LOG_AUTHPRIV|syslog.LOG_INFO, "sudo")
-	if err != nil {
-		t.Fatalf("Dial: %v", err)
-	}
-	s.writers[int(syslog.LOG_INFO)] = w
+	s.addrs = []syslogAddr{{network: "unixgram", path: path}}
 	t.Cleanup(func() { _ = s.close() })
 
 	// The reader runs alongside: a datagram socket queues only a few.
@@ -232,8 +228,13 @@ func syslogMessages(t *testing.T, line string, breakable bool) []string {
 	if err := conn.SetReadDeadline(time.Now().Add(10 * time.Second)); err != nil {
 		t.Fatalf("SetReadDeadline: %v", err)
 	}
-	s.write(int(syslog.LOG_INFO), "alice", line, time.Time{}, breakable)
-	s.write(int(syslog.LOG_INFO), "alice", end, time.Time{}, true)
+	const timeout = 10 * time.Second
+	if err := s.write(int(syslog.LOG_INFO), "alice", line, time.Time{}, breakable, timeout); err != nil {
+		t.Logf("write: %v", err) // a record too large for one datagram says so
+	}
+	if err := s.write(int(syslog.LOG_INFO), "alice", end, time.Time{}, true, timeout); err != nil {
+		t.Fatalf("write: %v", err)
+	}
 	return <-messages
 }
 
@@ -276,8 +277,9 @@ func TestLongAndHostileArgumentsStayOneLogfileRecord(t *testing.T) {
 
 type recordingSink struct{ breakable []bool }
 
-func (s *recordingSink) write(_ int, _, _ string, _ time.Time, breakable bool) {
+func (s *recordingSink) write(_ int, _, _ string, _ time.Time, breakable bool, _ time.Duration) error {
 	s.breakable = append(s.breakable, breakable)
+	return nil
 }
 
 func (s *recordingSink) close() error { return nil }
@@ -286,7 +288,7 @@ func TestOnlySudoFormatLinesMayBeSplit(t *testing.T) {
 	for format, want := range map[string]bool{FormatSudo: true, FormatJSON: false} {
 		rec := &recordingSink{}
 		l := &Logger{}
-		l.sink.Store(&activeSink{sink: rec, format: format, priority: map[EventType]int{Accept: 1}})
+		l.replace(&activeSink{sink: rec, format: format, priority: map[EventType]int{Accept: 1}})
 		l.Log(&Event{Type: Accept, Command: "/bin/true"})
 		if !slices.Equal(rec.breakable, []bool{want}) {
 			t.Errorf("%s format: breakable = %v, want [%t]", format, rec.breakable, want)
@@ -304,8 +306,7 @@ func TestSyslogSplitsAJSONRecordItCannotSendWhole(t *testing.T) {
 		message = strings.TrimPrefix(message, "   alice : ")
 		rejoined.WriteString(strings.TrimPrefix(message, "(command continued) "))
 	}
-	// The one space lost at a break, if any, is not part of the value.
-	if strings.Count(rejoined.String(), "v") < 600_000 {
-		t.Fatalf("record lost: %d message(s), %d of 600000 value bytes", len(got), strings.Count(rejoined.String(), "v"))
+	if rejoined.String() != line {
+		t.Fatalf("record altered: %d message(s) join up to %d bytes, want %d", len(got), rejoined.Len(), len(line))
 	}
 }

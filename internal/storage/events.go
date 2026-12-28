@@ -7,7 +7,6 @@ package storage
 
 import (
 	"bytes"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -16,7 +15,6 @@ import (
 	"sync"
 	"time"
 
-	"sudosrv/internal/eventlog"
 	"sudosrv/internal/protocol"
 	pb "sudosrv/pkg/sudosrv_proto"
 )
@@ -80,11 +78,10 @@ type eventSidecar struct {
 func (e *eventSidecar) append(kind string, record map[string]any) error {
 	record["type"] = kind
 	record["received_at"] = time.Now().UTC().Format(time.RFC3339Nano)
-	line, err := json.Marshal(eventlog.EscapeInvalidUTF8Map(record))
+	line, err := encodeEventLine(record)
 	if err != nil {
 		return fmt.Errorf("failed to encode %s event: %w", kind, err)
 	}
-	line = append(line, '\n')
 
 	e.mu.Lock()
 	defer e.mu.Unlock()

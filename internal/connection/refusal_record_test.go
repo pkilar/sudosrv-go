@@ -69,7 +69,7 @@ func acceptWith(expectIobufs bool, replace map[string]string) *pb.ClientMessage 
 		"runuser": "root", "command": "/bin/sh",
 	}
 	maps.Copy(values, replace)
-	accept.InfoMsgs = nil
+	accept.InfoMsgs = []*pb.InfoMessage{listInfo("runargv", "sh")}
 	for k, v := range values {
 		if v != "" {
 			accept.InfoMsgs = append(accept.InfoMsgs,
@@ -295,12 +295,11 @@ func TestRefusalRecordCarriesTheArguments(t *testing.T) {
 
 	msg := acceptFrom("alice", false)
 	accept := msg.GetAcceptMsg()
-	accept.InfoMsgs = append(accept.InfoMsgs, &pb.InfoMessage{
-		Key: "runargv",
-		Value: &pb.InfoMessage_Strlistval{Strlistval: &pb.InfoMessage_StringList{
-			Strings: []string{"sh", "-c", "rm -rf /var/log/audit/" + string([]byte{0xff})},
-		}},
-	})
+	for _, info := range accept.InfoMsgs {
+		if info.GetKey() == "runargv" {
+			info.Value = listInfo("runargv", "sh", "-c", "rm -rf /var/log/audit/"+string([]byte{0xff})).Value
+		}
+	}
 	lh.send(t, msg)
 	if lh.reply(t).GetError() == "" {
 		t.Fatal("no error reply")
@@ -378,10 +377,9 @@ func TestRefusedSubCommandNamesItsSession(t *testing.T) {
 	for name, sub := range map[string]struct {
 		replace map[string]string
 		cause   string
-		accepts int
 	}{
-		"store fails":      {map[string]string{"command": "/bin/id"}, "disk on fire", 1},
-		"field over bound": {map[string]string{"command": "/bin/id", "runuser": strings.Repeat("r", protocol.LoginNameMax+1)}, "runuser is 256 bytes", 0},
+		"store fails":      {map[string]string{"command": "/bin/id"}, "disk on fire"},
+		"field over bound": {map[string]string{"command": "/bin/id", "runuser": strings.Repeat("r", protocol.LoginNameMax+1)}, "runuser is 256 bytes"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			records := eventRecordsToFile(t)
@@ -397,8 +395,7 @@ func TestRefusedSubCommandNamesItsSession(t *testing.T) {
 			}
 			lh.expectReturned(t)
 
-			// A sub-command is logged as accepted before it is stored, so
-			// that record is there too unless the message itself was refused.
+			// A sub-command that was not stored is not logged as accepted.
 			var alerts []map[string]any
 			subAccepts := 0
 			for _, record := range records() {
@@ -409,8 +406,8 @@ func TestRefusedSubCommandNamesItsSession(t *testing.T) {
 					subAccepts++
 				}
 			}
-			if subAccepts != sub.accepts {
-				t.Errorf("sub-command accept records = %d, want %d", subAccepts, sub.accepts)
+			if subAccepts != 0 {
+				t.Errorf("sub-command accept records = %d, want none", subAccepts)
 			}
 			if len(alerts) != 1 {
 				t.Fatalf("alerts = %v, want one", alerts)

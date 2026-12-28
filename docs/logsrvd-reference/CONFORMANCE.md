@@ -9,19 +9,19 @@
 | Subsystem | Reqs | MATCH | INTENTIONAL | PARTIAL | DIVERGENT | ABSENT | NA |
 |---|--:|--:|--:|--:|--:|--:|--:|
 | [Daemon Architecture & Connection Lifecycle](01-architecture.md) | 45 | 14 | 2 | 16 | 5 | 6 | 2 |
-| [Wire Protocol & Message State Machine](02-protocol.md) | 54 | 27 | 1 | 17 | 6 | 1 | 2 |
-| [Configuration Surface & Defaults](03-configuration.md) | 69 | 18 | 15 | 10 | 8 | 13 | 5 |
-| [Local I/O Log Storage Format](04-local-storage.md) | 51 | 27 | 1 | 12 | 9 | 2 | 0 |
-| [Relay Mode & Store-and-Forward](05-relay.md) | 54 | 25 | 9 | 8 | 6 | 1 | 5 |
+| [Wire Protocol & Message State Machine](02-protocol.md) | 54 | 25 | 4 | 16 | 6 | 1 | 2 |
+| [Configuration Surface & Defaults](03-configuration.md) | 69 | 16 | 17 | 10 | 8 | 13 | 5 |
+| [Local I/O Log Storage Format](04-local-storage.md) | 51 | 24 | 5 | 12 | 8 | 2 | 0 |
+| [Relay Mode & Store-and-Forward](05-relay.md) | 54 | 24 | 10 | 8 | 6 | 1 | 5 |
 | [TLS, Authentication & Security Posture](06-tls-and-security.md) | 41 | 12 | 2 | 15 | 3 | 8 | 1 |
 | [Producer-Side Recording & Timing](07-producer.md) | 8 | 7 | 0 | 0 | 1 | 0 | 0 |
-| **Total** | **322** | **130** | **30** | **78** | **38** | **31** | **15** |
+| **Total** | **322** | **122** | **40** | **77** | **37** | **31** | **15** |
 
-Severity of the 177 requirements that are not `MATCH`/`NA`:
+Severity of the 185 requirements that are not `MATCH`/`NA`:
 
 | breaking | high | medium | low | informational |
 |--:|--:|--:|--:|--:|
-| 0 | 0 | 0 | 142 | 35 |
+| 0 | 0 | 0 | 147 | 38 |
 
 ## Priority findings
 
@@ -102,7 +102,7 @@ Spec: [`02-protocol.md`](02-protocol.md)
 | `PROTO-011` | ClientHello is optional, valid only in `INITIAL`, and does… | PARTIAL | low | `internal/connection/handler.go:359-364; internal/storage/se…` | Unreachable from any shipped client; the relay-replay half is the loop scored under PROTO-042. |
 | `PROTO-012` | Six connection states; a new connection starts in `INITIAL` | PARTIAL | informational | `internal/connection/handler.go:351-401` | none — implementation-structure note, not a wire contract. |
 | `PROTO-013` | AcceptMessage is rejected in `EXITED` and `FINISHED`, allow… | MATCH | none | `internal/connection/handler.go (dispatchMessage)` | — |
-| `PROTO-014` | AcceptMessage requires `submit_time` and at least one `Info… | PARTIAL | low | `internal/connection/handler.go:717-728; internal/storage/se…` | A hand-built or replayed Accept missing one of the four keys is refused with "Internal Server Error" instead of being stored; sudo and sudo_sendlog on live logs are unaffected. |
+| `PROTO-014` | AcceptMessage requires `submit_time` and at least one `Info… | PARTIAL | low | `internal/connection/handler.go:717-728; internal/storage/se…` | A hand-built or replayed Accept missing one of the four keys is refused with "Internal Server Error" instead of being stored; sudo and sudo_sendlog on live logs are unaffected. An AcceptMes… |
 | `PROTO-015` | Only the first Accept sets `log_io` and moves `INITIAL` → `… | MATCH | none | `internal/relay/session.go` | — |
 | `PROTO-016` | A `log_id` is sent after the first Accept with `expect_iobu… | PARTIAL | low | `internal/storage/session.go:918-921,1337; internal/connecti…` | Extra log_id messages a strict protocol validator would flag; the shipped client ignores them (handle_log_id stores only the first). |
 | `PROTO-017` | Local-mode `log_id` is base64(16-byte UUID ‖ iolog path rel… | MATCH | none | `internal/storage/session.go:315-340,350-351` | — |
@@ -140,9 +140,9 @@ Spec: [`02-protocol.md`](02-protocol.md)
 | `PROTO-049` | EOF from the client closes the connection; it is only "expe… | PARTIAL | low | `internal/connection/handler.go:238-249,184-186` | At the default info level a session truncated mid-command is indistinguishable from a clean one in the server log — only the generic "Connection closed" line appears. |
 | `PROTO-050` | Writes carry the server timeout; reads have none | MATCH | none | `internal/connection/handler.go:231-236,304-348; internal/co…` | — |
 | `PROTO-051` | On shutdown, I/O-logging connections get one last commit po… | ABSENT | low | `internal/server/server.go:278-340; internal/connection/hand…` | An active I/O session is dropped with no last commit point and shutdown takes the full 30s. For a real sudo client the end result is the same either way — C's commit point is immediately fo… |
-| `PROTO-052` | `InfoMessage` values may be int64, string, string list, or… | PARTIAL | low | `internal/protocol/infomsg.go:19-39; internal/storage/sessio…` | An InfoMessage carrying an int64 list vanishes from log.json where C would record it; forward-compatibility gap only, plus a Debug-level skip where C warns "protocol error: NULL value found… |
-| `PROTO-053` | `TimeSpec.tv_sec` is int64 and `tv_nsec` is int32 | MATCH | none | `pkg/sudosrv_proto/sudo_logsrv.proto:42-45; internal/storage…` | — |
-| `PROTO-054` | `AcceptMessage`, `RejectMessage` and `AlertMessage` info va… | MATCH | none | `internal/connection/handler.go:468,956-990` | — |
+| `PROTO-052` | `InfoMessage` values may be int64, string, string list, or… | INTENTIONAL | low | `internal/protocol/validate.go (ValidateInfoBounds); interna…` | Stricter than C on the info list of an Accept, Reject or Alert. The server refuses the whole message, in both modes, with nothing stored or journalled, when a key is sent twice, contains a… |
+| `PROTO-053` | `TimeSpec.tv_sec` is int64 and `tv_nsec` is int32 | INTENTIONAL | low | `internal/protocol/validate.go (checkEventTime, validTimeSpe…` | The field types match. Unlike C, which checks no range on submit_time or alert_time, both must be normalised and non-negative like every other TimeSpec; a message that fails is refused. |
+| `PROTO-054` | `AcceptMessage`, `RejectMessage` and `AlertMessage` info va… | INTENTIONAL | low | `internal/protocol/validate.go (ValidateInfoBounds)` | The string limits match upstream 5e3b8b04a and are inclusive (255 user/group, 1023 host, 4095 path); a longer string refuses the message. A runuid or rungid outside 0 <= id < 4294967295, an… |
 
 ### Configuration Surface & Defaults
 
@@ -173,7 +173,7 @@ Spec: [`03-configuration.md`](03-configuration.md)
 | `CONF-021` | `pid_file` is written only at daemonize time | ABSENT | low | `cmd/sudosrv/main.go:54-100 (no pid-file code path anywhere…` | Tooling expecting /run/sudo/sudo_logsrvd.pid finds nothing. |
 | `CONF-022` | `[server] listen_address` syntax | DIVERGENT | low | `internal/config/config.go:44-45; internal/server/server.go:…` | A named host that resolves to both A and AAAA yields a single listener; a client reaching the server over the other family gets ECONNREFUSED. Every C-style address string fails loudly at st… |
 | `CONF-023` | Default `listen_address` depends on TLS certificate availab… | DIVERGENT | low | `internal/config/config.go:151 (ListenAddress default '127.0…` | Default is loopback plaintext, used only when a file sets neither listen_address nor listen_address_tls, so a TLS-only file opens no plaintext port. A minimal config accepts only local clie… |
-| `CONF-024` | Wildcard `*` is accepted for `listen_address` but rejected… | DIVERGENT | low | `internal/server/server.go:78,104; internal/config/config.go…` | Both failures are visible; neither is silent data loss. |
+| `CONF-024` | Wildcard `*` is accepted for `listen_address` but rejected… | DIVERGENT | low | `internal/config/safety.go (validateListenAddresses); intern…` | A "*" host in a listen address is not accepted: the configuration is refused when loaded, by -validate too, with a message to leave the host empty, which listens on all interfaces. A "*" up… |
 | `CONF-025` | `[server] timeout` | MATCH | none | `internal/config/config.go, packaging/config/sudosrv.yaml…` | — |
 | `CONF-026` | `[server] tcp_keepalive` | PARTIAL | low | `internal/server/server.go:78,104,209 (net.Listen/tls.Listen…` | None at C's defaults; probes are more aggressive than a typical system default. Missing option, not a divergence. |
 | `CONF-027` | `[server] pid_file` | ABSENT | low | `internal/config/config.go:42-58 (no pid_file field)` | No pid file is written; the systemd units make it unnecessary. |
@@ -184,7 +184,7 @@ Spec: [`03-configuration.md`](03-configuration.md)
 | `CONF-032` | `[server] tls_dhparams` | NA | none | `internal/server/server.go:100-103` | Go's crypto/tls implements no finite-field Diffie-Hellman (DHE) suites — key exchange is ECDHE, or RSA under TLS 1.2 — and exposes no API to supply DH parameters. A tls_dhparams setting cou… |
 | `CONF-033` | `[server] tls_ciphers_v12` and `tls_ciphers_v13` | INTENTIONAL | low | `internal/config/config.go (CipherSuites), internal/server/t…` | tls_ciphers_v12 selects TLS 1.2 suites by IANA name, not as an OpenSSL cipher string -- nothing in Go can parse 'HIGH:!aNULL', so a config written for C fails to load rather than being gues… |
 | `CONF-034` | `[server] tls_verify` | ABSENT | low | `internal/server/server.go:90-94 (tls.LoadX509KeyPair only)` | Diagnostics only, and it cuts both ways: a broken chain surfaces at every client handshake instead of once at startup, while a self-signed server certificate needs no opt-out here. |
-| `CONF-035` | `[server] tls_checkpeer` | INTENTIONAL | informational | `internal/config/config.go TLSCheckPeer` | Stricter than C: tls_check_peer with a plaintext listener off loopback is refused, and one on loopback is warned about, since it admits clients with no certificate. |
+| `CONF-035` | `[server] tls_checkpeer` | INTENTIONAL | informational | `internal/config/config.go TLSCheckPeer` | Stricter than C: tls_check_peer with a plaintext listener off loopback is refused, and one on loopback is warned about, since it admits clients with no certificate. Extension with no C equi… |
 | `CONF-036` | `[server] tls_checkhost` | ABSENT | low | `internal/server/server.go:100-103` | None at C's defaults; subsumed by CONF-035. |
 | `CONF-037` | `(tls)` is rejected when OpenSSL support is not compiled in | NA | none | `internal/server/server.go:85-108` | crypto/tls is unconditionally part of the Go standard library; there is no build variant without it, so the 'TLS not supported' rejection path and the conditional tls_* key table have no an… |
 | `CONF-038` | `[relay] relay_host` selects relay mode | MATCH | none | `internal/config/config.go` | — |
@@ -204,13 +204,13 @@ Spec: [`03-configuration.md`](03-configuration.md)
 | `CONF-052` | `[iolog] iolog_flush` | MATCH | none | `internal/storage/session.go:1180-1210` | — |
 | `CONF-053` | `[iolog] iolog_user` | ABSENT | low | `internal/storage/session.go:277-291,1032-1100` | Ownership must be arranged externally by choosing the unit's User=. No practical read failure. |
 | `CONF-054` | `[iolog] iolog_group` always wins over `iolog_user`'s prima… | ABSENT | low | `internal/storage/session.go:277-291` | Same practical outcome as C's default when the daemon owns the tree. |
-| `CONF-055` | `[iolog] iolog_mode` and the derived directory mode | MATCH | none | `internal/config/config.go (DeriveIologModes, EffectiveFileM…` | — |
+| `CONF-055` | `[iolog] iolog_mode` and the derived directory mode | INTENTIONAL | low | `internal/config/config.go (DeriveIologModes, ValidatePermis…` | Parsing (octal, leading 0 optional, at most 0777) and derivation match C; 0o is also accepted. Stricter than C: a mode that leaves session files or directories group-writable is refused at… |
 | `CONF-056` | `[iolog] log_passwords` | MATCH | none | `internal/config/config.go:174; internal/storage/session.go:…` | — |
 | `CONF-057` | `[iolog] passprompt_regex` | INTENTIONAL | informational | `internal/config/config.go (ValidatePassPromptRegex), intern…` | Configurable now, with C's semantics: the first configured pattern replaces the default set rather than adding to it, patterns over 1024 bytes are rejected, and any compile failure aborts t… |
 | `CONF-058` | `[eventlog] log_type` | DIVERGENT | informational | `internal/eventlog/, internal/connection/handler.go (emitEve…` | Sub-command accepts and rejects and alerts inside a session are logged, with the session's TSID and, for I/O sessions, C's @offset. The exit of a resumed session is identified from the stor… |
 | `CONF-059` | `[eventlog] log_format` | INTENTIONAL | low | `internal/eventlog/eventlog.go (SudoLine, JSONLine)` | log_format accepts sudo (the default, matching C's field order and octal control-character escaping, with COMMAND rendered as new_logline does: path, then argv[1:], quoted and blank-escaped… |
 | `CONF-060` | `[eventlog] log_exit` | MATCH | none | `internal/eventlog/eventlog.go (Logger.Log logExit gate); in…` | — |
-| `CONF-061` | `[syslog] maxlen` | MATCH | none | `internal/eventlog/sink.go (splitSyslogLine); internal/confi…` | — |
+| `CONF-061` | `[syslog] maxlen` | INTENTIONAL | informational | `internal/eventlog/sink.go (splitSyslogLine); internal/confi…` | Lines are broken at the last space that fits and messages after a record's first carry C's "(command continued)" marker. Deliberately different in two details: no character and no escape se… |
 | `CONF-062` | `[syslog] facility` and `[syslog] server_facility` | INTENTIONAL | informational | `internal/eventlog/sink.go (facilities table); internal/conf…` | facility is implemented with C's table and case-sensitive matching, defaulting to authpriv. Deliberately absent: server_facility, the separate facility for the daemon's OWN warnings. Those… |
 | `CONF-063` | `[syslog] accept_priority`, `reject_priority`, `alert_prior… | MATCH | none | `internal/eventlog/sink.go (priorities table, -1 for none);…` | — |
 | `CONF-064` | `[logfile] path` | INTENTIONAL | informational | `internal/config/config.go (LogFileConfig); internal/eventlo…` | logfile.path is implemented, opened O_WRONLY\|O_APPEND\|O_CREAT\|O_NOFOLLOW as C does and flock'd per write. Deliberately different for time_format: this takes a Go reference-time layout ra… |
@@ -238,7 +238,7 @@ Spec: [`04-local-storage.md`](04-local-storage.md)
 | `IOLOG-010` | The `seq` file is a 7-byte, zero-padded, uppercase base-36… | PARTIAL | low | `internal/storage/session.go:753-874` | Downgraded: C's OWN default iolog_dir is _PATH_SUDO_IO_LOGDIR with no escapes (logsrvd_conf.c:1696), so at C's default the seq file sits in exactly the place Go puts it - the divergence onl… |
 | `IOLOG-011` | The `seq` file is serialised with a blocking POSIX record l… | DIVERGENT | low | `internal/storage/session.go:776` | A concurrently running sudo_logsrvd or sudoers plugin on the same iolog_dir is not excluded, so both can read the same counter value. Requires the same mixed-implementation shared tree as I… |
 | `IOLOG-012` | `%{seq}` expands to a three-level `XX/XX/XX` hierarchy | MATCH | none | `internal/storage/session.go:833-841` | — |
-| `IOLOG-013` | A sequence number is allocated at most once per session, la… | DIVERGENT | informational | `internal/storage/session.go:624` | Downgraded to informational: the shipped default iolog_file is '%{seq}' (config.go:170), so the normal path uses the value it allocates. For a %{seq}-free template the only artifact is a 's… |
+| `IOLOG-013` | A sequence number is allocated at most once per session, la… | INTENTIONAL | informational | `internal/storage/session.go:624` | A number is drawn only for a template that holds %{seq}. Unlike C, a session whose numbered directory already exists draws the next number instead of sharing it. |
 | `IOLOG-014` | Directory creation: parents plus final component, with owne… | PARTIAL | low | `internal/storage/session.go:354,414,762` | On a C-to-Go migration onto an existing tree, directories keep whatever mode/owner they had. If those are tighter than the daemon needs, later opens fail with EACCES where C would have sile… |
 | `IOLOG-015` | File and directory modes are derived from `iolog_mode` | DIVERGENT | low | `internal/config/config.go:108-109,168-174,228-245,355-370` | Default transcripts are group-readable (0640/0750) where C ships 0600/0700. Practically narrow because both run as root:root, so the delta is 'members of group root can read' - but it is a… |
 | `IOLOG-016` | Every created file and directory is chowned to `iolog_user`… | ABSENT | low | `internal/storage/session.go:1035,1052,1059,1090,766` | none in the default configuration - a root daemon produces root-owned files either way. This is correctly scored as a missing option (a deployment that wants the tree owned by a non-daemon… |
@@ -266,15 +266,15 @@ Spec: [`04-local-storage.md`](04-local-storage.md)
 | `IOLOG-038` | `iolog_flush` controls per-write flushing; commit points al… | MATCH | none | `internal/storage/session.go:1189-1204,1215` | — |
 | `IOLOG-039` | The password filter applies only to `ttyin`/`ttyout` | MATCH | none | `internal/storage/session.go (writeIoEntry)` | — |
 | `IOLOG-040` | Masking semantics: prompt on ttyout arms it, ttyin is starr… | DIVERGENT | low | `internal/storage/filter.go:85-149` | Downgraded from medium. Both divergences push the same way - more masking than C, never less - so no secret leaks. After a spurious match (`grep password /etc/*.conf`) the next typed line i… |
-| `IOLOG-041` | Default passprompt regex, and the filter's state is process… | MATCH | none | `internal/storage/filter.go` | — |
+| `IOLOG-041` | Default passprompt regex, and the filter's state is process… | INTENTIONAL | informational | `internal/storage/filter.go, internal/storage/filter_prime.go` | Per-session filter state (PasswordFilter is constructed per session in session.go and owns isFiltering plus the rolling tail). Upstream converged on this model in bcecbce99, which moved is_… |
 | `IOLOG-042` | `log_id` is base64 of the 16-byte UUID concatenated with th… | PARTIAL | low | `internal/storage/session.go:315-340,350-351,1366-1380` | No amplification: an empty-path log_id resolves to log_directory itself, which then fails the uuid check; a NUL-bearing path fails the os.Stat. Only sendlog or a hand-rolled client reaches… |
-| `IOLOG-043` | Restart verifies the decoded UUID against the session's `uu… | PARTIAL | low | `internal/storage/session.go:1551-1558` | none beyond IOLOG-020's mixed-tree case. The security-relevant half (a caller cannot resume a directory whose UUID it does not already hold) is intact. |
+| `IOLOG-043` | Restart verifies the decoded UUID against the session's `uu… | PARTIAL | low | `internal/storage/session.go:1551-1558` | none beyond IOLOG-020's mixed-tree case. The security-relevant half (a caller cannot resume a directory whose UUID it does not already hold) is intact. Beyond C, the client's address and ve… |
 | `IOLOG-044` | A completed log cannot be restarted | MATCH | none | `internal/storage/session.go:1561-1567` | — |
-| `IOLOG-045` | Uncompressed resume seeks; it does not truncate; the resume… | MATCH | none | `internal/storage/session.go (computeResumeOffsetsAt, openFo…` | — |
+| `IOLOG-045` | Uncompressed resume seeks; it does not truncate; the resume… | INTENTIONAL | low | `internal/storage/session.go (computeResumeOffsetsAt, openFo…` | Seeks to an exact record boundary as C does, and every iolog_seekto-equivalent failure refuses the restart and leaves the stored files untouched. Deviates from C, which never truncates: bef… |
 | `IOLOG-046` | Compressed logs are resumed by rewriting prefixes through a… | INTENTIONAL | low | `internal/storage/session.go:1569-1572` | A sendlog- or relay-originated RestartMessage against a compressed tree gets 'Internal Server Error' and a dropped connection. Unreachable from the production client. |
 | `IOLOG-047` | Restart does not rewrite `log`/`log.json`, but does finaliz… | MATCH | none | `internal/storage/session.go:2067` | — |
 | `IOLOG-048` | An aborted session leaves its files in place, writable and… | MATCH | none | `internal/storage/session.go:1720-1765; internal/connection/…` | — |
-| `IOLOG-049` | Re-used session directories are truncated per-file, not cle… | MATCH | none | `internal/storage/session.go` | — |
+| `IOLOG-049` | Re-used session directories are truncated per-file, not cle… | INTENTIONAL | low | `internal/storage/session.go` | As C for a template with nothing unique. With %{seq}, %{rand} or an XXXXXX suffix the session's directory is created exclusively, and an existing one is skipped rather than truncated into. |
 | `IOLOG-050` | Sub-commands in a session reuse the parent's `iolog_path` a… | PARTIAL | low | `internal/storage/session.go:1317-1362` | The essential property holds - no second session directory, parent's log_id reused, nothing on disk relocated. An auditor must subtract timestamps by hand to place the sub-command in the re… |
 | `IOLOG-051` | Required AcceptMessage info keys, and the defaults applied… | MATCH | none | `internal/connection/handler.go:713-728; internal/storage/se…` | — |
 
@@ -323,16 +323,16 @@ Spec: [`05-relay.md`](05-relay.md)
 | `RELAY-037` | Journal seek must land exactly on the resume point | INTENTIONAL | low | `internal/relay/restart.go:16-92; internal/relay/session.go:…` | Refuses a resume_point that is missing, malformed or past the elapsed time held, and an owned, missing, complete or unparseable journal. One inside the journal need not be a record boundary… |
 | `RELAY-038` | After a restart, journal writes overwrite from the seek pos… | INTENTIONAL | low | `internal/relay/session.go:283-345; internal/relay/restart.g…` | C's garbage-trailing-record wart cannot occur: a torn last record, or a tail of zero bytes (which would read as empty records), is truncated away before anything is appended. An empty or un… |
 | `RELAY-039` | `ExitMessage` finalizes the journal and moves it to `outgoi… | DIVERGENT | low | `internal/relay/session.go:411-430,256-373` | Operator-visible layout, plus a narrow race in which a restart against an already-exited, mid-flush session appends to an inode that retireCacheFile then removes, losing the appended record… |
-| `RELAY-040` | A finished `store_first` session relays immediately, not vi… | MATCH | none | `internal/relay/session.go:256-373,281-289` | — |
+| `RELAY-040` | A finished `store_first` session relays immediately, not vi… | INTENTIONAL | informational | `internal/relay/pool.go (maxDeliveries); internal/relay/sess…` | A finished session is relayed at once, and several concurrently, while fewer than eight deliveries are under way; beyond that its journal waits its turn. C starts a connection for every one… |
 | `RELAY-041` | Journal replay reads the journal as if it were a client soc… | PARTIAL | low | `internal/relay/session.go:901-956,1094-1120` | A cache file poisoned with an out-of-state record (see RELAY-030) is forwarded to the upstream and rejected there rather than being caught locally, converting a local parse failure into a p… |
 | `RELAY-042` | A successful replay unlinks the journal and pumps the queue | INTENTIONAL | low | `internal/relay/session.go (flushFile retirement switch, dea…` | A journal is removed only after it parsed to its end and the upstream's final commit_point arrived (I/O), or the upstream took the whole of it and closed without an error (event-only, which… |
-| `RELAY-043` | Journals are re-queued only from the `CONNECTING` state | DIVERGENT | low | `internal/relay/session.go:319-372` | Failures C strands until the next daemon start are retried here, which is more delivery — but see RELAY-044: those in-process retries carry no backoff, so 'strictly better' is only true for… |
-| `RELAY-044` | Retry uses a fixed interval, with no backoff, jitter or att… | MATCH | none | `internal/relay/session.go run` | — |
-| `RELAY-045` | The outgoing queue drains one journal at a time | DIVERGENT | low | `internal/relay/session.go:724-780,256-373` | Higher upstream concurrency after an outage than C would produce, capped at 5 for the recovery path; C's stall-until-some-other-event failure mode is absent. |
+| `RELAY-043` | Journals are re-queued only from the `CONNECTING` state | DIVERGENT | low | `internal/relay/pool.go (try); internal/relay/delivery.go (a…` | Failures C strands until the next daemon start are retried here, for journals found by startup recovery as well as new ones, each after the backoff of RELAY-044, which is more delivery. |
+| `RELAY-044` | Retry uses a fixed interval, with no backoff, jitter or att… | MATCH | none | `internal/relay/pool.go (try); internal/relay/delivery.go (b…` | — |
+| `RELAY-045` | The outgoing queue drains one journal at a time | DIVERGENT | low | `internal/relay/pool.go (maxDeliveries)` | Higher upstream concurrency after an outage than C would produce, capped at eight across completed sessions, abandoned ones and startup recovery; C's stall-until-some-other-event failure mo… |
 | `RELAY-046` | The queue is skipped entirely when no relay host is configu… | MATCH | none | `internal/server/server.go:136-143,174-182; internal/config/…` | — |
 | `RELAY-047` | Startup recovery scans only `outgoing/`, only UUID-named en… | DIVERGENT | low | `internal/relay/session.go:646-709; internal/server/server.g…` | A stray foo.log would be attempted and fail at parse. The substantive difference favours Go: sessions still open when the daemon died are recovered and their cached prefix delivered, wherea… |
 | `RELAY-048` | Startup fails if the outgoing directory cannot be opened | MATCH | none | `internal/relay/session.go:649-671; internal/server/server.g…` | — |
-| `RELAY-049` | An upstream that permanently rejects a journal causes indef… | INTENTIONAL | informational | `internal/relay/session.go (ErrUpstreamRejected, deadLetter,…` | This requirement documents a C behavior rather than a contract: a journal the upstream answers with an error stays in outgoing/ and is retried on every subsequent start, forever, with no po… |
+| `RELAY-049` | An upstream that permanently rejects a journal causes indef… | INTENTIONAL | informational | `internal/relay/session.go (ErrUpstreamRejected, deadLetter)…` | This requirement documents a C behavior rather than a contract: a journal the upstream answers with an error stays in outgoing/ and is retried on every subsequent start, forever, with no po… |
 | `RELAY-050` | Reject-only and alert-only sessions are lost in `store_firs… | INTENTIONAL | informational | `internal/connection/handler.go (forwardRecord), internal/re…` | C's store_first relay journals a reject or pre-session alert and never delivers it. This relay syncs the journal and forwards the record, retiring and parking it like an event-only session.… |
 | `RELAY-051` | Shutdown does not drain relay connections | MATCH | none | `internal/server/server.go:278-340; internal/relay/session.g…` | — |
 | `RELAY-052` | `SIGHUP` does not disturb in-flight relay connections | MATCH | none | `internal/server/server.go:342-384,386-400; internal/connect…` | — |

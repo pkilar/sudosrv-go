@@ -214,6 +214,15 @@ func (s *Server) Start() error {
 				slog.Error("Orphan relay recovery reported errors", "error", err)
 			}
 		})
+		// Deliveries outlive the sessions that queued them. Cancelling the
+		// context drops what is queued; shutdown then waits for the attempts
+		// already running, so that none is still renaming or sending a journal
+		// when the process exits. What was not delivered stays in the cache
+		// directory for the next start.
+		s.waitGroup.Go(func() {
+			<-s.ctx.Done()
+			waitRelayDeliveries()
+		})
 	}
 
 	return nil
@@ -388,12 +397,24 @@ func (s *Server) Wait(shutdownTimeout time.Duration) {
 		break
 	}
 
-	// Cancel context to signal all goroutines to stop
-	s.cancel()
+	s.gracefulShutdown(shutdownTimeout)
+}
 
-	// Stop the management API first so callers see a clean refusal rather than
-	// a stale snapshot of sessions that are about to tear down. http.Server.Shutdown
-	// drains in-flight requests but stops accepting new ones immediately.
+// gracefulShutdown stops the server. The order matters: nothing new is taken
+// on, then what is running is told to stop and waited for, and only then is the
+// event log closed, because a connection records events until it is finished.
+func (s *Server) gracefulShutdown(shutdownTimeout time.Duration) {
+	// Stop accepting. This unblocks the accept loops.
+	for _, l := range s.listeners {
+		if err := l.ln.Close(); err != nil {
+			slog.Error("Failed to close listener", "address", l.addr, "error", err)
+		}
+	}
+
+	// Stop the management API before the sessions, so callers see a clean
+	// refusal rather than a stale snapshot of sessions that are about to tear
+	// down. http.Server.Shutdown drains in-flight requests but stops accepting
+	// new ones immediately.
 	// Give it at most half of the overall shutdown budget so the protocol
 	// listeners and their handlers still get their fair share.
 	if s.apiServer != nil {
@@ -408,20 +429,22 @@ func (s *Server) Wait(shutdownTimeout time.Duration) {
 		cancel()
 	}
 
-	// Close all listeners to unblock acceptLoop
-	for _, l := range s.listeners {
-		if err := l.ln.Close(); err != nil {
-			slog.Error("Failed to close listener", "address", l.addr, "error", err)
-		}
-	}
+	// Tell the connection handlers and the background work to stop, and wait
+	// for them. An event logged while they unwind still reaches its destination.
+	s.cancel()
+	s.waitForGoroutines(shutdownTimeout)
 
-	// Release the event log after the listeners so a session still tearing down
-	// can still record its exit.
-	if err := eventlog.Global.Close(); err != nil {
+	// Last. Whatever outlived the timeout has its later events reported in the
+	// operational log instead.
+	if err := eventlog.Global.Shutdown(); err != nil {
 		slog.Error("Event log close error", "error", err)
 	}
+}
 
-	// Wait for all goroutines to finish, bounded by shutdownTimeout.
+// waitForGoroutines waits for everything under the server's WaitGroup (accept
+// loops, connection handlers, the management API, orphan relay recovery), for
+// shutdownTimeout at most. Zero or less means no limit.
+func (s *Server) waitForGoroutines(shutdownTimeout time.Duration) {
 	done := make(chan struct{})
 	go func() {
 		s.waitGroup.Wait()
@@ -449,34 +472,68 @@ func (s *Server) Wait(shutdownTimeout time.Duration) {
 // configuration in place (logsrvd/logsrvd.c:1879-1890). Everything that can
 // fail is done first, by prepareReload, without touching the running server;
 // only when all of it has succeeded is it put in force.
+//
+// The one thing a rejected reload still does is reopen the event logfile in
+// force: see rejectReload.
 func (s *Server) reload() {
-	newCfg, err := config.LoadConfigRequired(s.configPath)
+	newCfg, plan, err := s.buildReload()
 	if err != nil {
-		slog.Error("Config reload failed: could not load config; keeping previous config",
-			"path", s.configPath, "error", err)
-		return
-	}
-	if err := config.Validate(newCfg); err != nil {
-		slog.Error("Config reload rejected: validation failed; keeping previous config", "path", s.configPath, "error", err)
-		return
-	}
-
-	oldCfg := s.config.Load()
-	if reason := restartRequiredReloadChange(oldCfg, newCfg); reason != "" {
-		slog.Error("Config reload rejected: change requires restart; keeping previous config",
-			"path", s.configPath,
-			"reason", reason)
-		return
-	}
-
-	plan, err := s.prepareReload(newCfg)
-	if err != nil {
-		slog.Error("Config reload rejected; keeping previous config", "path", s.configPath, "error", err)
+		s.rejectReload(err)
 		return
 	}
 	s.commitReload(newCfg, plan)
 
 	slog.Info("Config reload complete", "path", s.configPath)
+}
+
+// buildReload reads the configuration file and builds what it asks for,
+// without touching the running server.
+func (s *Server) buildReload() (*config.Config, *reloadPlan, error) {
+	cfg, err := config.LoadConfigRequired(s.configPath)
+	if err != nil {
+		return nil, nil, fmt.Errorf("could not load config: %w", err)
+	}
+	if err := config.Validate(cfg); err != nil {
+		return nil, nil, fmt.Errorf("validation failed: %w", err)
+	}
+	if reason := restartRequiredReloadChange(s.config.Load(), cfg); reason != "" {
+		return nil, nil, fmt.Errorf("change requires restart: %s", reason)
+	}
+	plan, err := s.prepareReload(cfg)
+	if err != nil {
+		return nil, nil, err
+	}
+	return cfg, plan, nil
+}
+
+// rejectReload keeps the running configuration and says so. SIGHUP is also how
+// logrotate asks for the event logfile to be reopened, and a mistake elsewhere
+// in the configuration must not leave events going to the rotated file, to be
+// lost when that is compressed or removed. So the logfile in force is reopened
+// first.
+func (s *Server) rejectReload(cause error) {
+	cfg := s.config.Load()
+	eventLog := eventlog.SettingsFrom(cfg)
+	if eventLog.Type == eventlog.TypeLogfile {
+		if err := eventlog.Global.Configure(eventLog); err != nil {
+			slog.Error("Config reload: could not reopen the event logfile in force; events still go to the file opened before",
+				"path", eventLog.FilePath, "error", err)
+		}
+	}
+
+	level := cfg.Server.ServerOperationalLogLevel
+	if s.logLevel != nil {
+		level = s.logLevel.Level().String()
+	}
+	slog.Error("Config reload rejected; keeping previous config: its listeners, TLS settings, log level and event log stay in force",
+		"path", s.configPath, "error", cause,
+		"listen_address", cfg.Server.ListenAddress,
+		"listen_address_tls", cfg.Server.ListenAddressTLS,
+		"tls_cacert_file", cfg.Server.TLSCACertFile,
+		"tls_check_peer", cfg.Server.TLSCheckPeer,
+		"log_level", level,
+		"eventlog_type", eventLog.Type,
+		"eventlog_path", eventLog.FilePath)
 }
 
 // reloadPlan is everything a new configuration needs, built but not in force.
@@ -522,20 +579,22 @@ func (s *Server) prepareReload(cfg *config.Config) (*reloadPlan, error) {
 		}
 	}
 
-	eventLog, err := eventlog.Global.Prepare(eventlog.SettingsFrom(cfg))
-	if err != nil {
-		return nil, fmt.Errorf("event log could not be reconfigured: %w", err)
-	}
-	plan.eventLog = eventLog
-
-	// Bound last: a failure here has only the event log left to release.
 	// Conformance: docs/logsrvd-reference/ ARCH-019, CONF-019.
 	listeners, err := s.planListeners(cfg, plan.tlsProvider)
 	if err != nil {
-		eventLog.Discard()
 		return nil, fmt.Errorf("listeners could not be rebuilt: %w", err)
 	}
 	plan.listeners = listeners
+
+	// The event log last: preparing it can create the logfile, so nothing that
+	// can still reject the reload may follow. Binding, above, leaves nothing
+	// behind once released.
+	eventLog, err := eventlog.Global.Prepare(eventlog.SettingsFrom(cfg))
+	if err != nil {
+		listeners.discard()
+		return nil, fmt.Errorf("event log could not be reconfigured: %w", err)
+	}
+	plan.eventLog = eventLog
 
 	return plan, nil
 }
@@ -595,6 +654,41 @@ func restartRequiredReloadChange(oldCfg, newCfg *config.Config) string {
 	}
 }
 
+// waitRelayDeliveries blocks until no relay delivery is running. A variable so
+// that a test can stand in for a delivery that is slow to stop.
+var waitRelayDeliveries = relay.WaitDeliveries
+
+// metricsAttrs is what the periodic metrics line reports. A relay adds the
+// journals in its cache directory by state: all but the waiting ones are parked,
+// and each of those is the only copy of a session its upstream does not hold in
+// full.
+func (s *Server) metricsAttrs() []any {
+	attrs := []any{
+		"uptime", metrics.Global.GetUptime().String(),
+		"total_connections", metrics.Global.GetTotalConnections(),
+		"active_connections", metrics.Global.GetActiveConnections(),
+		"failed_connections", metrics.Global.GetFailedConnections(),
+		"total_sessions", metrics.Global.GetTotalSessions(),
+		"active_sessions", metrics.Global.GetActiveSessions(),
+		"local_sessions", metrics.Global.GetLocalSessions(),
+		"relay_sessions", metrics.Global.GetRelaySessions(),
+		"messages_processed", metrics.Global.GetMessagesProcessed(),
+		"message_errors", metrics.Global.GetMessageErrors(),
+		"connection_panics", metrics.Global.GetConnectionPanics(),
+		"background_panics", metrics.Global.GetBackgroundPanics(),
+	}
+	if s.config.Load().Server.Mode == "relay" {
+		journals := relay.CurrentJournalCounts()
+		attrs = append(attrs,
+			"relay_journals_waiting", journals.Waiting,
+			"relay_journals_rejected", journals.Rejected,
+			"relay_journals_incomplete", journals.Incomplete,
+			"relay_journals_failed", journals.Failed,
+		)
+	}
+	return attrs
+}
+
 // logMetricsPeriodically logs server metrics every 5 minutes for operational
 // visibility. Launched via waitGroup.Go, which owns the Done call.
 func (s *Server) logMetricsPeriodically() {
@@ -607,20 +701,7 @@ func (s *Server) logMetricsPeriodically() {
 			slog.Info("Stopping metrics logging")
 			return
 		case <-ticker.C:
-			slog.Info("Server metrics",
-				"uptime", metrics.Global.GetUptime().String(),
-				"total_connections", metrics.Global.GetTotalConnections(),
-				"active_connections", metrics.Global.GetActiveConnections(),
-				"failed_connections", metrics.Global.GetFailedConnections(),
-				"total_sessions", metrics.Global.GetTotalSessions(),
-				"active_sessions", metrics.Global.GetActiveSessions(),
-				"local_sessions", metrics.Global.GetLocalSessions(),
-				"relay_sessions", metrics.Global.GetRelaySessions(),
-				"messages_processed", metrics.Global.GetMessagesProcessed(),
-				"message_errors", metrics.Global.GetMessageErrors(),
-				"connection_panics", metrics.Global.GetConnectionPanics(),
-				"background_panics", metrics.Global.GetBackgroundPanics(),
-			)
+			slog.Info("Server metrics", s.metricsAttrs()...)
 		}
 	}
 }

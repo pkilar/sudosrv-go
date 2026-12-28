@@ -37,7 +37,7 @@ const (
 func validInfo(extra ...*pb.InfoMessage) []*pb.InfoMessage {
 	return append([]*pb.InfoMessage{
 		strInfo("submituser", "alice"), strInfo("submithost", "web1"),
-		strInfo("runuser", "root"), strInfo("command", "/bin/sh"),
+		strInfo("runuser", "root"), strInfo("command", "/bin/sh"), listInfo("runargv", "/bin/sh"),
 	}, extra...)
 }
 
@@ -104,8 +104,6 @@ func invalidMessages() map[string]validationCase {
 		"accept with empty command":     {nothingOpen, acceptOf(at, true, infoWith("command", strInfo("command", "")))},
 		"accept with numeric command":   {nothingOpen, acceptOf(at, true, infoWith("command", numInfo("command", 1)))},
 		"accept user too long":          {nothingOpen, acceptOf(at, true, infoWith("submituser", strInfo("submituser", long(protocol.LoginNameMax+1))))},
-		"accept negative runuid":        {nothingOpen, acceptOf(at, true, validInfo(numInfo("runuid", -1)))},
-		"accept runuid of no one":       {nothingOpen, acceptOf(at, false, validInfo(numInfo("runuid", math.MaxUint32)))},
 		"accept user of dots":           {nothingOpen, acceptOf(at, true, infoWith("submituser", strInfo("submituser", "..")))},
 		"accept runuser of dots":        {nothingOpen, acceptOf(at, false, infoWith("runuser", strInfo("runuser", "..")))},
 		"accept command ending in dots": {nothingOpen, acceptOf(at, true, infoWith("command", strInfo("command", "/bin/..")))},
@@ -138,6 +136,7 @@ func invalidMessages() map[string]validationCase {
 		"winsize in an event session":   {eventOpen, winsizeOf(&pb.TimeSpec{}, 1, 1)},
 		"suspend in an event session":   {eventOpen, suspendOf(&pb.TimeSpec{}, "STOP")},
 	}
+	maps.Copy(cases, infoRuleCases())
 	return cases
 }
 
@@ -146,7 +145,7 @@ func validMessages() map[string]validationCase {
 	return map[string]validationCase{
 		"accept at every bound": {nothingOpen, acceptOf(&pb.TimeSpec{}, true, []*pb.InfoMessage{
 			strInfo("submituser", long(protocol.LoginNameMax)), strInfo("submithost", long(protocol.HostNameMax)),
-			strInfo("runuser", "root"), strInfo("command", "/"+long(protocol.PathMax-1)),
+			strInfo("runuser", "root"), strInfo("command", "/"+long(protocol.PathMax-1)), listInfo("runargv", "/"+long(protocol.PathMax-1)),
 			numInfo("runuid", 0), numInfo("rungid", math.MaxUint32-1),
 		})},
 		"accept with dots inside names": {nothingOpen, acceptOf(at, true, infoWith("submituser", strInfo("submituser", "..a..")))},
@@ -562,7 +561,7 @@ func TestClientCannotGetAJournalRejectedUpstream(t *testing.T) {
 			if err := relay.RecoverOrphans(t.Context(), &cfg.Relay); err != nil {
 				t.Fatalf("RecoverOrphans: %v", err)
 			}
-			for _, entry := range cacheEntries(t, cache) {
+			for _, entry := range journalFiles(cacheEntries(t, cache)) {
 				if !strings.HasSuffix(entry, relay.IncompleteSuffix) {
 					t.Errorf("journal left as %s, want it delivered as far as it goes", entry)
 				}

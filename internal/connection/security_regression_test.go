@@ -116,7 +116,7 @@ func secInfo(override *pb.InfoMessage) []*pb.InfoMessage {
 		secStr("submituser", "alice"),
 		secStr("submithost", "web01"),
 		secStr("runuser", "root"),
-		secStr("command", "/bin/ls"),
+		secStr("command", "/bin/ls"), {Key: "runargv", Value: &pb.InfoMessage_Strlistval{Strlistval: &pb.InfoMessage_StringList{Strings: []string{"/bin/ls"}}}},
 	}
 	if override == nil {
 		return infos
@@ -311,19 +311,8 @@ func TestEveryInfoBoundAppliesToAcceptRejectAndAlert(t *testing.T) {
 			want: fmt.Sprintf("%s is %d bytes, limit is %d", b.key, b.limit+1, b.limit),
 		})
 	}
-	num := func(key string, v int64) *pb.InfoMessage {
-		return &pb.InfoMessage{Key: key, Value: &pb.InfoMessage_Numval{Numval: v}}
-	}
-	for _, key := range []string{"runuid", "rungid"} {
-		for _, v := range []int64{-1, 4294967295} {
-			bounds = append(bounds, bound{
-				name: fmt.Sprintf("%s=%d", key, v),
-				ok:   num(key, 4294967294),
-				over: num(key, v),
-				want: fmt.Sprintf("%s is %d, must be", key, v),
-			})
-		}
-	}
+	// A run-as ID out of range is not a bound of this kind: the entry is left
+	// out of the record and the message is taken (protocol.TestInfoNumberRanges).
 
 	messages := []struct {
 		name  string

@@ -123,12 +123,12 @@ func TestEveryJSONEventCarriesArgumentAndEnvironmentLists(t *testing.T) {
 	}
 }
 
-// TestAWronglyTypedEntryCannotBlankAnEventField covers a client that repeats a
-// key with another type, which would otherwise erase the command or its
-// arguments from the audit line while the message still passes validation.
+// TestAWronglyTypedEntryCannotBlankAnEventField covers the reading of an info
+// list that was not validated, such as one recalled from a log.json: an entry
+// of another type must not erase the command or its arguments from the audit
+// line. ValidateClientMessage refuses such a list from a client.
 func TestAWronglyTypedEntryCannotBlankAnEventField(t *testing.T) {
-	read := eventLogAs(t, eventlog.FormatSudo)
-	emitAll(t, append(commandInfo(),
+	info := newEventInfo(append(commandInfo(),
 		&pb.InfoMessage{Key: "command", Value: &pb.InfoMessage_Numval{Numval: 1}},
 		listInfo("command", "/bin/true"),
 		&pb.InfoMessage{Key: "runargv", Value: &pb.InfoMessage_Numval{Numval: 1}},
@@ -136,9 +136,7 @@ func TestAWronglyTypedEntryCannotBlankAnEventField(t *testing.T) {
 		strInfo("command", ""),
 	))
 
-	for _, line := range read() {
-		if !strings.Contains(line, " ; COMMAND=/bin/rm -rf ") {
-			t.Errorf("command or arguments lost: %q", line)
-		}
+	if e := info.event(eventlog.Accept); e.Command != "/bin/rm" || len(e.RunArgv) != 3 || e.RunArgv[1] != "-rf" {
+		t.Errorf("command = %q, argv = %q", e.Command, e.RunArgv)
 	}
 }

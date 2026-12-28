@@ -289,8 +289,8 @@ func TestValidate(t *testing.T) {
 			mutate: func(_ *testing.T, c *Config) {
 				c.Server.ListenAddress = ""
 				c.Server.ListenAddressTLS = "127.0.0.1:30344"
-				c.Server.TLSCertFile = "cert"
-				c.Server.TLSKeyFile = "key"
+				c.Server.TLSCertFile = "/etc/sudosrv/server.crt"
+				c.Server.TLSKeyFile = "/etc/sudosrv/server.key"
 			},
 		},
 		{
@@ -379,8 +379,8 @@ func TestValidate(t *testing.T) {
 			mutate: func(_ *testing.T, c *Config) {
 				c.API.ListenAddress = "127.0.0.1:30345"
 				c.API.AuthToken = "secret"
-				c.API.TLSCertFile = "api.crt"
-				c.API.TLSKeyFile = "api.key"
+				c.API.TLSCertFile = "/etc/sudosrv/api.crt"
+				c.API.TLSKeyFile = "/etc/sudosrv/api.key"
 			},
 		},
 		{
@@ -551,34 +551,6 @@ func TestParseLogLevel(t *testing.T) {
 	}
 }
 
-func TestReinterpretDecimalAsOctal(t *testing.T) {
-	t.Parallel()
-	tests := []struct {
-		name string
-		in   uint32
-		want uint32
-	}{
-		{"zero stays zero", 0, 0},
-		{"in-range octal value 0o750", 0o750, 0o750},
-		{"in-range octal value 0o777 (max)", 0o777, 0o777},
-		{"decimal 750 -> octal 0o750", 750, 0o750},
-		{"decimal 640 -> octal 0o640", 640, 0o640},
-		{"decimal 700 -> octal 0o700", 700, 0o700},
-		{"contains digit 8 returns unchanged", 850, 850},
-		{"contains digit 9 returns unchanged", 990, 990},
-	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			t.Parallel()
-			got := reinterpretDecimalAsOctal(tt.in, "test_field")
-			if got != tt.want {
-				t.Errorf("reinterpretDecimalAsOctal(%d) = %d (0o%o), want %d (0o%o)",
-					tt.in, got, got, tt.want, tt.want)
-			}
-		})
-	}
-}
-
 func TestApplyZeroValueDefaults(t *testing.T) {
 	t.Parallel()
 
@@ -674,23 +646,6 @@ func TestApplyZeroValueDefaults(t *testing.T) {
 		applyZeroValueDefaults(cfg)
 		if cfg.Server.MaxConnections != 0 {
 			t.Errorf("MaxConnections=0 must be preserved, got %d", cfg.Server.MaxConnections)
-		}
-	})
-
-	t.Run("decimal permissions get reinterpreted as octal", func(t *testing.T) {
-		t.Parallel()
-		cfg := &Config{
-			LocalStorage: LocalStorageConfig{
-				DirPermissions:  750, // intended as 0o750
-				FilePermissions: 640, // intended as 0o640
-			},
-		}
-		applyZeroValueDefaults(cfg)
-		if cfg.LocalStorage.DirPermissions != 0o750 {
-			t.Errorf("DirPermissions: got 0%o, want 0o750", cfg.LocalStorage.DirPermissions)
-		}
-		if cfg.LocalStorage.FilePermissions != 0o640 {
-			t.Errorf("FilePermissions: got 0%o, want 0o640", cfg.LocalStorage.FilePermissions)
 		}
 	})
 }

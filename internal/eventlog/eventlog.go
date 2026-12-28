@@ -15,10 +15,13 @@
 package eventlog
 
 import (
+	"cmp"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"log/slog"
 	"strings"
-	"sync/atomic"
+	"sync"
 	"time"
 	"unicode/utf8"
 )
@@ -257,7 +260,23 @@ func (e *Event) JSONLine() string {
 // is what log_type: none selects and also the state before Configure runs, so
 // no call site has to nil-check.
 type Logger struct {
-	sink atomic.Pointer[activeSink]
+	// mu orders Log against reconfiguration. Log holds it shared while it
+	// writes; Commit and Close hold it exclusively to replace active, which they
+	// get to do only once every write in flight has returned. The sink taken out
+	// can therefore be closed without losing an event.
+	mu     sync.RWMutex
+	active *activeSink
+
+	writeTimeout time.Duration // zero means sinkWriteTimeout
+}
+
+// replace installs next and returns what it replaces, which no Log is using by
+// the time it is returned.
+func (l *Logger) replace(next *activeSink) (previous *activeSink) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	previous, l.active = l.active, next
+	return previous
 }
 
 // activeSink pairs the destination with the settings that shape what reaches it.
@@ -272,21 +291,44 @@ type activeSink struct {
 // Configure installs a sink; until it does, Log discards.
 var Global = &Logger{}
 
-// Log emits one event. It never blocks on a slow sink for long and never
-// returns an error: an audit stream that fails must not take down the session
-// it is describing, which is also C's posture (a failed event log write warns
-// and the command still runs).
+// Log emits one event. It goes on for as long as the destination takes data,
+// and gives up once it has taken nothing for sinkWriteTimeout. It never returns
+// an error: an audit stream that fails must not take down the session it is
+// describing, which is also C's posture (a failed event log write warns and the
+// command still runs). An event that was not delivered is written to the
+// operational log, record and all, so that the audit line is not lost.
 func (l *Logger) Log(e *Event) {
-	active := l.sink.Load()
-	if active == nil || active.sink == nil {
+	record, err := l.write(e)
+	if err == nil {
 		return
 	}
-	if e.Type == Exit && !active.logExit {
+	if _, ok := errors.AsType[*deliveredError](err); ok {
+		slog.Warn("Event log: an event was not written as intended",
+			"error", err, "event", e.Type, "submituser", e.SubmitUser, "tsid", e.TSID)
 		return
+	}
+	slog.Error("Event log: an event could not be delivered",
+		"error", err, "event", e.Type, "submituser", EscapeInvalidUTF8(e.SubmitUser), "tsid", e.TSID,
+		"event_time", e.Time.Format(time.RFC3339), "record", record)
+}
+
+// write hands e to the installed sink, holding off reconfiguration until the
+// sink is done with it. record is the line handed over, empty if e is not one
+// that is recorded.
+func (l *Logger) write(e *Event) (record string, err error) {
+	l.mu.RLock()
+	defer l.mu.RUnlock()
+
+	active := l.active
+	if active == nil || active.sink == nil {
+		return "", nil
+	}
+	if e.Type == Exit && !active.logExit {
+		return "", nil
 	}
 	pri, ok := active.priority[e.Type]
 	if !ok || pri < 0 {
-		return
+		return "", nil
 	}
 	if e.Time.IsZero() {
 		e.Time = time.Now()
@@ -307,12 +349,17 @@ func (l *Logger) Log(e *Event) {
 	// strlen(submituser) after escaping).
 	// Only a sudo-format line may be broken up: the pieces of a JSON object
 	// are not JSON, and C sends it in one message (do_syslog_json).
-	active.sink.write(pri, escapeControl(e.SubmitUser), line, e.Time, active.format != FormatJSON)
+	// The sink counts the timeout from when it gets to this event, so one that
+	// waited for a reconfiguration still has all of it for the new sink.
+	timeout := cmp.Or(l.writeTimeout, sinkWriteTimeout)
+	return line, active.sink.write(pri, escapeControl(e.SubmitUser), line, e.Time,
+		active.format != FormatJSON, timeout)
 }
 
-// Close releases the current sink. Safe to call when none is installed.
+// Close releases the current sink, after the writes in flight have returned.
+// Safe to call when none is installed.
 func (l *Logger) Close() error {
-	active := l.sink.Swap(nil)
+	active := l.replace(nil)
 	if active == nil || active.sink == nil {
 		return nil
 	}

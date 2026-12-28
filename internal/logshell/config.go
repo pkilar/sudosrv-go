@@ -3,11 +3,16 @@
 package logshell
 
 import (
+	"bytes"
+	"errors"
 	"fmt"
+	"io"
 	"maps"
+	"math"
 	"os"
 	"path/filepath"
 	"reflect"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -44,6 +49,8 @@ type Config struct {
 	// named here gets the real shell with no recording and no log entry, which
 	// is what makes it safe to install logsh as a system-wide shell before
 	// deciding who it applies to.
+	//
+	// A configuration file must set it: to record nobody, write an empty list.
 	RecordUsers []string `yaml:"record_users"`
 
 	// Stream toggles. The tty pair applies to interactive (PTY) sessions; the
@@ -125,6 +132,10 @@ type Config struct {
 	// than here.
 	BreakGlassMarker string `yaml:"break_glass_marker"`
 
+	// fallback marks the settings used when no file could be loaded. See
+	// FallbackConfig.
+	fallback bool
+
 	// StripCertRealms lists the Kerberos realms to remove from a certificate
 	// key ID before it is recorded as submituser, e.g. CORP.EXAMPLE.COM turning
 	// jsmith@CORP.EXAMPLE.COM into jsmith. Matching is case-insensitive, and a
@@ -133,6 +144,19 @@ type Config struct {
 	//
 	// logsh_cert_keyid is never shortened, whatever this is set to.
 	StripCertRealms []string `yaml:"strip_cert_realms"`
+
+	// TrustedUserCAKeys names a root-owned file in the format of sshd's
+	// TrustedUserCAKeys. A certificate from SSH_USER_AUTH names the human only
+	// when one of these keys signed it; unset, no certificate does. Only the
+	// forced-command path reads it.
+	TrustedUserCAKeys string `yaml:"trusted_user_ca_keys"`
+
+	// recordUIDs are the uids of the accounts RecordUsers names, resolved at
+	// load, so that another account sharing one of them is recorded too.
+	recordUIDs []int
+	// unknownRecordUsers are the names among them with no account in the passwd
+	// file, which therefore record nobody for now.
+	unknownRecordUsers []string
 
 	// SessionExpirationReminders lists positive durations before certificate
 	// expiration at which terminal reminders appear. Empty disables reminders.
@@ -185,7 +209,19 @@ type ServerConfig struct {
 	// be writable by every recorded user, so with the loopback topology above it
 	// should be left empty and the local relay's own cache used instead.
 	JournalDirectory string `yaml:"journal_directory"`
+
+	// DeliveryJournalTimeout bounds what -deliver-spool spends on one journal,
+	// and DeliveryRunTimeout how long a run goes on starting new ones. Zero
+	// means the default.
+	DeliveryJournalTimeout time.Duration `yaml:"delivery_journal_timeout"`
+	DeliveryRunTimeout     time.Duration `yaml:"delivery_run_timeout"`
 }
+
+// Defaults for the two delivery budgets.
+const (
+	defaultDeliveryJournalTimeout = 10 * time.Minute
+	defaultDeliveryRunTimeout     = time.Hour
+)
 
 // ClientID is announced to the log server in the ClientHello, naming this
 // component so a server's records distinguish a shell-recorded session from one
@@ -211,7 +247,7 @@ func DefaultConfig() *Config {
 			"lksh":  "/bin/ksh",
 			"lfish": "/usr/bin/fish",
 		},
-		RecordUsers: nil, // empty: record nobody until an operator opts an account in
+		RecordUsers: nil, // a file must set it, if only to []: see checkRecordUsers
 		LogTTYIn:    false,
 		LogTTYOut:   true,
 		IologFlush:  true,
@@ -221,6 +257,9 @@ func DefaultConfig() *Config {
 			LogServers:      []string{"127.0.0.1"},
 			ConnectTimeout:  5 * time.Second,
 			ResponseTimeout: 30 * time.Second,
+
+			DeliveryJournalTimeout: defaultDeliveryJournalTimeout,
+			DeliveryRunTimeout:     defaultDeliveryRunTimeout,
 		},
 		CommandLog: CommandLogConfig{
 			Enabled:        false, // opt-in: it is ptrace, see CommandLogConfig.Enabled
@@ -381,24 +420,19 @@ func addYAMLKeys(t reflect.Type, keys map[string]bool) {
 // silently as upstream_host did, which is why the check is not limited to
 // the map's keys.
 //
-// Deliberately scoped to the server: block: the rest of the document stays
-// as permissive to unknown keys as yaml.Unmarshal always was.
+// Scoped to the server: block, where keys were removed: the strict decode
+// refuses an unknown key anywhere, and this only adds what replaces one. It is
+// therefore asked only about a document that decode has already refused.
 func removedKeyError(data []byte) error {
 	var probe struct {
 		Server map[string]any `yaml:"server"`
 	}
-	// If this second decode of the same bytes fails, the real Unmarshal a
-	// few lines below (into cfg, which embeds ServerConfig) should already
-	// have failed and returned: decoding into a typed struct is at least as
-	// strict as decoding the same mapping into map[string]any, so a
-	// map[string]any decode failing here, after the typed decode already
-	// succeeded, would mean that assumption broke. Report it rather than
-	// assume it can't happen -- silently discarding an error this task's own
-	// probe hit is exactly the kind of silent pass-through this task exists
-	// to close.
-	if err := yaml.Unmarshal(data, &probe); err != nil {
-		return fmt.Errorf("parsing server: block: %w", err)
+	// A block that does not decode as a mapping has no keys to name, and the
+	// caller already holds the strict decode's error for it.
+	if yaml.Unmarshal(data, &probe) != nil {
+		return nil
 	}
+
 	recognized := recognizedServerKeys()
 	// Sorted so the same config reports the same keys in the same order every time.
 	keys := slices.Sorted(maps.Keys(probe.Server))
@@ -427,6 +461,92 @@ func removedKeyError(data []byte) error {
 	return fmt.Errorf("%d unusable %s under server:\n  %s", len(lines), noun, strings.Join(lines, "\n  "))
 }
 
+// parsePolicy decodes a configuration file over cfg, strictly.
+//
+// Anything this cannot account for is an error: an unknown key at any level, a
+// second document, a file with nothing in it. A lenient decode accepts each of
+// those and keeps the defaults, which record nobody.
+func parsePolicy(data []byte, cfg *Config) error {
+	documents := yaml.NewDecoder(bytes.NewReader(data))
+	var first, second yaml.Node
+	if err := documents.Decode(&first); errors.Is(err, io.EOF) {
+		return errEmptyConfig
+	} else if err != nil {
+		return err
+	}
+	if len(first.Content) == 0 || first.Content[0].ShortTag() == "!!null" {
+		return errEmptyConfig
+	}
+	switch err := documents.Decode(&second); {
+	case errors.Is(err, io.EOF):
+	case err != nil:
+		return err
+	default:
+		return fmt.Errorf("line %d: the file holds more than one YAML document; remove the \"---\" separator", second.Line)
+	}
+
+	strict := yaml.NewDecoder(bytes.NewReader(data))
+	strict.KnownFields(true)
+	if err := strict.Decode(cfg); err != nil {
+		return errors.Join(removedKeyError(data), err)
+	}
+	return checkRecordUsers(data)
+}
+
+var errEmptyConfig = errors.New("the file is empty or holds no settings")
+
+// checkRecordUsers refuses a file that records nobody without saying so. An
+// absent or null record_users looks the same as a truncated file, so recording
+// nobody has to be written as an empty list.
+func checkRecordUsers(data []byte) error {
+	// Pointers, because a decode into []string drops a null entry, which would
+	// turn an unfinished "- " into an empty list.
+	var probe struct {
+		RecordUsers []*string `yaml:"record_users"`
+	}
+	if err := yaml.Unmarshal(data, &probe); err != nil {
+		return err
+	}
+	if probe.RecordUsers == nil {
+		return errors.New("record_users is not set: list the accounts to record, " +
+			"or write \"record_users: []\" to record nobody on purpose")
+	}
+	for i, name := range probe.RecordUsers {
+		if name == nil || *name == "" {
+			return fmt.Errorf("record_users: entry %d is empty", i+1)
+		}
+		if !canMatchAccount(*name) {
+			return fmt.Errorf("record_users: entry %d (%q) is neither an account name nor a numeric uid, "+
+				"so it would record nobody; group and wildcard syntax is not supported", i+1, *name)
+		}
+	}
+	return nil
+}
+
+// recordUserName is what useradd accepts: letters, digits, "_", "-" and ".", not
+// starting with "-", with an optional "$" at the end.
+var recordUserName = regexp.MustCompile(`^[A-Za-z0-9_.][A-Za-z0-9_.-]*\$?$`)
+
+// canMatchAccount reports whether entry can name an account to ShouldRecord: a
+// uid written as strconv writes it, or an account name. A number written any
+// other way is neither, and nor is sudoers' "ALL".
+func canMatchAccount(entry string) bool {
+	if uid, ok := entryUID(entry); ok {
+		// The last value is the kernel's "no uid".
+		return uid < math.MaxUint32
+	}
+	if _, err := strconv.ParseUint(entry, 0, 64); err == nil || errors.Is(err, strconv.ErrRange) {
+		return false
+	}
+	return entry != "ALL" && entry != "." && entry != ".." && recordUserName.MatchString(entry)
+}
+
+// entryUID is the uid a record_users entry writes in canonical decimal.
+func entryUID(entry string) (uint64, bool) {
+	uid, err := strconv.ParseUint(entry, 10, 64)
+	return uid, err == nil && strconv.FormatUint(uid, 10) == entry
+}
+
 // LoadUnchecked parses and validates the CONTENT of a configuration file,
 // skipping the ownership and mode gate.
 //
@@ -436,7 +556,11 @@ func removedKeyError(data []byte) error {
 // lines down would stay hidden until after they had installed the file as root.
 //
 // The runtime path must never use this. Use Load.
-func LoadUnchecked(path string) (*Config, error) {
+func LoadUnchecked(path string) (*Config, error) { return loadUnchecked(path, PasswdPath) }
+
+// loadUnchecked is LoadUnchecked with the passwd file as a parameter, so the
+// uid matching of record_users can be tested without creating accounts.
+func loadUnchecked(path, passwdPath string) (*Config, error) {
 	cfg := DefaultConfig()
 
 	data, err := os.ReadFile(path)
@@ -459,14 +583,8 @@ func LoadUnchecked(path string) (*Config, error) {
 	builtinShells := cfg.Shells
 	cfg.Shells = nil
 
-	if err := yaml.Unmarshal(data, cfg); err != nil {
+	if err := parsePolicy(data, cfg); err != nil {
 		return nil, fmt.Errorf("parse config %s: %w", path, err)
-	}
-	// Must run before Validate, and scoped to server: only (see removedKeyError):
-	// an old upstream_host/use_tls pair would otherwise leave LogServers at its
-	// loopback default, which Validate sees as a perfectly valid non-empty list.
-	if err := removedKeyError(data); err != nil {
-		return nil, fmt.Errorf("invalid config %s: %w", path, err)
 	}
 	if cfg.Shells == nil {
 		cfg.Shells = builtinShells
@@ -474,6 +592,7 @@ func LoadUnchecked(path string) (*Config, error) {
 	if err := cfg.Validate(); err != nil {
 		return nil, fmt.Errorf("invalid config %s: %w", path, err)
 	}
+	cfg.resolveRecordUIDs(passwdPath)
 	return cfg, nil
 }
 
@@ -553,6 +672,12 @@ func (c *Config) Validate() error {
 			return fmt.Errorf("server.log_servers[%d]: %w", i, err)
 		}
 	}
+	if c.Server.DeliveryJournalTimeout < 0 {
+		return fmt.Errorf("server.delivery_journal_timeout: %v is negative", c.Server.DeliveryJournalTimeout)
+	}
+	if c.Server.DeliveryRunTimeout < 0 {
+		return fmt.Errorf("server.delivery_run_timeout: %v is negative", c.Server.DeliveryRunTimeout)
+	}
 	for i, r := range c.StripCertRealms {
 		if strings.TrimSpace(r) == "" {
 			return fmt.Errorf("strip_cert_realms[%d]: empty realm", i)
@@ -588,6 +713,9 @@ func (c *Config) Validate() error {
 		if _, err := eventlog.ParsePriority(c.CommandLog.SyslogPriority); err != nil {
 			return fmt.Errorf("command_log.syslog_priority: %w", err)
 		}
+	}
+	if c.TrustedUserCAKeys != "" && !filepath.IsAbs(c.TrustedUserCAKeys) {
+		return fmt.Errorf("trusted_user_ca_keys: %q is not an absolute path", c.TrustedUserCAKeys)
 	}
 	if c.BreakGlassMarker != "" && !filepath.IsAbs(c.BreakGlassMarker) {
 		return fmt.Errorf("break_glass_marker: %q is not an absolute path", c.BreakGlassMarker)
@@ -685,8 +813,10 @@ func (c *Config) Warnings() []string {
 	}
 	if c.CommandLog.Enabled {
 		w = append(w, "command_log is enabled: it traces execve with ptrace, so strace and gdb "+
-			"WILL NOT WORK inside a recorded session, and every exec costs a stop. It is also "+
-			"blocked outright where kernel.yama.ptrace_scope is 2 or 3.")
+			"WILL NOT WORK inside a recorded session, every exec costs a stop, and shell loops "+
+			"get slower for users other than root. It is also blocked outright where "+
+			"kernel.yama.ptrace_scope is 2 or 3. It is best-effort: use auditd execve rules "+
+			"where the record must not be evadable.")
 	}
 	if !c.VerifyEnabled() {
 		w = append(w, "server.verify is false: session transcripts will be sent to any peer "+
@@ -710,11 +840,16 @@ func (c *Config) Warnings() []string {
 	if len(c.RecordUsers) == 0 {
 		w = append(w, "record_users is empty: no session will be recorded")
 	}
+	for _, name := range c.unknownRecordUsers {
+		w = append(w, fmt.Sprintf("record_users[%s]: no such account in the passwd file of this host, "+
+			"so it records nobody for now; list an account from LDAP or SSSD by its numeric uid", name))
+	}
 	if !c.LogTTYOut {
 		w = append(w, "log_ttyout is false: an interactive session records essentially nothing")
 	}
 	w = append(w, c.streamWarnings()...)
 	w = append(w, c.routeWarnings()...)
+	w = append(w, c.attributionWarnings()...)
 	for name, shell := range c.Shells {
 		if st, err := os.Stat(shell); err != nil {
 			w = append(w, fmt.Sprintf("shells[%s]: %s is not present on this host", name, shell))
@@ -851,8 +986,26 @@ func (c *Config) isShell(program string) bool {
 	return false
 }
 
+// attributionWarnings reports a configuration under which no certificate, or
+// not the intended one, will name a human.
+func (c *Config) attributionWarnings() []string {
+	if c.TrustedUserCAKeys != "" {
+		if _, err := loadTrustedUserCAKeys(c.TrustedUserCAKeys, RequiredOwnerUID); err != nil {
+			return []string{fmt.Sprintf("%v: certificate sessions will be recorded as unverified and name nobody", err)}
+		}
+		return nil
+	}
+	if len(c.ForceCommand.Routes) > 0 || c.ForceCommand.Shell != "" {
+		return []string{"trusted_user_ca_keys is not set: certificate sessions through logsh-entry " +
+			"will be recorded as unverified and name nobody"}
+	}
+	return nil
+}
+
 // ShouldRecord reports whether sessions for this account are recorded. An entry
-// in RecordUsers matches either the account name or its numeric uid.
+// in RecordUsers matches the account name, its numeric uid, or the uid of the
+// account it names: two names for one uid are one account to the kernel, so
+// listing either records both.
 //
 // Accepting a numeric uid is not a convenience. logsh is built with CGO
 // disabled so that a broken dynamic linker can never make a login shell
@@ -866,7 +1019,35 @@ func (c *Config) ShouldRecord(username string, uid int) bool {
 	if username != "" && slices.Contains(c.RecordUsers, username) {
 		return true
 	}
-	return slices.Contains(c.RecordUsers, strconv.Itoa(uid))
+	return slices.Contains(c.RecordUsers, strconv.Itoa(uid)) || slices.Contains(c.recordUIDs, uid)
+}
+
+// resolveRecordUIDs looks up the uid of each account RecordUsers names. A name
+// with no entry in passwdPath -- an NSS account, which a CGO-free build cannot
+// resolve, or a typo -- still matches by name, and Warnings names it. A file
+// that cannot be read leaves name and literal uid matching as they were.
+func (c *Config) resolveRecordUIDs(passwdPath string) {
+	c.recordUIDs, c.unknownRecordUsers = nil, nil
+	raw, err := os.ReadFile(passwdPath) // #nosec G304 -- PasswdPath, or a test's copy of it
+	if err != nil {
+		return
+	}
+	known := map[string]bool{}
+	for line := range strings.SplitSeq(string(raw), "\n") {
+		fields := strings.Split(line, ":")
+		if len(fields) != 7 || !slices.Contains(c.RecordUsers, fields[0]) {
+			continue
+		}
+		known[fields[0]] = true
+		if uid, err := strconv.Atoi(fields[2]); err == nil {
+			c.recordUIDs = append(c.recordUIDs, uid)
+		}
+	}
+	for _, name := range c.RecordUsers {
+		if _, isUID := entryUID(name); !isUID && !known[name] {
+			c.unknownRecordUsers = append(c.unknownRecordUsers, name)
+		}
+	}
 }
 
 // VerifyEnabled reports whether the server certificate is verified. Absent

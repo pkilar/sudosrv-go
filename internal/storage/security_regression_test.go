@@ -109,8 +109,8 @@ func resumableSession(t *testing.T, cfg *config.LocalStorageConfig) *Session {
 }
 
 // restartErr runs NewRestartSession and closes the session if one came back.
-func restartErr(cfg *config.LocalStorageConfig, logID string) error {
-	session, err := NewRestartSession(&pb.RestartMessage{LogId: logID, ResumePoint: &pb.TimeSpec{TvSec: 1}}, cfg)
+func restartErr(t *testing.T, cfg *config.LocalStorageConfig, logID string) error {
+	session, err := NewRestartSession(t.Context(), &pb.RestartMessage{LogId: logID, ResumePoint: &pb.TimeSpec{TvSec: 1}}, cfg)
 	if err == nil {
 		_ = session.Close()
 	}
@@ -172,7 +172,7 @@ func TestRestartRejectsLogIDEscapingLogRoot(t *testing.T) {
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			before := snapshotDir(t, tc.target)
-			err := restartErr(securityConfig(logRoot), generateLogID(tc.id, tc.relPath))
+			err := restartErr(t, securityConfig(logRoot), generateLogID(tc.id, tc.relPath))
 			wantErrContaining(t, err, tc.wantErr)
 			for name, data := range snapshotDir(t, tc.target) {
 				if before[name] != data {
@@ -183,10 +183,10 @@ func TestRestartRejectsLogIDEscapingLogRoot(t *testing.T) {
 	}
 
 	// Controls: both planted sessions are restartable when named legitimately.
-	if err := restartErr(securityConfig(logRoot), generateLogID(insideID, "inside")); err != nil {
+	if err := restartErr(t, securityConfig(logRoot), generateLogID(insideID, "inside")); err != nil {
 		t.Errorf("control: restart of the inside session failed: %v", err)
 	}
-	if err := restartErr(securityConfig(base), generateLogID(outsideID, "outside")); err != nil {
+	if err := restartErr(t, securityConfig(base), generateLogID(outsideID, "outside")); err != nil {
 		t.Errorf("control: restart of the outside session under its own root failed: %v", err)
 	}
 }
@@ -230,7 +230,7 @@ func TestRestartRejectsUnrestartableLogIDs(t *testing.T) {
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			wantErrContaining(t, restartErr(cfg, tc.logID), tc.wantErr)
+			wantErrContaining(t, restartErr(t, cfg, tc.logID), tc.wantErr)
 		})
 	}
 }
@@ -345,13 +345,15 @@ func TestRestartRefusesSymlinksLeavingSessionDir(t *testing.T) {
 				t.Fatal(err)
 			}
 
-			wantErrContaining(t, restartErr(cfg, s.LogID()), "path escapes from parent")
+			wantErrContaining(t, restartErr(t, cfg, s.LogID()), "path escapes from parent")
 			check()
 		})
 	}
 }
 
-// clientEscapes lists every %{...} escape whose value comes from the client.
+// clientEscapes lists every %{...} escape a client can put text into.
+// %{runuid} and %{rungid} take numbers only: see
+// TestAnIgnoredEntryReachesNoPath.
 var clientEscapes = []struct{ escape, key string }{
 	{"user", "submituser"},
 	{"uid", "submituid"},
@@ -359,10 +361,8 @@ var clientEscapes = []struct{ escape, key string }{
 	{"gid", "submitgid"},
 	{"runuser", "runuser"},
 	{"runas_user", "runuser"},
-	{"runuid", "runuid"},
 	{"rungroup", "rungroup"},
 	{"runas_group", "rungroup"},
-	{"rungid", "rungid"},
 	{"hostname", "submithost"},
 	{"command", "command"},
 	{"command_path", "command"},
@@ -496,8 +496,6 @@ func TestLogSummaryCannotBeForgedByAnyClientField(t *testing.T) {
 		{"runuser", "a??FORGED_b"},
 		{"rungroup", "a??FORGED_b"},
 		{"ttyname", "a??FORGED_b"},
-		{"lines", "a??FORGED_b"},
-		{"columns", "a??FORGED_b"},
 		{"submitcwd", "a??FORGED:b"},
 		{"command", "a??FORGED:b"},
 		{"runargv", "a??FORGED:b"},
@@ -506,9 +504,11 @@ func TestLogSummaryCannotBeForgedByAnyClientField(t *testing.T) {
 		t.Run(tc.field, func(t *testing.T) {
 			accept := createTestAcceptMessage()
 			if tc.field == "runargv" {
-				accept.InfoMsgs = append(accept.InfoMsgs, &pb.InfoMessage{Key: "runargv", Value: &pb.InfoMessage_Strlistval{
-					Strlistval: &pb.InfoMessage_StringList{Strings: []string{"ls", hostile}},
-				}})
+				for _, m := range accept.InfoMsgs {
+					if m.GetKey() == "runargv" {
+						m.Value = &pb.InfoMessage_Strlistval{Strlistval: &pb.InfoMessage_StringList{Strings: []string{"ls", hostile}}}
+					}
+				}
 			} else {
 				accept = acceptWith(map[string]string{tc.field: hostile})
 			}
@@ -612,6 +612,10 @@ func TestSequenceAllocationWaitsForFileLock(t *testing.T) {
 		t.Fatalf("allocated while another holder had the seq lock (err=%v)", err)
 	case <-time.After(100 * time.Millisecond):
 	}
+	// The holder writes its number before it lets go, as an allocator does.
+	if _, err := f.WriteString("000007\n"); err != nil {
+		t.Fatal(err)
+	}
 	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_UN); err != nil {
 		t.Fatal(err)
 	}
@@ -633,7 +637,7 @@ func TestSequenceExhaustionFailsInsteadOfWrapping(t *testing.T) {
 		name, content, wantErr string
 	}{
 		{"last value used", "ZZZZZZ\n", "sequence space exhausted"},
-		{"beyond six digits", "1000000\n", "sequence space exhausted"},
+		{"beyond six digits", "1000000\n", "unrecognized sequence file content"},
 		{"unreadable content", "??\n", "unrecognized sequence file content"},
 	}
 	for _, tc := range tests {

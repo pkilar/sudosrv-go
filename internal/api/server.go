@@ -16,12 +16,14 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"maps"
 	"net"
 	"net/http"
 	"os"
 	"strings"
 	"sudosrv/internal/config"
 	"sudosrv/internal/eventlog"
+	"sudosrv/internal/relay"
 	"sudosrv/internal/sessions"
 	"time"
 )
@@ -65,6 +67,7 @@ func NewServer(cfg config.APIConfig, registry *sessions.Registry) (*Server, erro
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /api/v1/sessions", s.authMW(s.handleList))
 	mux.HandleFunc("GET /api/v1/sessions/{id}", s.authMW(s.handleGet))
+	mux.HandleFunc("GET /api/v1/relay", s.authMW(s.handleRelay))
 
 	s.httpSrv = &http.Server{
 		Addr:    cfg.ListenAddress,
@@ -225,16 +228,37 @@ func (s *Server) handleList(w http.ResponseWriter, _ *http.Request) {
 	writeJSON(w, http.StatusOK, out)
 }
 
-// handleGet responds with the full metadata for a single session, looked up by
-// session_id (UUID) or server_log_id (base64).
+// handleGet responds with the metadata for a single session, looked up by
+// session_id, its UUID.
 func (s *Server) handleGet(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
-	info, ok := s.registry.Get(id)
+	info, ok := s.registry.ByUUID(id)
 	if !ok {
 		writeError(w, http.StatusNotFound, "session not found")
 		return
 	}
-	writeJSON(w, http.StatusOK, detail(info))
+	writeJSON(w, http.StatusOK, detail(info, s.cfg.ExposeSensitiveFields))
+}
+
+// relayStatus is the response of the relay endpoint: the journals in the relay
+// cache that no session is writing. A parked one needs an operator.
+type relayStatus struct {
+	Waiting    int64 `json:"journals_waiting"`
+	Rejected   int64 `json:"journals_rejected"`
+	Incomplete int64 `json:"journals_incomplete"`
+	Failed     int64 `json:"journals_failed"`
+}
+
+// handleRelay responds with the state of the relay cache. All counts are zero
+// on a server that does not relay.
+func (s *Server) handleRelay(w http.ResponseWriter, _ *http.Request) {
+	c := relay.CurrentJournalCounts()
+	writeJSON(w, http.StatusOK, relayStatus{
+		Waiting:    c.Waiting,
+		Rejected:   c.Rejected,
+		Incomplete: c.Incomplete,
+		Failed:     c.Failed,
+	})
 }
 
 // sessionSummary is the per-session record returned by the list endpoint. It
@@ -242,7 +266,6 @@ func (s *Server) handleGet(w http.ResponseWriter, r *http.Request) {
 // triage; clients needing every field should call the per-session endpoint.
 type sessionSummary struct {
 	SessionID        string    `json:"session_id"`
-	ServerLogID      string    `json:"server_log_id,omitempty"`
 	Mode             string    `json:"mode"`
 	SubmitUser       string    `json:"submituser,omitempty"`
 	SubmitHost       string    `json:"submithost,omitempty"`
@@ -256,10 +279,10 @@ type sessionSummary struct {
 	LastActivity     time.Time `json:"last_activity,omitzero"`
 }
 
-// sessionDetail is the full per-session record returned by the GET endpoint.
+// sessionDetail is the per-session record returned by the GET endpoint. No
+// response carries the log_id, which is what resumes a session.
 type sessionDetail struct {
 	SessionID    string         `json:"session_id"`
-	ServerLogID  string         `json:"server_log_id,omitempty"`
 	Mode         string         `json:"mode"`
 	RemoteAddr   string         `json:"remote_addr,omitempty"`
 	StartedAt    time.Time      `json:"started_at"`
@@ -285,12 +308,11 @@ func summarize(info sessions.SessionInfo) sessionSummary {
 	// Every string that came from a client is escaped on its way into a
 	// response; the registry keeps the bytes as they were sent.
 	out := sessionSummary{
-		SessionID:   info.SessionID,
-		ServerLogID: info.ServerLogID,
-		Mode:        info.Mode,
-		StartedAt:   info.StartedAt,
-		SubmitTime:  info.SubmitTime,
-		RemoteAddr:  info.RemoteAddr,
+		SessionID:  info.SessionUUID.String(),
+		Mode:       info.Mode,
+		StartedAt:  info.StartedAt,
+		SubmitTime: info.SubmitTime,
+		RemoteAddr: info.RemoteAddr,
 	}
 	text := func(key string) string {
 		s, _ := info.Info[key].(string)
@@ -310,16 +332,26 @@ func summarize(info sessions.SessionInfo) sessionSummary {
 	return out
 }
 
-func detail(info sessions.SessionInfo) sessionDetail {
+// isEnvironment reports whether an info key holds environment variables:
+// sudo's runenv, submitenv and runenv_override, and anything named like them.
+func isEnvironment(key string) bool {
+	return strings.Contains(strings.ToLower(key), "env")
+}
+
+// detail builds the GET response. Without sensitive the environment and the
+// server's own paths are left out.
+func detail(info sessions.SessionInfo, sensitive bool) sessionDetail {
 	// Info is a reference to the registry's own map. EscapeInvalidUTF8Map
 	// returns a copy, so nothing done to a response can reach the registry.
 	var infoCopy map[string]any
 	if info.Info != nil {
 		infoCopy = eventlog.EscapeInvalidUTF8Map(info.Info)
+		if !sensitive {
+			maps.DeleteFunc(infoCopy, func(key string, _ any) bool { return isEnvironment(key) })
+		}
 	}
 	out := sessionDetail{
-		SessionID:    info.SessionID,
-		ServerLogID:  info.ServerLogID,
+		SessionID:    info.SessionUUID.String(),
 		Mode:         info.Mode,
 		RemoteAddr:   info.RemoteAddr,
 		StartedAt:    info.StartedAt,
@@ -333,9 +365,11 @@ func detail(info sessions.SessionInfo) sessionDetail {
 			MessagesReceived: s.MessagesReceived,
 			BytesReceived:    s.BytesReceived,
 			LastActivity:     s.LastActivity,
-			SessionDir:       eventlog.EscapeInvalidUTF8(s.SessionDir),
-			CacheFile:        s.CacheFile,
 			Phase:            s.Phase,
+		}
+		if sensitive {
+			out.Live.SessionDir = eventlog.EscapeInvalidUTF8(s.SessionDir)
+			out.Live.CacheFile = s.CacheFile
 		}
 	}
 	return out

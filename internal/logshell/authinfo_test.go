@@ -6,7 +6,10 @@ import (
 	"crypto/ed25519"
 	"crypto/rand"
 	"encoding/base64"
+	"errors"
+	"io/fs"
 	"math"
+	"os"
 	"path/filepath"
 	"testing"
 	"time"
@@ -77,7 +80,25 @@ func TestCertificateDeadline(t *testing.T) {
 	}
 }
 
-func authinfoPath(name string) string { return filepath.Join("testdata", "authinfo", name) }
+// authinfoPath is a copy of a fixture as sshd would leave the file: readable
+// and writable by its owner alone. The fixture itself has whatever mode the
+// checkout's umask gave it, which ReadAuthInfo may rightly refuse. A name
+// with no fixture yields a path to a file that does not exist.
+func authinfoPath(t *testing.T, name string) string {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), name)
+	raw, err := os.ReadFile(filepath.Join("testdata", "authinfo", name))
+	if errors.Is(err, fs.ErrNotExist) {
+		return path
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, raw, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return path
+}
 
 // TestReadAuthInfoCertificates is the attribution requirement, R-2.
 //
@@ -92,7 +113,7 @@ func authinfoPath(name string) string { return filepath.Join("testdata", "authin
 func TestReadAuthInfoCertificates(t *testing.T) {
 	for _, name := range []string{"cert-ed25519.authinfo", "cert-rsa.authinfo", "cert-ecdsa.authinfo"} {
 		t.Run(name, func(t *testing.T) {
-			got, err := ReadAuthInfo(authinfoPath(name))
+			got, err := ReadAuthInfo(authinfoPath(t, name))
 			if err != nil {
 				t.Fatalf("unexpected error: %v", err)
 			}
@@ -122,7 +143,7 @@ func TestReadAuthInfoCertificates(t *testing.T) {
 // account, or a key the fallback audit missed. It is recorded as a fact with no
 // key ID, so a SIEM rule can fire on it.
 func TestReadAuthInfoPlainKeyIsASignalNotAnError(t *testing.T) {
-	got, err := ReadAuthInfo(authinfoPath("plainkey.authinfo"))
+	got, err := ReadAuthInfo(authinfoPath(t, "plainkey.authinfo"))
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -142,7 +163,7 @@ func TestReadAuthInfoPlainKeyIsASignalNotAnError(t *testing.T) {
 // sshd may list several credentials. A certificate names a human and a plain key
 // does not, so the certificate wins regardless of line order.
 func TestReadAuthInfoPrefersTheCertificate(t *testing.T) {
-	got, err := ReadAuthInfo(authinfoPath("key-then-cert.authinfo"))
+	got, err := ReadAuthInfo(authinfoPath(t, "key-then-cert.authinfo"))
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -159,9 +180,9 @@ func TestReadAuthInfoPrefersTheCertificate(t *testing.T) {
 func TestReadAuthInfoFailuresAreErrorsNotPanics(t *testing.T) {
 	for _, tt := range []struct{ name, path string }{
 		{"unset SSH_USER_AUTH", ""},
-		{"missing file", authinfoPath("does-not-exist.authinfo")},
-		{"empty file", authinfoPath("empty.authinfo")},
-		{"unparseable content", authinfoPath("junk.authinfo")},
+		{"missing file", authinfoPath(t, "does-not-exist.authinfo")},
+		{"empty file", authinfoPath(t, "empty.authinfo")},
+		{"unparseable content", authinfoPath(t, "junk.authinfo")},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			got, err := ReadAuthInfo(tt.path)

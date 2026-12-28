@@ -324,7 +324,7 @@ func TestClientBytesInTheSessionPathStayDistinctAndInsideTheRoot(t *testing.T) {
 				if err := s.Close(); err != nil {
 					t.Fatal(err)
 				}
-				resumed, err := NewRestartSession(restartAtOneNanosecond(s.LogID()), cfg)
+				resumed, err := NewRestartSession(t.Context(), restartAtOneNanosecond(s.LogID()), cfg)
 				if err != nil {
 					t.Fatalf("restart: %v", err)
 				}

@@ -123,9 +123,16 @@ func runApplication(flags *CommandLineFlags) error {
 		return &configError{err: fmt.Errorf("configuration error: %w", err)}
 	}
 
+	// Both report-only modes also load what startup would load.
+	if *flags.Validate || *flags.DryRun {
+		if err := checkStartupInputs(cfg); err != nil {
+			return &configError{err: fmt.Errorf("configuration error: %w", err)}
+		}
+	}
+
 	// Handle validation-only mode
 	if *flags.Validate {
-		fmt.Printf("Configuration file %s is valid\n", *flags.ConfigFile)
+		fmt.Println(validationSummary(*flags.ConfigFile, os.Geteuid()))
 		return nil
 	}
 

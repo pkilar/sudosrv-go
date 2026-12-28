@@ -47,12 +47,15 @@ in the configuration file. This is the daemon's diagnostic log, distinct from
 the sudo event log and from the session transcripts.
 .TP
 .B \-validate
-Parse and validate the configuration, report any problem, and exit without
-binding a socket. Exits 0 when the configuration is usable.
+Check the configuration and load the certificates, keys, CA bundles and API
+token it names, without binding a socket or creating a file. Exits 0 when the
+configuration is usable and 2 when it is not. Run it as the service user, so
+that file permissions are those the daemon will have.
 .TP
 .B \-dry-run
-Validate the configuration and report what the daemon would do, without
-starting it.
+As
+.BR \-validate ,
+and also log the mode and log level the daemon would start with.
 .TP
 .B \-version
 Print the version and exit.

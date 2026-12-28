@@ -31,6 +31,7 @@ func createTestAcceptMessage() *pb.AcceptMessage {
 		InfoMsgs: identified(
 			&pb.InfoMessage{Key: "submituser", Value: &pb.InfoMessage_Strval{Strval: "relayuser"}},
 			&pb.InfoMessage{Key: "command", Value: &pb.InfoMessage_Strval{Strval: "/usr/bin/top"}},
+			&pb.InfoMessage{Key: "runargv", Value: &pb.InfoMessage_Strlistval{Strlistval: &pb.InfoMessage_StringList{Strings: []string{"/usr/bin/top"}}}},
 		),
 	}
 }
@@ -94,6 +95,7 @@ func (s *mockUpstreamServer) handleConnection(conn net.Conn) {
 	// 2. Handle the flush from flushFile.
 	// This will receive all messages from the cache file, starting with the AcceptMessage.
 	messageCount := 0
+	var elapsed time.Duration
 	for {
 		msg, err := proc.ReadClientMessage()
 		if err != nil {
@@ -115,6 +117,10 @@ func (s *mockUpstreamServer) handleConnection(conn net.Conn) {
 		}
 
 		// Respond like a real server would to keep the client happy.
+		if err := ackIO(proc, msg, &elapsed); err != nil {
+			s.t.Logf("Mock server: failed to write commit_point: %v", err)
+			return
+		}
 		switch msg.Type.(type) {
 		case *pb.ClientMessage_AcceptMsg:
 			if err := proc.WriteServerMessage(&pb.ServerMessage{Type: &pb.ServerMessage_LogId{LogId: "mock-log-id"}}); err != nil {

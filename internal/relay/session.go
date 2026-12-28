@@ -11,7 +11,6 @@ import (
 	"io"
 	"io/fs"
 	"log/slog"
-	"math/rand/v2"
 	"os"
 	"path/filepath"
 	"strings"
@@ -101,8 +100,9 @@ var (
 //   - The upstream never sees a session in progress, so it cannot offer a live
 //     view of a running command. The management API on this server can.
 //   - A client that dies without sending ExitMessage leaves its journal in the
-//     cache until the daemon next starts and orphan recovery claims it
-//     (see RecoverOrphans). The record arrives late, not never.
+//     cache for a grace period, in which it may resume the session, and it is
+//     delivered after that (see awaitRestart). The record arrives late, not
+//     never.
 //
 // A third follows in the connection layer: the downstream ServerHello is
 // answered immediately rather than deferred behind an upstream connect. See
@@ -127,8 +127,10 @@ type Session struct {
 	// at all. See NewSession and HandleClientMessage.
 	initialAcceptSeen atomic.Bool
 	// eventOnly is set for a session that records no I/O.
-	eventOnly     bool
-	wg            sync.WaitGroup
+	eventOnly bool
+	// finished is closed once nothing will deliver or give up the journal any
+	// more: see finish.
+	finished      chan struct{}
 	cacheFileName string
 	// mu serializes everything that touches the journal: appends, syncs and the
 	// close. It protects the fields down to lastCommitTime.
@@ -138,7 +140,7 @@ type Session struct {
 	completed bool // the ExitMessage is in the journal
 	// claim is the ownership of the journal, held until nothing in this session
 	// will touch the file again. Its file lock is dropped between delivery
-	// attempts; once the session completed only the runner uses it.
+	// attempts; once the session completed only the delivery pool uses it.
 	claim *journalClaim
 	// writeDone is closed, through endWrite, once no more messages will be
 	// appended because the session completed or was closed.
@@ -147,14 +149,18 @@ type Session struct {
 	cumulativeDelay time.Duration // Single elapsed clock summed across all I/O, winsize, and suspend delays (mirrors C closure->elapsed_time)
 	lastCommitTime  time.Time     // When last commit point was sent to client
 	ctx             context.Context
-	cancel          context.CancelFunc
-	// onDone is invoked exactly once after the background runner exits — i.e.
-	// after both the cache-write phase and any upstream-flush phase finish.
+	end             context.CancelFunc // releases ctx; see cancel
+	// parent is the context the session was created with. It outlives the
+	// runner, and bounds what is left to do with the journal after it.
+	parent context.Context
+	// onDone is invoked exactly once when the session finishes (see finish):
+	// after both the cache-write phase and, for a complete session, the
+	// delivery of its journal.
 	// Connection-side bookkeeping that needs to outlive the client connection
 	// (such as session-registry deregistration) hooks into this.
 	onDone func()
-	// done is set to true before onDone fires so callers racing with the
-	// runner can detect a "done before I got here" outcome and run any
+	// done is set to true before onDone fires so callers racing with it
+	// can detect a "done before I got here" outcome and run any
 	// cleanup that onDone could not (because the resource it would clean
 	// up did not yet exist when onDone ran).
 	done atomic.Bool
@@ -168,17 +174,17 @@ type Session struct {
 // Compile-time check that Session satisfies sessions.MetadataProvider.
 var _ sessions.MetadataProvider = (*Session)(nil)
 
-// IsDone reports whether the background runner has finished. Once true the
+// IsDone reports whether the session has finished. Once true the
 // session will never call its onDone callback again; any registry or other
 // state that was added after onDone fired must be cleaned up by the caller.
 func (s *Session) IsDone() bool { return s.done.Load() }
 
 // NewSession creates a new relay session handler.
-// The provided ctx is used as the parent context; cancelling it will stop the
-// session's background goroutine after the current operation completes.
+// The provided ctx is used as the parent context; cancelling it stops the
+// session's goroutine and the delivery of its journal.
 //
-// onDone (if non-nil) is invoked exactly once after the background runner
-// finishes, including any upstream-flush retries. This lets callers tie
+// onDone (if non-nil) is invoked exactly once when the session finishes,
+// including any delivery retries. This lets callers tie
 // resources whose lifecycle exceeds the client connection (e.g. management
 // API registry entries) to the actual end of the session rather than the end
 // of the connection.
@@ -188,11 +194,11 @@ func (s *Session) IsDone() bool { return s.done.Load() }
 // command from a server fault.
 var ErrUpstreamUnreachable = errors.New("relay upstream is unreachable and require_upstream is set")
 
-func NewSession(ctx context.Context, sessionUUID uuid.UUID, acceptMsg *pb.AcceptMessage, cfg *config.RelayConfig, onDone func()) (*Session, error) {
+func NewSession(ctx context.Context, sessionUUID uuid.UUID, acceptMsg *pb.AcceptMessage, cfg *config.RelayConfig, onDone func(), opts ...Option) (*Session, error) {
 	// The AcceptMessage opens the journal, before the session is admitted: a
 	// journal that cannot take it refuses the command.
 	first := &pb.ClientMessage{Type: &pb.ClientMessage_AcceptMsg{AcceptMsg: acceptMsg}}
-	s, err := openSession(ctx, sessionUUID, first, cfg, onDone)
+	s, err := openSession(ctx, sessionUUID, first, cfg, onDone, opts...)
 	if err != nil {
 		return nil, err
 	}
@@ -213,7 +219,7 @@ func NewSession(ctx context.Context, sessionUUID uuid.UUID, acceptMsg *pb.Accept
 	s.eventOnly = !acceptMsg.GetExpectIobufs()
 	s.phase.Store(&phaseWriting)
 
-	s.wg.Go(s.run) // Start the single, durable goroutine for this session.
+	go s.run() // Start the single, durable goroutine for this session.
 
 	return s, nil
 }
@@ -222,7 +228,7 @@ func NewSession(ctx context.Context, sessionUUID uuid.UUID, acceptMsg *pb.Accept
 // record, and returns a session that owns it and has no goroutine yet. With
 // require_upstream set it refuses, before anything is created, when the
 // upstream cannot be reached.
-func openSession(ctx context.Context, sessionUUID uuid.UUID, first *pb.ClientMessage, cfg *config.RelayConfig, onDone func()) (*Session, error) {
+func openSession(ctx context.Context, sessionUUID uuid.UUID, first *pb.ClientMessage, cfg *config.RelayConfig, onDone func(), opts ...Option) (*Session, error) {
 	// Refused before the upstream is tried or anything is written: the server
 	// at the other end would refuse it after it had been acknowledged.
 	if err := protocol.ValidateClientMessage(first, protocol.NoSession); err != nil {
@@ -238,7 +244,7 @@ func openSession(ctx context.Context, sessionUUID uuid.UUID, first *pb.ClientMes
 			return nil, err
 		}
 	}
-	return createSession(ctx, sessionUUID, first, cfg, onDone)
+	return createSession(ctx, sessionUUID, first, cfg, onDone, opts...)
 }
 
 // probeUpstream reports, with an error matching ErrUpstreamUnreachable, that no
@@ -256,7 +262,7 @@ func probeUpstream(ctx context.Context, cfg *config.RelayConfig) error {
 }
 
 // createSession journals first, which the caller has validated.
-func createSession(ctx context.Context, sessionUUID uuid.UUID, first *pb.ClientMessage, cfg *config.RelayConfig, onDone func()) (*Session, error) {
+func createSession(ctx context.Context, sessionUUID uuid.UUID, first *pb.ClientMessage, cfg *config.RelayConfig, onDone func(), opts ...Option) (*Session, error) {
 	// 0700: cache files and the directory carry raw sudo I/O (keystrokes,
 	// command output, sometimes passwords — the storage password filter
 	// does not apply to the relay cache writer). Group/other must not read.
@@ -280,9 +286,18 @@ func createSession(ctx context.Context, sessionUUID uuid.UUID, first *pb.ClientM
 		claim.release()
 		return nil, err
 	}
+	// A session that cannot say who sent it is not admitted. Nothing has been
+	// acknowledged and no client holds its log_id, so the journal goes.
+	if err := applyOptions(opts).recordPeer(cacheFileName, peerOpened); err != nil {
+		err = errors.Join(err, os.Remove(cacheFileName), j.close())
+		claim.release()
+		return nil, err
+	}
 
+	parent := ctx
 	ctx, cancel := context.WithCancel(ctx)
 	s := &Session{
+		parent:        parent,
 		logID:         logID,
 		config:        cfg,
 		journal:       j,
@@ -290,7 +305,8 @@ func createSession(ctx context.Context, sessionUUID uuid.UUID, first *pb.ClientM
 		writeDone:     make(chan struct{}),
 		cacheFileName: cacheFileName,
 		ctx:           ctx,
-		cancel:        cancel,
+		end:           cancel,
+		finished:      make(chan struct{}),
 		onDone:        onDone,
 	}
 	return s, nil
@@ -323,7 +339,7 @@ func createSession(ctx context.Context, sessionUUID uuid.UUID, first *pb.ClientM
 // flushed, then re-sent by the client) is appended, so the overlap region can
 // be duplicated — the same narrow window that exists whenever a client resends
 // already-stored I/O.
-func NewRestartSession(ctx context.Context, restartMsg *pb.RestartMessage, cfg *config.RelayConfig, onDone func()) (*Session, error) {
+func NewRestartSession(ctx context.Context, restartMsg *pb.RestartMessage, cfg *config.RelayConfig, onDone func(), opts ...Option) (*Session, error) {
 	decoded, err := base64.StdEncoding.DecodeString(restartMsg.GetLogId())
 	if err != nil || len(decoded) < 16 {
 		return nil, fmt.Errorf("relay restart: invalid log_id %q", restartMsg.GetLogId())
@@ -358,6 +374,11 @@ func NewRestartSession(ctx context.Context, restartMsg *pb.RestartMessage, cfg *
 	// I/O is appended to it and the upstream receives one continuous session.
 	// A torn record is dropped only once nothing else refuses the restart.
 	var j *journal
+	o := applyOptions(opts)
+	if err := o.mayResume(cacheFileName); err != nil {
+		claim.release()
+		return nil, fmt.Errorf("relay restart: log_id %s: %w", restartMsg.GetLogId(), err)
+	}
 	end, err := checkResumable(claim.file, resumePoint)
 	if err == nil {
 		err = dropTornTail(claim.file, end, restartMsg.GetLogId())
@@ -365,13 +386,20 @@ func NewRestartSession(ctx context.Context, restartMsg *pb.RestartMessage, cfg *
 	if err == nil {
 		j, err = openJournal(cacheFileName, os.O_APPEND|os.O_WRONLY)
 	}
+	if err == nil {
+		if err = o.recordPeer(cacheFileName, peerResumed); err != nil {
+			err = errors.Join(err, j.close())
+		}
+	}
 	if err != nil {
 		claim.release()
 		return nil, fmt.Errorf("relay restart: %w", err)
 	}
 
+	parent := ctx
 	ctx, cancel := context.WithCancel(ctx)
 	s := &Session{
+		parent:        parent,
 		logID:         restartMsg.GetLogId(),
 		config:        cfg,
 		journal:       j,
@@ -379,7 +407,8 @@ func NewRestartSession(ctx context.Context, restartMsg *pb.RestartMessage, cfg *
 		writeDone:     make(chan struct{}),
 		cacheFileName: cacheFileName,
 		ctx:           ctx,
-		cancel:        cancel,
+		end:           cancel,
+		finished:      make(chan struct{}),
 		onDone:        onDone,
 	}
 	// A resumed session's own accept was consumed by the ORIGINAL session, and
@@ -390,28 +419,23 @@ func NewRestartSession(ctx context.Context, restartMsg *pb.RestartMessage, cfg *
 	// commit points continue from where the interrupted session left off.
 	s.cumulativeDelay = protocol.DelayDuration(resumePoint)
 	s.phase.Store(&phaseWriting)
+	// The journal is being written again: no delivery is due.
+	cancelGrace(cacheFileName)
+	forgetWaiting(cacheFileName)
 
-	s.wg.Go(s.run)
+	go s.run()
 
 	return s, nil
 }
 
-// run is the core goroutine for a session. It first writes all messages from the
-// client to a local cache file. Once the session is complete (ExitMessage),
-// it proceeds to persistently try to flush that file to the upstream server.
+// run is the goroutine of a session that is taking messages. It waits until no
+// more are coming, then queues the journal of a complete session for delivery
+// and ends.
 func (s *Session) run() {
-	// Done is owned by the wg.Go that launched this goroutine.
-	defer s.cancel()
+	queued := false
 	defer func() {
-		s.claim.release()
-		// Set done=true before firing onDone so any caller that observes
-		// IsDone() returning true after we have called onDone can rely on
-		// onDone having already run (i.e. its Deregister either happened or
-		// was a no-op because the registry entry did not yet exist).
-		s.done.Store(true)
-		if s.onDone != nil {
-			defer recoverTask("relay session onDone", "log_id", s.logID)
-			s.onDone()
+		if !queued {
+			s.finish()
 		}
 	}()
 	// Registered last, so it stops the session before the cleanup above
@@ -427,104 +451,38 @@ func (s *Session) run() {
 	// Phase 1: HandleClientMessage journals the messages itself. Wait until no
 	// more are coming, then make sure the journal is sealed.
 	if !s.waitForWritePhase() {
-		slog.Warn("Relay session ended without a final ExitMessage. The cached log will be flushed by the next server startup.", "log_id", s.logID)
+		slog.Warn("Relay session ended without a final ExitMessage; the cached log is delivered if no restart resumes it within the grace period",
+			"log_id", s.logID, "file", s.cacheFileName, "grace_period", restartGrace(s.parent, s.config))
 		return
 	}
 
-	// Phase 2: The client session is complete. Now, persistently try to flush the file.
-	// The journal is not held open while waiting for the upstream.
+	// Phase 2: The client session is complete. The journal is not held open
+	// while it waits for the upstream.
 	s.claim.unlock()
 	s.phase.Store(&phaseFlushing)
-	slog.Info("Client session complete, beginning persistent flush attempts.", "log_id", s.logID, "file", s.cacheFileName)
-	// Pre-connect splay (0–1s) so many concurrently-completing sessions don't
-	// all hit the upstream in lockstep when it comes back online. Per-session
-	// backoff already jitters; this addresses synchronized first attempts.
-	if err := sleepWithContext(s.ctx, time.Duration(rand.Int64N(int64(time.Second)))); err != nil {
-		return
-	}
-	for attempt := 0; s.config.ReconnectAttempts == -1 || attempt < s.config.ReconnectAttempts; attempt++ {
-		select {
-		case <-s.ctx.Done():
-			slog.Info("Relay session cancelled, stopping flush attempts", "log_id", s.logID)
-			return
-		default:
-		}
-
-		proc, err := dialUpstream(s.ctx, s.config)
-		if err != nil {
-			slog.Warn("Upstream connection attempt failed", "log_id", s.logID, "error", err)
-			if !s.waitBeforeRetry(attempt) {
-				return
-			}
-			continue
-		}
-
-		// Connection successful, now flush the file. Protocol operations use
-		// context-aware reads/writes, so shutdown can interrupt stalled upstream I/O.
-		slog.Info("Upstream connection successful, flushing cache.", "log_id", s.logID, "file", s.cacheFileName)
-		err = s.deliver(proc)
-		if journalGone(s.cacheFileName, err) {
-			slog.Warn("Relay journal is no longer there to deliver; another process moved or removed it",
-				"log_id", s.logID, "file", s.cacheFileName, "error", err)
-			return
-		}
-		if err != nil {
-			// If ctx was cancelled, the error is expected (we closed the conn).
-			if s.ctx.Err() != nil {
-				slog.Info("Relay flush aborted due to session cancellation", "log_id", s.logID)
-				return
-			}
-			// A definitive refusal ends the loop. With the default
-			// reconnect_attempts of -1 there is no other exit, so without this
-			// the daemon reconnects and replays a session the upstream has
-			// already refused for as long as the process lives.
-			// Conformance: docs/logsrvd-reference/ RELAY-049.
-			if errors.Is(err, ErrUpstreamRejected) {
-				return // parked by deliver
-			}
-			slog.Error("Failed during cache flush, will retry.", "log_id", s.logID, "error", err)
-			// Back off here too, not only on the connect branch. A flush that
-			// fails after the connect succeeded — upstream error or abort, a
-			// mid-replay EOF, an operation timeout, or the cache file failing to
-			// open — is just as permanent as a refused connect, and with the
-			// default reconnect_attempts of -1 this loop never ends. Falling
-			// straight through re-connected and re-sent the entire session as
-			// fast as the round trip allowed: hundreds of upstream connections
-			// and full replays per second, one slog.Error each, until the local
-			// disk filled. C never does this. A post-connect failure there is
-			// not even re-queued in the running process (logsrvd/logsrvd.c:
-			// 108-111 re-queues only from CONNECTING), and anything that is
-			// re-queued waits relay.retry_interval — 30s by default
-			// (logsrvd/logsrvd_queue.c:194-196, logsrvd/logsrvd_conf.c:1642).
-			// Conformance: docs/logsrvd-reference/ RELAY-044, RELAY-049.
-			if !s.waitBeforeRetry(attempt) {
-				return
-			}
-			continue
-		}
-		slog.Info("Cache flush successful. Relay session finished.", "log_id", s.logID)
-		return
-	}
-
-	if s.config.ReconnectAttempts != -1 {
-		slog.Error("Relay session has exhausted all reconnect attempts. The cached log remains on disk.", "log_id", s.logID, "attempts", s.config.ReconnectAttempts)
-	}
+	slog.Info("Client session complete, queueing its journal for delivery.", "log_id", s.logID, "file", s.cacheFileName)
+	queued = true
+	deliveries.add(&delivery{
+		ctx: s.ctx, watch: s.parent, config: s.config,
+		logID: s.logID, path: s.cacheFileName, claim: s.claim, done: s.finish,
+	})
 }
 
-// deliver makes one delivery attempt over proc, which it closes, holding the
-// journal's lock for as long as the attempt lasts. A journal the upstream
-// refuses is parked before the lock is given up.
-func (s *Session) deliver(proc protocol.Processor) error {
-	if err := s.claim.relock(s.cacheFileName); err != nil {
-		_ = proc.Close() // nothing was sent over it
-		return err
+// finish gives the journal up and runs onDone. It is called once, by the runner
+// or, for a queued journal, by the delivery pool.
+func (s *Session) finish() {
+	defer close(s.finished)
+	defer s.end()
+	s.claim.release()
+	// Set done=true before firing onDone so any caller that observes
+	// IsDone() returning true after we have called onDone can rely on
+	// onDone having already run (i.e. its Deregister either happened or
+	// was a no-op because the registry entry did not yet exist).
+	s.done.Store(true)
+	if s.onDone != nil {
+		defer recoverTask("relay session onDone", "log_id", s.logID)
+		s.onDone()
 	}
-	defer s.claim.unlock()
-	err := flushAndClose(s.ctx, proc, s.cacheFileName, s.config)
-	if errors.Is(err, ErrUpstreamRejected) && s.ctx.Err() == nil {
-		deadLetter(s.cacheFileName, RejectedSuffix, err.Error())
-	}
-	return err
 }
 
 // waitForWritePhase blocks until the session stops taking messages, seals the
@@ -547,36 +505,6 @@ func (s *Session) waitForWritePhase() (completed bool) {
 // endWrite wakes the runner: nothing more will be appended.
 func (s *Session) endWrite() {
 	s.writeDoneOnce.Do(func() { close(s.writeDone) })
-}
-
-func (s *Session) calculateBackoff(attempts int) time.Duration {
-	return logsrvclient.Backoff(attempts, s.config.MaxReconnectInterval)
-}
-
-// sleepWithContext sleeps for d or returns ctx.Err() if cancellation arrives
-// first. Used for jitter splays that must respect server shutdown.
-func sleepWithContext(ctx context.Context, d time.Duration) error {
-	return logsrvclient.Sleep(ctx, d)
-}
-
-// waitBeforeRetry sleeps for the backoff belonging to the attempt that just
-// failed, and reports whether the caller should try again. It returns false only
-// when the session context was cancelled during the wait (server shutdown), in
-// which case the caller must stop — the cache file stays on disk for startup
-// orphan recovery.
-//
-// Every failed flush attempt goes through here, whatever it failed at, so no
-// error path can re-loop without a delay. See the RELAY-044 note in run().
-func (s *Session) waitBeforeRetry(attempt int) bool {
-	backoff := s.calculateBackoff(attempt)
-	slog.Info("Waiting before next upstream attempt", "log_id", s.logID, "duration", backoff)
-	select {
-	case <-s.ctx.Done():
-		slog.Info("Relay session cancelled during backoff", "log_id", s.logID)
-		return false
-	case <-time.After(backoff):
-		return true
-	}
 }
 
 // extractIoDelay returns the stream name and delay for I/O buffer messages.
@@ -770,6 +698,7 @@ func (s *Session) journalFailed(err error) error {
 // itself.
 func (s *Session) seal() error {
 	s.completed = true
+	noteWaiting(s.cacheFileName)
 	err := s.journal.close()
 	s.endWrite()
 	if err != nil {
@@ -786,15 +715,21 @@ func (s *Session) seal() error {
 func (s *Session) Close() error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if !s.closed {
+	first := !s.closed
+	if first {
 		slog.Info("Client connection closed. Relay session writer will now complete.", "log_id", s.logID)
 		s.closed = true
 	}
 	err := s.journal.close()
 	// An incomplete journal is finished with as far as this session goes, so it
 	// can be restarted as soon as Close returns. A complete one stays owned
-	// until the runner has flushed it.
+	// until the delivery pool is through with it.
 	if !s.completed {
+		// Before the release, so that a restart cancels the grace period it
+		// finds running.
+		if first {
+			s.leaveForRestart()
+		}
 		s.claim.release()
 	}
 	s.endWrite()
@@ -804,11 +739,34 @@ func (s *Session) Close() error {
 	return nil
 }
 
-// Wait blocks until the background cache writer/flusher exits. Production
-// connection cleanup deliberately does not call this; tests and coordinated
-// shutdown paths can use it when they own the session lifecycle.
+// leaveForRestart notes the journal of a session that ended without an
+// ExitMessage, and starts the grace period in which the client may resume it.
+// The caller holds s.mu.
+func (s *Session) leaveForRestart() {
+	// A failed journal is parked, not delivered.
+	if journalHasFailed(s.cacheFileName) {
+		return
+	}
+	noteWaiting(s.cacheFileName)
+	// At shutdown the journal is left to the next start.
+	if s.ctx.Err() == nil {
+		awaitRestart(s.parent, s.config, s.logID, s.cacheFileName)
+	}
+}
+
+// Wait blocks until the session's journal is delivered or given up: its runner
+// has ended and the delivery pool is through with it. Production connection
+// cleanup deliberately does not call this; tests and coordinated shutdown paths
+// can use it when they own the session lifecycle.
 func (s *Session) Wait() {
-	s.wg.Wait()
+	<-s.finished
+}
+
+// cancel stops the session: nothing more is accepted, and nothing of it is
+// delivered, queued or not.
+func (s *Session) cancel() {
+	s.end()
+	deliveries.purge()
 }
 
 // ---- Standalone Flusher for Orphaned Files ----
@@ -878,6 +836,9 @@ func ScanOrphans(cfg *config.RelayConfig) ([]string, error) {
 	if err != nil {
 		return nil, fmt.Errorf("failed to scan relay cache directory: %w", err)
 	}
+	if err := scanInventory(cfg.RelayCacheDirectory); err != nil {
+		return nil, fmt.Errorf("failed to count relay journals: %w", err)
+	}
 	return files, nil
 }
 
@@ -903,8 +864,10 @@ func RecoverOrphans(ctx context.Context, cfg *config.RelayConfig) error {
 	return FlushOrphans(ctx, cfg, files)
 }
 
-// FlushOrphans replays the given cache files upstream, at most
-// maxConcurrentFlushes at a time.
+// FlushOrphans queues the given cache files for delivery and returns once each
+// has been tried, with the errors of those first tries. One that failed and can
+// succeed later stays queued, and owned, until it is delivered or ctx is
+// cancelled.
 func FlushOrphans(ctx context.Context, cfg *config.RelayConfig, files []string) error {
 	if len(files) == 0 {
 		slog.Info("No orphaned relay files found")
@@ -912,42 +875,25 @@ func FlushOrphans(ctx context.Context, cfg *config.RelayConfig, files []string) 
 	}
 	slog.Info("Found orphaned relay files", "count", len(files))
 
-	// Bounded worker pool: spawn at most maxConcurrentFlushes goroutines, not
-	// one per file. With a stale cache from a multi-day outage `files` can run
-	// into the thousands, and the old pattern allocated a goroutine stack for
-	// every entry just to block on a 5-slot semaphore.
-	const maxConcurrentFlushes = 5
-	workers := min(maxConcurrentFlushes, len(files))
-	jobs := make(chan string, len(files))
-	errChan := make(chan error, len(files))
-
+	var (
+		flushErrors []error
+		queued      int
+		tried       = make(chan error, len(files))
+	)
 	for _, f := range files {
-		jobs <- f
-	}
-	close(jobs)
-
-	var wg sync.WaitGroup
-	for range workers {
-		wg.Go(func() {
-			for filename := range jobs {
-				// Bail between jobs on cancellation. FlushOrphanedFile is
-				// itself ctx-aware so a mid-flush cancel propagates through
-				// errChan via the returned error.
-				if err := ctx.Err(); err != nil {
-					errChan <- err
-					return
-				}
-				slog.Debug("Flushing orphaned relay file", "file", filename)
-				errChan <- flushOrphan(ctx, filename, cfg)
-			}
-		})
-	}
-	wg.Wait()
-	close(errChan)
-
-	var flushErrors []error
-	for err := range errChan {
+		d, err := claimRecovered(ctx, f, cfg)
 		if err != nil {
+			flushErrors = append(flushErrors, err)
+		}
+		if d == nil {
+			continue
+		}
+		d.done, d.firstTry = d.claim.release, tried
+		queued++
+		deliveries.add(d)
+	}
+	for range queued {
+		if err := <-tried; err != nil {
 			flushErrors = append(flushErrors, err)
 		}
 	}
@@ -959,64 +905,38 @@ func FlushOrphans(ctx context.Context, cfg *config.RelayConfig, files []string) 
 	return nil
 }
 
-// FlushOrphanedFile connects to upstream and sends the content of a single file.
-func FlushOrphanedFile(ctx context.Context, filePath string, cfg *config.RelayConfig) error {
-	slog.Info("Found orphaned relay file, attempting to flush", "path", filePath)
-
-	// A journal with a live owner is not orphaned: a session restarted it, or
-	// another worker or daemon is flushing it. A missing file means a sibling
-	// already delivered it. Both are benign skips.
+// claimRecovered takes ownership of an orphaned journal and leaves it unlocked,
+// ready to be delivered. It returns nil and no error for one that has a live
+// owner or is already gone: a session restarted it, or another worker or daemon
+// has it.
+func claimRecovered(ctx context.Context, filePath string, cfg *config.RelayConfig) (*delivery, error) {
 	claim, err := claimJournal(filePath, 0)
 	switch {
 	case errors.Is(err, errJournalInUse):
 		slog.Info("Skipping relay journal that has a live owner", "path", filePath)
-		return nil
+		return nil, nil
 	case errors.Is(err, fs.ErrNotExist):
 		slog.Debug("Orphan file already claimed by another worker", "path", filePath)
-		return nil
+		return nil, nil
 	case err != nil:
 		slog.Error("Could not claim orphaned file for flushing", "path", filePath, "error", err)
-		return fmt.Errorf("could not claim orphaned file %s: %w", filePath, err)
+		return nil, fmt.Errorf("could not claim orphaned file %s: %w", filePath, err)
 	}
-	defer claim.release()
+	claim.unlock()
+	return &delivery{ctx: ctx, watch: ctx, config: cfg, path: filePath, claim: claim, recovered: true}, nil
+}
 
-	// The .flushing name tells the next scan that a flush was interrupted.
-	flushingFileName := filePath + FlushingSuffix
-	if err := os.Rename(filePath, flushingFileName); err != nil {
-		if os.IsNotExist(err) {
-			slog.Debug("Orphan file already claimed by another worker", "path", filePath)
-			return nil
-		}
-		slog.Error("Could not rename orphaned file for flushing", "path", filePath, "error", err)
-		return fmt.Errorf("could not rename orphaned file %s: %w", filePath, err)
+// FlushOrphanedFile makes one attempt to send a single orphaned file upstream,
+// outside the delivery pool.
+func FlushOrphanedFile(ctx context.Context, filePath string, cfg *config.RelayConfig) error {
+	slog.Info("Found orphaned relay file, attempting to flush", "path", filePath)
+	d, err := claimRecovered(ctx, filePath, cfg)
+	if d == nil {
+		return err
 	}
-
-	proc, err := dialUpstream(ctx, cfg)
-	if err != nil {
-		slog.Error("Failed to connect to upstream for orphaned file flush", "path", flushingFileName, "error", err)
-		if renameErr := os.Rename(flushingFileName, filePath); renameErr != nil {
-			slog.Error("Failed to rename orphaned file back after connection failure", "path", flushingFileName, "error", renameErr)
-		}
-		return fmt.Errorf("failed to connect to upstream for %s: %w", filePath, err)
-	}
-
-	err = flushAndClose(ctx, proc, flushingFileName, cfg)
-	if err != nil {
-		// A definitive rejection is not a retryable failure. Renaming it back
-		// puts it in front of the next startup's orphan sweep, which gets the
-		// same refusal, forever. Conformance: RELAY-049.
-		if errors.Is(err, ErrUpstreamRejected) {
-			deadLetter(flushingFileName, RejectedSuffix, err.Error())
-			return fmt.Errorf("upstream refused orphaned file %s: %w", filePath, err)
-		}
-		slog.Error("Failed to flush orphaned file, renaming back", "path", flushingFileName, "error", err)
-		if renameErr := os.Rename(flushingFileName, filePath); renameErr != nil {
-			slog.Error("Failed to rename orphaned file back after flush failure", "path", flushingFileName, "error", renameErr)
-		}
-		return fmt.Errorf("failed to flush orphaned file %s: %w", filePath, err)
-	}
-	slog.Info("Successfully flushed orphaned relay file", "path", flushingFileName)
-	return nil
+	defer d.claim.release()
+	_, err = d.attempt()
+	return err
 }
 
 // retireCacheFile is called after flushFile finishes sending a cache file's
@@ -1027,6 +947,8 @@ func FlushOrphanedFile(ctx context.Context, filePath string, cfg *config.RelayCo
 func retireCacheFile(filePath string) {
 	err := os.Remove(filePath)
 	if err == nil {
+		removePeer(filePath)
+		forgetWaiting(filePath)
 		return
 	}
 	delivered := filePath + DeliveredSuffix
@@ -1039,6 +961,8 @@ func retireCacheFile(filePath string) {
 		)
 		return
 	}
+	removePeer(filePath)
+	forgetWaiting(filePath)
 	slog.Warn(
 		"Could not remove flushed cache file; renamed to sentinel to prevent re-flush",
 		"path", delivered,
@@ -1065,7 +989,8 @@ func deadLetter(filePath, suffix, reason string) {
 			"path", filePath, "reason", reason, "error", err)
 		return
 	}
-	slog.Error("Relay journal parked and will NOT be retried; the session did not reach the upstream",
+	noteParked(base, suffix)
+	slog.Warn("Relay journal parked and will NOT be retried; the session did not reach the upstream",
 		"path", target, "reason", reason)
 }
 
@@ -1086,7 +1011,9 @@ func deadLetter(filePath, suffix, reason string) {
 //     log_id for the accept (logsrvd/logsrvd_local.c:209-223, gated on
 //     new_session && log_io) and a final commit_point once the ExitMessage is
 //     stored (logsrvd/logsrvd.c handle_exit → state EXITED → commit_ev). The
-//     commit point is the durability signal, and we wait for it.
+//     commit point is the durability signal, and we wait for it. A journal with
+//     no ExitMessage has no final one: the upstream confirms what there is of
+//     it (unfinished.go) before the journal is set aside.
 //   - Event-only session (expect_iobufs=false): the upstream acknowledges
 //     nothing — handle_exit goes straight to FINISHED with the comment "No
 //     commit point to send to client, we are finished." There is no reply to
@@ -1117,10 +1044,11 @@ func flushFile(ctx context.Context, proc protocol.Processor, filePath string, cf
 // once and the file is parked, and a failure to read the file costs the upstream
 // nothing.
 func flushRecords(ctx context.Context, proc protocol.Processor, journal io.ReadSeeker, filePath string, cfg *config.RelayConfig) (outcome error) {
-	whole, damage, err := scanJournal(journal)
+	shape, damage, err := scanJournal(journal)
 	if err != nil {
 		return err
 	}
+	whole := shape.whole
 	if damage != nil {
 		slog.Warn("Relay journal is damaged; only the records before the damage are sent",
 			"file", journalKey(filePath), "offset", whole, "error", damage)
@@ -1144,6 +1072,11 @@ func flushRecords(ctx context.Context, proc protocol.Processor, journal io.ReadS
 		// ones emitted during the replay.
 		elapsed time.Duration
 		sent    bool // at least one record was written to the upstream
+		record  int  // the number of the message, as in shape
+		// For a session without an ExitMessage: the elapsed time at its last
+		// I/O record, and whether a commit point has already covered it.
+		lastIOElapsed time.Duration
+		covered       bool
 	)
 	defer func() {
 		if sent {
@@ -1166,6 +1099,18 @@ func flushRecords(ctx context.Context, proc protocol.Processor, journal io.ReadS
 		// what is sent is changed; the journal keeps the client's message.
 		if exit := msg.GetExitMsg(); exit != nil && exit.RunTime == nil {
 			exit.RunTime = &pb.TimeSpec{}
+		}
+
+		record++
+		if expectAck && !shape.ended && record == shape.lastIO {
+			lastIOElapsed = protocol.AddDelay(elapsed, protocol.DelayDuration(messageDelay(msg)))
+			// With no I/O before it, the upstream answers this record with a
+			// commit point as it is.
+			if record != shape.firstIO {
+				if covered, err = awaitCommitLull(ctx, proc, cfg, lastIOElapsed); err != nil {
+					return fmt.Errorf("upstream did not take the unfinished session; keeping cache file: %w", err)
+				}
+			}
 		}
 
 		if err := withOperationTimeout(ctx, cfg, func(opCtx context.Context) error {
@@ -1206,21 +1151,23 @@ func flushRecords(ctx context.Context, proc protocol.Processor, journal io.ReadS
 
 	case expectAck:
 		// An I/O session whose journal holds no ExitMessage: the client died
-		// mid-session, or damage hides the rest of it.
-		// The upstream is still waiting for more of a session that has no more,
-		// so no commit point is coming -- not on this attempt and not on any
-		// future one.
+		// mid-session, or damage hides the rest of it. The upstream never
+		// acknowledges the session as a whole, but it can and must confirm
+		// what there is of it before the journal stops being retried.
 		//
-		// Both of the obvious moves are wrong. Unlinking discards the only copy
-		// of a session the upstream may not have persisted, which is exactly the
-		// silent audit loss RELAY-042 is about; C unlinks only at FINISHED
-		// (logsrvd/logsrvd.c:296-305). Keeping it for retry replays the same
+		// Both of the obvious moves are wrong after that. Unlinking discards
+		// the only copy of a session the upstream holds no complete record of
+		// (RELAY-042; C unlinks only at FINISHED,
+		// logsrvd/logsrvd.c:296-305). Keeping it for retry replays the same
 		// unfinishable session on every restart, forever. So park it: the bytes
 		// stay on disk for an operator, and the loop ends.
 		// Conformance: docs/logsrvd-reference/ RELAY-042.
-		reason := "I/O session journal has no ExitMessage, so the upstream can never acknowledge it"
+		if err := confirmUnfinished(ctx, proc, cfg, shape.lastIO > 0 && !covered, lastIOElapsed); err != nil {
+			return fmt.Errorf("upstream did not take the unfinished session; keeping cache file: %w", err)
+		}
+		reason := "I/O session journal has no ExitMessage: what it holds was sent upstream, which has no complete session"
 		if damage != nil {
-			reason = fmt.Sprintf("cache file is damaged at offset %d, so the session has no ExitMessage and can never be acknowledged: %v", whole, damage)
+			reason = fmt.Sprintf("cache file is damaged at offset %d, so the session has no ExitMessage; the records before the damage were sent: %v", whole, damage)
 		}
 		deadLetter(filePath, IncompleteSuffix, reason)
 		return nil

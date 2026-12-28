@@ -53,7 +53,7 @@ func TestLoadPreservesDefaultTrueBools(t *testing.T) {
 		t.Error("log_ttyin omitted: got true, want the false default")
 	}
 
-	explicit, err := load(writeConfig(t, "log_ttyout: false\nlog_ttyin: true\n"), selfUID(t))
+	explicit, err := load(writeConfig(t, "record_users: []\nlog_ttyout: false\nlog_ttyin: true\n"), selfUID(t))
 	if err != nil {
 		t.Fatalf("load: %v", err)
 	}
@@ -72,7 +72,7 @@ func TestLoadPreservesDefaultTrueBools(t *testing.T) {
 // on top of the built-in defaults and quietly keep every name they left out. A
 // site removing lfish to harden a host would find lfish still resolved.
 func TestLoadShellsMapReplacesBuiltins(t *testing.T) {
-	cfg, err := load(writeConfig(t, "shells:\n  lbash: /bin/bash\n"), selfUID(t))
+	cfg, err := load(writeConfig(t, "record_users: []\nshells:\n  lbash: /bin/bash\n"), selfUID(t))
 	if err != nil {
 		t.Fatalf("load: %v", err)
 	}
@@ -536,6 +536,7 @@ func TestRecognizedServerKeysMatchesServerConfig(t *testing.T) {
 	want := []string{
 		"log_servers", "ca_bundle", "verify",
 		"connect_timeout", "response_timeout", "journal_directory",
+		"delivery_journal_timeout", "delivery_run_timeout",
 	}
 	got := recognizedServerKeys()
 
@@ -819,7 +820,7 @@ func TestLoadExpirationSettings(t *testing.T) {
 	if cfg.SessionExpirationReminders != "1h,15m,5m,1m" || cfg.SessionExpirationTimezone != "UTC" {
 		t.Fatalf("unexpected expiration defaults: %q, %q", cfg.SessionExpirationReminders, cfg.SessionExpirationTimezone)
 	}
-	cfg, err = LoadUnchecked(writeConfig(t, "session_expiration_reminders: \"\"\nsession_expiration_timezone: local\n"))
+	cfg, err = LoadUnchecked(writeConfig(t, "record_users: []\nsession_expiration_reminders: \"\"\nsession_expiration_timezone: local\n"))
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"os"
 	"sudosrv/internal/config"
+	"time"
 )
 
 // Settings is the resolved event-log configuration, decoupled from the YAML
@@ -134,6 +135,42 @@ func (l *Logger) Configure(s Settings) error {
 	return nil
 }
 
+// Shutdown closes the destination for good, after the writes in flight have
+// returned. Unlike Close, it does not let a later event vanish while the process
+// still runs: one that would have been written is reported, record and all, in
+// the operational log.
+// Configure installs a destination again.
+func (l *Logger) Shutdown() error {
+	l.mu.Lock()
+	previous := l.active
+	if previous == nil || previous.sink == nil {
+		l.mu.Unlock()
+		return nil // nothing was being recorded, so nothing can be missed
+	}
+	// The same selection of events, so that only those that were being
+	// recorded are reported.
+	after := *previous
+	after.sink = shutDownSink{}
+	l.active = &after
+	l.mu.Unlock()
+
+	return previous.sink.close()
+}
+
+// shutDownSink stands in for the destination after Shutdown.
+type shutDownSink struct{}
+
+// write reports a late record. It logs here rather than returning the failure,
+// which Log would report as a warning, below what an operator logging only
+// errors sees. No reconfiguration is left for this to hold up.
+func (shutDownSink) write(_ int, submitUser, line string, when time.Time, _ bool, _ time.Duration) error {
+	slog.Error("Event log: event arrived after the log was closed for shutdown and was not written to it",
+		"submituser", submitUser, "event_time", when.Format(time.RFC3339), "record", line)
+	return nil
+}
+
+func (shutDownSink) close() error { return nil }
+
 // Pending is a validated configuration with its destination open, not yet
 // installed. Exactly one of Commit or Discard takes effect; calling either
 // again does nothing.
@@ -143,7 +180,8 @@ type Pending struct {
 }
 
 // Prepare validates s and opens its destination without changing where events
-// go. A logfile that does not exist yet is created.
+// go. A logfile that does not exist yet is created, and Discard leaves it, so a
+// caller prepares after everything else that may still fail.
 func (l *Logger) Prepare(s Settings) (*Pending, error) {
 	if err := Validate(s); err != nil {
 		return nil, err
@@ -192,12 +230,14 @@ func (l *Logger) Prepare(s Settings) (*Pending, error) {
 	}}, nil
 }
 
-// Commit installs the prepared sink and closes the one it replaces.
+// Commit installs the prepared sink and closes the one it replaces. It waits for
+// the events being written to that one: as long as its destination takes them,
+// and for sinkWriteTimeout once it takes nothing.
 func (p *Pending) Commit() {
 	if p.next == nil {
 		return
 	}
-	previous := p.logger.sink.Swap(p.next)
+	previous := p.logger.replace(p.next)
 	p.next = nil
 	if previous != nil && previous.sink != nil {
 		if err := previous.sink.close(); err != nil {

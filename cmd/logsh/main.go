@@ -13,14 +13,17 @@
 package main
 
 import (
+	"context"
 	"flag"
 	"fmt"
 	"log/syslog"
 	"os"
+	"os/signal"
 	"os/user"
 	"strconv"
 	"strings"
 	"sudosrv/internal/logshell"
+	"syscall"
 )
 
 const (
@@ -55,43 +58,51 @@ const (
 
 func main() {
 	inv := logshell.ParseInvocation(os.Args)
-	switch {
-	case inv.IsAdmin():
+	if inv.IsAdmin() {
 		os.Exit(runAdmin(inv))
-	case inv.IsEntry():
-		// The root-ownership gate belongs here, on the one production path, and
-		// nowhere inside runForceCommand: see that function's doc comment.
-		cfg, err := logshell.Load(logshell.DefaultConfigPath)
-		if err != nil {
-			// No configuration means we cannot tell whether this account should
-			// be recorded, so the safe answer is the same as "recording failed".
-			// There is nothing resolved to exec, so no target.
-			os.Exit(refuse(nil, nil, fmt.Sprintf("configuration is unusable: %v", err)))
-		}
-		os.Exit(runForceCommand(cfg))
 	}
-	os.Exit(runShell(inv))
+	// The configuration path is compiled in and cannot be overridden. A login
+	// shell is exec'd with no arguments of our choosing and with an environment
+	// the user controls entirely, so honouring $LOGSH_CONFIG or a relative path
+	// would let any recorded user point logsh at a configuration of their own
+	// and switch off their own recording. The root-ownership gate belongs here,
+	// on the one production path, for the same reason.
+	os.Exit(run(inv, func() (*logshell.Config, error) {
+		return logshell.Load(logshell.DefaultConfigPath)
+	}, logshell.FallbackConfig()))
 }
 
-// runShell is the login-shell path.
+// run loads the configuration and starts whichever session inv asks for.
 //
-// The configuration path is compiled in and cannot be overridden. A login shell
-// is exec'd with no arguments of our choosing and with an environment the user
-// controls entirely, so honouring $LOGSH_CONFIG or a relative path would let any
-// recorded user point logsh at a configuration of their own and switch off their
-// own recording.
-func runShell(inv logshell.Invocation) int {
-	cfg, err := logshell.Load(logshell.DefaultConfigPath)
+// No configuration means we cannot tell whether this account should be
+// recorded, so a failed load is treated as "recording failed" under fallback,
+// which fails closed: the session is refused unless the break-glass marker is
+// in place. It still goes through runSession, which enforces certificate expiry
+// on an unrecorded session too.
+func run(inv logshell.Invocation, load func() (*logshell.Config, error), fallback *logshell.Config) int {
+	cfg, err := load()
+	unusable := ""
 	if err != nil {
-		// No configuration means we cannot tell whether this user should be
-		// recorded, so the safe answer is the same as "recording failed". Note
-		// that BreakGlassActive(nil) still works: it falls back to the
-		// compiled-in marker path precisely for this case.
-		return refuse(nil, nil, fmt.Sprintf("configuration is unusable: %v", err))
+		cfg = fallback
+		unusable = fmt.Sprintf("configuration is unusable: %v (an administrator can check it "+
+			"with `logsh -validate`; until it is repaired, a root-owned %s, in a directory only "+
+			"root can write, lets sessions in unrecorded)", err, logshell.BreakGlassPath(fallback))
 	}
+	if inv.IsEntry() {
+		return runForceCommand(cfg, unusable)
+	}
+	return runShell(cfg, inv, unusable)
+}
 
+// runShell is the login-shell path. unusable says why cfg is the fallback, and
+// is empty when the configuration loaded.
+func runShell(cfg *logshell.Config, inv logshell.Invocation, unusable string) int {
 	shellPath, err := cfg.ResolveShell(inv.Name)
 	if err != nil {
+		if unusable != "" {
+			// Only the built-in shell names are known without the file.
+			return refuse(cfg, nil, fmt.Sprintf("%s; cannot resolve a shell: %v", unusable, err))
+		}
 		// Distinct from every other failure: there is no shell to fall back to,
 		// so neither fail-open nor break-glass can rescue this. Refusing is the
 		// only available answer.
@@ -105,6 +116,7 @@ func runShell(inv logshell.Invocation) int {
 	info := policyInfoFromEnv()
 	return runSession(session{
 		Config:     cfg,
+		Unusable:   unusable,
 		Target:     targetFromInvocation(inv, shellPath),
 		Invocation: inv,
 		Info:       info,
@@ -266,6 +278,8 @@ func runAdmin(inv logshell.Invocation) int {
 	validate := fs.Bool("validate", false, "Validate the configuration and exit")
 	selftest := fs.Bool("selftest", false, "Check that this host can run logsh as a login shell, and exit")
 	showVersion := fs.Bool("version", false, "Show version information and exit")
+	deliver := fs.Bool("deliver-spool", false,
+		"Send the journals left in server.journal_directory to the log server, and exit (run as root)")
 	if err := fs.Parse(inv.Args); err != nil {
 		return exitConfig
 	}
@@ -278,6 +292,17 @@ func runAdmin(inv logshell.Invocation) int {
 		return runValidate(*configPath)
 	case *selftest:
 		return runSelftest(*configPath)
+	case *deliver:
+		// Held to the same ownership rule as a session: this run holds the
+		// host's credentials and removes records.
+		cfg, err := logshell.Load(*configPath)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "%s: %v\n", appName, err)
+			return exitConfig
+		}
+		ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+		defer stop()
+		return deliverSpool(ctx, cfg)
 	}
 
 	fmt.Fprintf(os.Stderr,
@@ -288,6 +313,25 @@ func runAdmin(inv logshell.Invocation) int {
 			"Administrative flags:\n", appName)
 	fs.PrintDefaults()
 	return exitConfig
+}
+
+// deliverSpool sends what sessions left in the spool. It fails if a delivery
+// did or was not reached, so that a timer shows it; journals waiting for a person are listed but do
+// not fail every later run.
+func deliverSpool(ctx context.Context, cfg *logshell.Config) int {
+	res, err := logshell.DeliverSpool(ctx, cfg, func(line string) {
+		fmt.Fprintf(os.Stderr, "%s: %s\n", appName, line)
+	})
+	fmt.Printf("delivered %d, failed %d, not tried %d, waiting for a person %d, in use %d\n",
+		res.Delivered, res.Failed, res.NotTried, res.Waiting, res.InUse)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "%s: %v\n", appName, err)
+		return exitGeneral
+	}
+	if res.Failed > 0 || res.NotTried > 0 {
+		return exitGeneral
+	}
+	return exitOK
 }
 
 // runValidate reports content problems and permission problems independently.
@@ -479,19 +523,6 @@ func runSelftest(path string) int {
 		// and the default route runs it. A route would be redundant.
 		fmt.Printf("ok    force_command: no internal-sftp route needed (%s runs %s)\n",
 			logshell.SshdConfigPath, subsystemProg)
-	}
-
-	if len(cfg.RecordUsers) == 0 {
-		fmt.Fprintf(os.Stderr, "warn  record_users is empty: no session would be recorded\n")
-	}
-	for _, u := range cfg.RecordUsers {
-		if _, err := user.Lookup(u); err != nil {
-			if _, numErr := strconv.Atoi(u); numErr != nil {
-				fmt.Fprintf(os.Stderr,
-					"warn  record_users[%s]: no such account on this host (list a numeric uid "+
-						"if this is an NSS-provided account)\n", u)
-			}
-		}
 	}
 
 	if logshell.BreakGlassActive(cfg) {

@@ -34,6 +34,7 @@ func rejectFor(reason string) *pb.ClientMessage {
 			{Key: "submithost", Value: &pb.InfoMessage_Strval{Strval: "web01"}},
 			{Key: "runuser", Value: &pb.InfoMessage_Strval{Strval: "root"}},
 			{Key: "command", Value: &pb.InfoMessage_Strval{Strval: "/bin/sh"}},
+			{Key: "runargv", Value: &pb.InfoMessage_Strlistval{Strlistval: &pb.InfoMessage_StringList{Strings: []string{"/bin/sh"}}}},
 		},
 	}}}
 }

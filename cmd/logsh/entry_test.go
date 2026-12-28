@@ -32,7 +32,7 @@ func TestSessionInfoFromEnvReadsWhatSshdWrote(t *testing.T) {
 	t.Setenv("SSH_CONNECTION", "10.20.30.41 51234 10.20.30.9 22")
 	t.Setenv("SSH_USER_AUTH", "")
 
-	got := sessionInfoFromEnv()
+	got := sessionInfoFromEnv(&logshell.Config{}, logshell.RequiredOwnerUID)
 	if got.SSHCommand != "internal-sftp -l INFO" {
 		t.Errorf("SSHCommand = %q", got.SSHCommand)
 	}
@@ -53,7 +53,7 @@ func TestSessionInfoFromEnvSurvivesAnEmptyEnvironment(t *testing.T) {
 	t.Setenv("SSH_CONNECTION", "")
 	t.Setenv("SSH_USER_AUTH", "")
 
-	got := sessionInfoFromEnv()
+	got := sessionInfoFromEnv(&logshell.Config{}, logshell.RequiredOwnerUID)
 	if got.SSHCommand != "" || got.SSHClient != "" || got.Auth.Method != "" {
 		t.Errorf("want a zero SessionInfo, got %+v", got)
 	}
@@ -66,7 +66,7 @@ func TestSessionInfoFromEnvMalformedSshConnection(t *testing.T) {
 	t.Setenv("SSH_ORIGINAL_COMMAND", "")
 	for _, v := range []string{"10.20.30.41", "", "   ", "a b c d e f g"} {
 		t.Setenv("SSH_CONNECTION", v)
-		_ = sessionInfoFromEnv() // must not panic
+		_ = sessionInfoFromEnv(&logshell.Config{}, logshell.RequiredOwnerUID) // must not panic
 	}
 }
 
@@ -226,7 +226,7 @@ func TestForcedCommandRoutesHelperProcess(t *testing.T) {
 	}
 	// Only returns on failure; on success runForceCommand's own passthrough has
 	// already replaced this process and nothing below runs.
-	os.Exit(runForceCommand(cfg))
+	os.Exit(runForceCommand(cfg, ""))
 }
 
 // forgedAuthFile writes an auth-info file holding a self-signed certificate.

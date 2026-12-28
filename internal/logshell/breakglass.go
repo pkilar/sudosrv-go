@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log/syslog"
 	"os"
+	"path/filepath"
 	"syscall"
 )
 
@@ -32,13 +33,24 @@ func Alertf(p syslog.Priority, format string, args ...any) {
 	fmt.Fprintf(os.Stderr, "logsh: %s\n", msg)
 }
 
+// FallbackConfig is what logsh runs under when its configuration cannot be
+// loaded: the built-in defaults, so that nothing is taken from a file that could
+// not be vouched for. They fail closed, which leaves the break-glass marker at
+// the built-in path as the only way in.
+//
+// Loading a configuration proves that only root can change its directory. No
+// such proof exists here, so BreakGlassActive checks the marker's directory too.
+func FallbackConfig() *Config {
+	cfg := DefaultConfig()
+	cfg.fallback = true
+	return cfg
+}
+
 // BreakGlassPath returns the marker path to consult.
 //
-// cfg may be nil, and that is the case this function exists for. When the
-// configuration itself is what failed to load, the configured marker path is
-// unknown, so the compiled-in default is used instead. Without that fallback a
-// syntax error in logsh.yaml would disable the very escape hatch that exists to
-// recover from a syntax error in logsh.yaml.
+// cfg may be nil or name no marker, and then the compiled-in default is used.
+// Without that a syntax error in logsh.yaml would disable the very escape hatch
+// that exists to recover from a syntax error in logsh.yaml.
 func BreakGlassPath(cfg *Config) string {
 	if cfg != nil && cfg.BreakGlassMarker != "" {
 		return cfg.BreakGlassMarker
@@ -52,6 +64,11 @@ func BreakGlassPath(cfg *Config) string {
 // honoured only when root owns it and no one else can write it -- otherwise any
 // user who could create the file could opt themselves out of being recorded,
 // which would make the whole mechanism decorative.
+//
+// Without a loaded configuration (cfg nil or from FallbackConfig) the marker's
+// directory must also be one that only root can write. Anyone who can write it
+// could otherwise rename a root-owned file, the configuration itself for one,
+// to the marker's name.
 //
 // A marker that exists but fails those checks is reported as INACTIVE and
 // alerted about loudly. Silently treating it as absent would leave an
@@ -78,6 +95,25 @@ func BreakGlassActive(cfg *Config) bool {
 		Alertf(syslog.LOG_CRIT, "break-glass marker %s is owned by uid %d with mode %04o and was "+
 			"IGNORED; it must be root-owned and not group- or world-writable, or any user could "+
 			"switch off their own recording", path, sys.Uid, st.Mode().Perm())
+		return false
+	}
+	if cfg != nil && !cfg.fallback {
+		return true
+	}
+	dir := filepath.Dir(path)
+	st, err = os.Stat(dir)
+	if err != nil {
+		Alertf(syslog.LOG_CRIT, "break-glass marker %s was IGNORED: its directory cannot be checked: %v", path, err)
+		return false
+	}
+	sys, ok = st.Sys().(*syscall.Stat_t)
+	if !ok {
+		return false
+	}
+	if sys.Uid != 0 || st.Mode().Perm()&0022 != 0 {
+		Alertf(syslog.LOG_CRIT, "break-glass marker %s was IGNORED: with no usable configuration, "+
+			"its directory %s must be root-owned and not group- or world-writable, and it is owned "+
+			"by uid %d with mode %04o", path, dir, sys.Uid, st.Mode().Perm())
 		return false
 	}
 	return true

@@ -127,8 +127,8 @@ documentation. (These are distinct from the conformance IDs in `docs/logsrvd-ref
 ## 6. Executive summary
 
 <!-- status:begin -->
-71 threats were registered by the audit. Their state now: 23 fixed, 6 partly fixed, 34 open, 3 open by design
-(these need a design change or a deployment control, not a patch) and 5 accepted for compatibility with the C
+71 threats were registered by the audit. Their state now: 40 fixed, 14 partly fixed, 12 open, 2 open by design
+(these need a design change or a deployment control, not a patch) and 3 accepted for compatibility with the C
 server. The Status column of the register in section 7 is current. The takeaways below and sections 8 and 9
 describe the code as it was audited, so that each fix can be read against the fault it closes; the protections
 that were checked and hold are listed in section 10.
@@ -136,9 +136,9 @@ that were checked and hold are listed in section 10.
 | Severity | Registered | Fixed | Partly fixed | Open | Open (design) | Accepted |
 |---|---|---|---|---|---|---|
 | Critical | 2 | 2 | 0 | 0 | 0 | 0 |
-| High | 23 | 18 | 3 | 0 | 2 | 0 |
-| Medium | 28 | 3 | 2 | 21 | 1 | 1 |
-| Low | 18 | 0 | 1 | 13 | 0 | 4 |
+| High | 23 | 19 | 2 | 0 | 2 | 0 |
+| Medium | 28 | 16 | 11 | 1 | 0 | 0 |
+| Low | 18 | 3 | 1 | 11 | 0 | 3 |
 <!-- status:end -->
 
 What an operator should take from the audit (as found; the Status column says what has changed since):
@@ -185,10 +185,10 @@ later change in this series closes the rest, or the row says what remains.
 | CONN-3 | D,R | A non-UTF-8 byte in any string (argv, cwd: legal in POSIX paths) makes the Go protobuf decoder refuse a message the C server accepts: the command is refused, or runs unlogged under `ignore_iolog_errors` | A3 | **High** | Partly fixed | `pkg/sudosrv_proto/sudo_logsrv.proto` (proto3 `string` fields) |
 | CONN-4 | R | Sub-command accept/reject and alerts sent inside a session never reach the event log; a session resumed by restart gets no exit event | A3, none | Medium | Fixed | `handler.go:473-491, 574-577` |
 | CONN-5 | T | Winsize and suspend delays, and negative rows/cols, are not validated: one record yields a timing line sudoreplay cannot parse and everything after it is hidden; in relay mode it drives elapsed time backwards | A2, A3 | Medium | Fixed | `handler.go:410-430`; `storage/session.go:1557-1596` |
-| CONN-6 | T,S | Duplicate info keys and unexpected value types bypass the length bounds (which cover only the values of 11 known keys: the number of entries and key lengths are limited only by the 2 MiB frame); the event line and `log.json` can disagree; a client can pre-seed server-owned keys such as `exit_value` | A2 | Medium | Open · PoC (part) | `handler.go:971-1006`; `storage/session.go:1240-1260` |
-| CONN-7 | D | A peer that connects and stays silent holds a connection slot forever (no deadline before the first message); 4 header bytes make the server allocate 2 MiB | A1 | Medium | Partly fixed | `server.go:264-282`; `internal/protocol/processor.go:181-193` |
-| CONN-8 | S | No authenticated identity is bound to a record or to a restart: any accepted peer may claim any `submithost`/`submituser`; peer address and certificate subject are not stored with the session | A2 | Medium | Accepted (C parity) | `handler.go:875-915, 996-1015` |
-| CONN-9 | D,R | Context cancellation does not unblock a handler waiting in `Read`: shutdown always runs into the 30 s timeout and sessions are never `Close`d (compressed streams lose their gzip trailer) | A8 | Medium | Open · PoC | `handler.go:232-290`; `server.go:347-377` |
+| CONN-6 | T,S | Duplicate info keys and unexpected value types bypass the length bounds (which cover only the values of 11 known keys: the number of entries and key lengths are limited only by the 2 MiB frame); the event line and `log.json` can disagree; a client can pre-seed server-owned keys such as `exit_value` | A2 | Medium | Partly fixed | `handler.go:971-1006`; `storage/session.go:1240-1260` |
+| CONN-7 | D | A peer that connects and stays silent holds a connection slot forever (no deadline before the first message); 4 header bytes make the server allocate 2 MiB | A1 | Medium | Fixed | `server.go:264-282`; `internal/protocol/processor.go:181-193` |
+| CONN-8 | S | No authenticated identity is bound to a record or to a restart: any accepted peer may claim any `submithost`/`submituser`; peer address and certificate subject are not stored with the session | A2 | Medium | Fixed | `handler.go:875-915, 996-1015` |
+| CONN-9 | D,R | Context cancellation does not unblock a handler waiting in `Read`: shutdown always runs into the 30 s timeout and sessions are never `Close`d (compressed streams lose their gzip trailer) | A8 | Medium | Partly fixed | `handler.go:232-290`; `server.go:347-377` |
 
 ### Local store (STOR)
 
@@ -198,12 +198,12 @@ later change in this series closes the rest, or the row says what remains.
 | STOR-2 | T,R | UUID-hierarchy layout (`iolog_dir` or `iolog_file` empty) keeps 24 bits of the UUID as the whole leaf: sessions truncate each other | none, A1 | **High** | Fixed | `storage/session.go:853-863` |
 | STOR-3 | R | `alerts`, `sub_commands` and `restarts` are arrays of objects in `log.json`; sudo's parser rejects them, so the session neither replays nor lists in sudoreplay. One `AlertMessage` hides a session from review | A2, A3, none | **High** | Fixed | `storage/session.go:1612-1663, 2008-2017` |
 | STOR-4 | D | Per-session metadata is unbounded and the whole `log.json` is rewritten and fsynced on every alert or sub-command (60 MiB of alerts caused 1.8 GiB of writes) | A1, A2 | **High** | Fixed | `storage/session.go:1611-1665, 664-690` |
-| STOR-5 | R | Write and close failures are swallowed: the client still gets `log_id` or the final `commit_point`, and `timing` is set read-only (so the log looks complete) although the exit status or sub-command is not on disk | A8 | Medium | Open · PoC | `storage/session.go:1616-1670, 2051-2070` |
-| STOR-6 | T | Resume overwrites without truncating: stale half-lines stay in `timing` and replay stops there | A2, A8 | Medium | Open · PoC | `storage/session.go:1820-1837` |
-| STOR-7 | I | Restart starts with a fresh password filter: a password re-sent after the prompt is stored in clear and overwrites the masked bytes | A2, A8 | Medium | Open · PoC | `storage/session.go:1999-2005` |
-| STOR-8 | R | Integer-list info values (`rungids`, `submitgids`) are silently dropped from `log.json` | none | Medium | Open · PoC | `storage/session.go:1243-1257`; `internal/protocol/infomsg.go:27-37` |
-| STOR-9 | T | The `%{seq}` counter restarts from zero on an empty or legacy 4-byte `seq` file, and the leaf is not created exclusively, so new sessions truncate old ones | A8 | Medium | Open · PoC (parse) | `storage/session.go:1043-1117` |
-| STOR-10 | T | A template without `%{seq}`/`%{rand}`/`XXXXXX` lets one client overwrite another's completed session (re-used directories are truncated per file, `IOLOG-049`) | A2 | Low | Accepted (C parity) | `storage/session.go:892-951, 380-448` |
+| STOR-5 | R | Write and close failures are swallowed: the client still gets `log_id` or the final `commit_point`, and `timing` is set read-only (so the log looks complete) although the exit status or sub-command is not on disk | A8 | Medium | Partly fixed | `storage/session.go:1616-1670, 2051-2070` |
+| STOR-6 | T | Resume overwrites without truncating: stale half-lines stay in `timing` and replay stops there | A2, A8 | Medium | Fixed | `storage/session.go:1820-1837` |
+| STOR-7 | I | Restart starts with a fresh password filter: a password re-sent after the prompt is stored in clear and overwrites the masked bytes | A2, A8 | Medium | Partly fixed | `storage/session.go:1999-2005` |
+| STOR-8 | R | Integer-list info values (`rungids`, `submitgids`) are silently dropped from `log.json` | none | Medium | Fixed | `storage/session.go:1243-1257`; `internal/protocol/infomsg.go:27-37` |
+| STOR-9 | T | The `%{seq}` counter restarts from zero on an empty or legacy 4-byte `seq` file, and the leaf is not created exclusively, so new sessions truncate old ones | A8 | Medium | Fixed | `storage/session.go:1043-1117` |
+| STOR-10 | T | A template without `%{seq}`/`%{rand}`/`XXXXXX` lets one client overwrite another's completed session (re-used directories are truncated per file, `IOLOG-049`) | A2 | Low | Fixed | `storage/session.go:892-951, 380-448` |
 | STOR-11 | T | A session directory that is itself a symlink is followed out of the log root (`MkdirAll` and `os.OpenRoot` resolve the leaf); `os.Root` follows symlinks that stay inside the session directory; the `seq` file is opened by path and follows symlinks; `flock` does not exclude C's `lockf` | A4 with write access to the log tree | Low | Open · PoC | `storage/session.go:157, 1019-1033` |
 | STOR-12 | T | Restart checks the current `compress` setting, not the files; numbers above 2^53 change when `log.json` is reloaded; a `log.json` containing `null` panics; `timing` is finalised 0440 regardless of `iolog_mode` | A7, tamper | Low | Open · PoC (part) | `storage/session.go:1002, 1903, 2017, 2065` |
 | STOR-13 | R | No fsync of stream or timing data before a `commit_point`: a host crash can lose acknowledged data | A8 | Low | Accepted (C parity, `IOLOG-038`) | `storage/session.go` (`writeIoEntry`) |
@@ -219,8 +219,8 @@ later change in this series closes the rest, or the row says what remains.
 | RLY-5 | R | The relay accepts and acknowledges records the store would refuse (no `submit_time`, bad suspend signal, winsize without delay); the upstream then refuses the journal and it is parked `*.rejected` with one log line | A2, A3 | **High** | Fixed | `handler.go:485`; `relay/session.go:369-371, 857-860` |
 | RLY-6 | R | Event-only journals are deleted after the last write without reading the upstream's reply: an upstream error or crash loses the only copy | A6, A8 | **High** | Partly fixed | `relay/session.go:991-1050` |
 | RLY-7 | R | A torn final record followed by a restart makes the journal undeliverable forever; a record cut exactly after its 4-byte length prefix reads as a clean end of file | A8 | **High** | Fixed | `relay/session.go:259-298, 972-983`; `internal/logsrvclient/framing.go:51-54` |
-| RLY-8 | R | A session that ends without `ExitMessage` is not forwarded until the next daemon start and is then parked `*.incomplete`; no metric, API field or alert reports parked journals | A3, A8 | Medium | Open (design, `RELAY-042`) | `relay/session.go` (`run`, `flushFile`) |
-| RLY-9 | D | One retrying flush goroutine per completed session with no cap during an upstream outage | A8 | Medium | Open · reasoned | `relay/session.go:336-399` |
+| RLY-8 | R | A session that ends without `ExitMessage` is not forwarded until the next daemon start and is then parked `*.incomplete`; no metric, API field or alert reports parked journals | A3, A8 | Medium | Partly fixed | `relay/session.go` (`run`, `flushFile`) |
+| RLY-9 | D | One retrying flush goroutine per completed session with no cap during an upstream outage | A8 | Medium | Partly fixed | `relay/session.go:336-399` |
 | RLY-10 | T | Relay restart trusts `resume_point`; orphan recovery races client restarts and can rename over a newer journal; reloading `upstream_host` or the cache directory is silently ineffective | A2, A7 | Low | Open · reasoned | `relay/session.go:291-293, 736-749`; `server.go:206-213, 477-496` |
 | RLY-11 | S,I | The upstream is trusted: a false commit point retires the journal; `tls_skip_verify` can be switched on by reload without the startup warning; plaintext to a remote upstream is accepted silently | A6, A7 | Low | Accepted / Open | `internal/logsrvclient/client.go`; `cmd/sudosrv/main.go:242-246` |
 
@@ -229,9 +229,9 @@ later change in this series closes the rest, or the row says what remains.
 | ID | STRIDE | Threat | Actor | Sev | Status | Where |
 |---|---|---|---|---|---|---|
 | EVT-1 | R | The event carries only the command path: every argument is dropped (C appends `runargv[1..]`) | none | **High** | Fixed | `internal/eventlog/eventlog.go:55-68, 126`; `handler.go:996-1001` |
-| EVT-2 | R | Shutdown closes the event log before connections drain; events in that window are dropped without error | A8 | Medium | Open · PoC | `server.go:354-365` |
-| EVT-3 | R | Reconfiguring the sink (every SIGHUP, including logrotate's) races writers and drops events | A7, A8 | Medium | Open · PoC (stress) | `internal/eventlog/configure.go:167-177` |
-| EVT-4 | T | Split syslog records carry no "(command continued)" marker: a user-chosen cwd of about 950 bytes produces a second message that reads as a separate audit record; the cut also splits UTF-8 sequences | A3 | Medium | Open · PoC | `internal/eventlog/sink.go:162-183` |
+| EVT-2 | R | Shutdown closes the event log before connections drain; events in that window are dropped without error | A8 | Medium | Partly fixed | `server.go:354-365` |
+| EVT-3 | R | Reconfiguring the sink (every SIGHUP, including logrotate's) races writers and drops events | A7, A8 | Medium | Partly fixed | `internal/eventlog/configure.go:167-177` |
+| EVT-4 | T | Split syslog records carry no "(command continued)" marker: a user-chosen cwd of about 950 bytes produces a second message that reads as a separate audit record; the cut also splits UTF-8 sequences | A3 | Medium | Fixed | `internal/eventlog/sink.go:162-183` |
 | EVT-5 | R,T | Write failures only warn, there is no fsync, an oversize datagram is dropped, `" ; "` inside a value reads as a field separator, and C1 control characters (U+0080 to U+009F) are not escaped | A3, A8 | Low | Accepted (C parity) / Open | `eventlog/sink.go:123-138, 209-226` |
 
 ### Listeners, TLS, reload, shutdown (SRV)
@@ -239,8 +239,8 @@ later change in this series closes the rest, or the row says what remains.
 | ID | STRIDE | Threat | Actor | Sev | Status | Where |
 |---|---|---|---|---|---|---|
 | SRV-1 | E | A TLS-only configuration keeps the default plaintext listener on `127.0.0.1:30343`, so local users bypass `tls_check_peer` | A4 | **High** | Fixed | `internal/config/config.go:384, 621-635`; `internal/server/listeners.go:38-43` |
-| SRV-2 | E | SIGHUP compares TLS file *paths* only: a replaced CA bundle is not re-read, so a removed CA stays trusted and a new one is refused | holder of a cert from the old CA | **High** | Partly fixed | `internal/server/tlsparams.go:98-102` |
-| SRV-3 | E | A reload that fails late is partly applied: TLS parameters and log level are already swapped, so `tls_check_peer` can be off while the log says the previous configuration was kept | A7 | Medium | Partly fixed | `server.go:402-461` |
+| SRV-2 | E | SIGHUP compares TLS file *paths* only: a replaced CA bundle is not re-read, so a removed CA stays trusted and a new one is refused | holder of a cert from the old CA | **High** | Fixed | `internal/server/tlsparams.go:98-102` |
+| SRV-3 | E | A reload that fails late is partly applied: TLS parameters and log level are already swapped, so `tls_check_peer` can be off while the log says the previous configuration was kept | A7 | Medium | Fixed | `server.go:402-461` |
 | SRV-4 | D | The accept loop of a listener removed by reload spins forever on `net.ErrClosed` (about 864,000 error lines a day) | A7 | Medium | Fixed | `server.go:241-258` |
 | SRV-5 | E | `tls_check_peer` with no CA bundle accepts any publicly issued client certificate; the cipher allow-list admits CBC-SHA1 suites | A1 | Low | Open (C parity `TLS-007`) | `internal/server/capool.go:29-31`; `config.go:53-84` |
 | SRV-6 | D | A signal channel of capacity 1 can drop SIGTERM behind a queued SIGHUP; SIGHUP before `Start()` finishes kills the process | A7 | Low | Open · reasoned | `server.go:311-312` |
@@ -249,9 +249,9 @@ later change in this series closes the rest, or the row says what remains.
 
 | ID | STRIDE | Threat | Actor | Sev | Status | Where |
 |---|---|---|---|---|---|---|
-| CFG-1 | T | Unprefixed modes whose decimal value is 511 or less (`400`, `440`) are not reinterpreted as octal: `iolog_mode: 440` yields group-writable 0660 files; group-writable effective modes pass `Validate` | A7 | Medium | Open · PoC | `config.go:774-797, 828-851` |
-| CFG-2 | T,D | `Validate` accepts relative spool and log paths, negative timeouts, a log directory under `/tmp` with no ownership check, and plaintext on a non-loopback address without a warning; `-validate` does not load keys, CA or event log | A7 | Low | Open · PoC | `config.go:617-724`; `cmd/sudosrv/main.go:127-149` |
-| API-1 | I,E | The read-only API returns `server_log_id` (the restart capability of STOR-1/RLY-3), on-disk paths and the full info map (argv, environment) of every host's sessions to any token holder | A5 | Medium | Open (design) | `internal/api/server.go:245-277, 313-334` |
+| CFG-1 | T | Unprefixed modes whose decimal value is 511 or less (`400`, `440`) are not reinterpreted as octal: `iolog_mode: 440` yields group-writable 0660 files; group-writable effective modes pass `Validate` | A7 | Medium | Fixed | `config.go:774-797, 828-851` |
+| CFG-2 | T,D | `Validate` accepts relative spool and log paths, negative timeouts, a log directory under `/tmp` with no ownership check, and plaintext on a non-loopback address without a warning; `-validate` does not load keys, CA or event log | A7 | Low | Fixed | `config.go:617-724`; `cmd/sudosrv/main.go:127-149` |
+| API-1 | I,E | The read-only API returns `server_log_id` (the restart capability of STOR-1/RLY-3), on-disk paths and the full info map (argv, environment) of every host's sessions to any token holder | A5 | Medium | Partly fixed | `internal/api/server.go:245-277, 313-334` |
 | API-2 | R,S | Authentication failures are not logged; no minimum token length; plaintext HTTP is allowed off-loopback with a warning; the token file's owner is not checked and a symlinked token file is followed; no connection cap; the API certificate is not hot-reloaded | A1, A7 | Low | Open · reasoned | `api/server.go:195-209`; `config.go:717-766` |
 
 ### logsh (LSH)
@@ -266,20 +266,20 @@ later change in this series closes the rest, or the row says what remains.
 | LSH-6 | T,R | Recorder, journal and expiry enforcer run as the recorded uid: the user can replace the journal (a forged session is delivered as genuine), delete it, or kill, stop or ptrace the recorder; `PR_SET_DUMPABLE` is not cleared | A3 | **High** | Open (design) · PoC | `logshell/sink.go:258-320`; `expiry_session.go:125-187` |
 | LSH-7 | S,T | The loopback relay port is plaintext and unauthenticated: any local user can submit sessions under any identity (forwarded upstream with the host's credentials), or bind the port while the relay is down and swallow other users' transcripts | A4 | **High** | Open (design) · reasoned | `internal/logshell/config.go:213-219`; `sink.go:150-166` |
 | LSH-8 | R | The forced command is started through the account's `$SHELL -c`, so that shell's rc files (`~/.zshenv`; `~/.bashrc` on builds that source it under sshd) run first and can set `LOGSH_SESSION` or exec elsewhere. In login-shell mode `~/.ssh/rc` runs through logsh as a non-interactive command, so only its metadata is kept | A3 after one recorded edit | Medium | Open (deployment) · reasoned | `cmd/logsh/entry.go:134-144`; `docs/logsh-forcecommand.md:24-26` |
-| LSH-9 | R,D | Invalid UTF-8, or truncation in the middle of a multi-byte character, in argv/cwd/SSH command makes the `AcceptMessage` unmarshalable: the session is refused (`fail_closed`) or runs unrecorded at the user's choice (fail-open, break-glass) | A3 | Medium | Open · PoC | `internal/logshell/record.go:305-417` |
-| LSH-10 | R | An empty or truncated config, a misspelled top-level key or a second YAML document is accepted and yields an empty `record_users`: nobody is recorded and nothing is logged | A7 | Medium | Open · PoC | `logshell/config.go:434-473` |
-| LSH-11 | D | The break-glass marker is not honoured when the configuration fails to load, which is the case it is documented for | A7 | Medium | Open · reasoned | `cmd/logsh/main.go:69, 90, 222` |
-| LSH-12 | S | Attribution can be forged: `SUDO_USER` is believed when any ancestor is merely named `sudo`; `logsh-entry` accepts an unsigned, self-made certificate through `SSH_USER_AUTH`; `record_users` by name misses a second account with the same uid | A3, A4 | Medium | Open · PoC (first) | `logshell/nested.go:80-84`; `record.go:221-240`; `authinfo.go:131-150` |
-| LSH-13 | R | The ptrace command log can be evaded (`CLONE_UNTRACED`, backgrounding), is not run for unrecorded, skipped or break-glass sessions, lets `" ; "` forge fields, truncates the tail of long commands, and stops setuid programs (sudo, su) working | A3 | Medium | Open · PoC | `logshell/exectrace.go:140-349`; `cmdlog.go:158-249`; `cmd/logsh/session.go:123-148` |
-| LSH-14 | R,D | Transport and spool: an event-only journal is deleted although the server replied with an error; `Connect` accepts an error reply as `ServerHello`; stream writes have no deadline (a stalled server freezes every recorded login); nothing shipped delivers `*.undelivered` or orphaned `*.journal` files; the spool directory's owner and mode are not checked; the expiry context cancels the final flush | A6, A8, A4 | Medium | Open · PoC (part) | `logshell/sink.go:226-231, 258-271, 329-346, 397-403, 504-507`; `logsrvclient/client.go:150-157`; `renewal.go:600-636` |
+| LSH-9 | R,D | Invalid UTF-8, or truncation in the middle of a multi-byte character, in argv/cwd/SSH command makes the `AcceptMessage` unmarshalable: the session is refused (`fail_closed`) or runs unrecorded at the user's choice (fail-open, break-glass) | A3 | Medium | Fixed | `internal/logshell/record.go:305-417` |
+| LSH-10 | R | An empty or truncated config, a misspelled top-level key or a second YAML document is accepted and yields an empty `record_users`: nobody is recorded and nothing is logged | A7 | Medium | Fixed | `logshell/config.go:434-473` |
+| LSH-11 | D | The break-glass marker is not honoured when the configuration fails to load, which is the case it is documented for | A7 | Medium | Fixed | `cmd/logsh/main.go:69, 90, 222` |
+| LSH-12 | S | Attribution can be forged: `SUDO_USER` is believed when any ancestor is merely named `sudo`; `logsh-entry` accepts an unsigned, self-made certificate through `SSH_USER_AUTH`; `record_users` by name misses a second account with the same uid | A3, A4 | Medium | Fixed | `logshell/nested.go:80-84`; `record.go:221-240`; `authinfo.go:131-150` |
+| LSH-13 | R | The ptrace command log can be evaded (`CLONE_UNTRACED`, backgrounding), is not run for unrecorded, skipped or break-glass sessions, lets `" ; "` forge fields, truncates the tail of long commands, and stops setuid programs (sudo, su) working | A3 | Medium | Partly fixed | `logshell/exectrace.go:140-349`; `cmdlog.go:158-249`; `cmd/logsh/session.go:123-148` |
+| LSH-14 | R,D | Transport and spool: an event-only journal is deleted although the server replied with an error; `Connect` accepts an error reply as `ServerHello`; stream writes have no deadline (a stalled server freezes every recorded login); nothing shipped delivers `*.undelivered` or orphaned `*.journal` files; the spool directory's owner and mode are not checked; the expiry context cancels the final flush | A6, A8, A4 | Medium | Partly fixed | `logshell/sink.go:226-231, 258-271, 329-346, 397-403, 504-507`; `logsrvclient/client.go:150-157`; `renewal.go:600-636` |
 | LSH-15 | D,T,I | `log_stdin` keeps the session (and its exit record) open until the client closes stdin; `SSL_CERT_FILE`/`SSL_CERT_DIR` from the user's environment reach the trust store; server error text is printed raw to the terminal; nothing is fsynced until logout | A3, A6 | Low | Partly fixed | `logshell/nonint.go:243-266`; `config.go:164-165`; `cmd/logsh/session.go:183` |
 
 ### Tools, packaging, CI, documentation (TOOL, PKG)
 
 | ID | STRIDE | Threat | Actor | Sev | Status | Where |
 |---|---|---|---|---|---|---|
-| TOOL-1 | I | `wiredump -content=false` still prints a preview of any buffer that follows a delay of a second or more: typically a typed password | operator | Medium | Open · PoC | `cmd/wiredump/main.go:189-195` |
-| TOOL-2 | T | wiredump prints client-controlled metadata raw (terminal escape sequences, forged rows); very large delays wrap to zero | A2, A3 | Low | Open · PoC | `cmd/wiredump/main.go:55-57, 109-142` |
+| TOOL-1 | I | `wiredump -content=false` still prints a preview of any buffer that follows a delay of a second or more: typically a typed password | operator | Medium | Fixed | `cmd/wiredump/main.go:189-195` |
+| TOOL-2 | T | wiredump prints client-controlled metadata raw (terminal escape sequences, forged rows); very large delays wrap to zero | A2, A3 | Low | Fixed | `cmd/wiredump/main.go:55-57, 109-142` |
 | PKG-1 | E | The packaged configuration listens in plaintext on `0.0.0.0:30343` with TLS commented out: every network peer is a full client | A1 | **High** | Fixed | `packaging/config/sudosrv.yaml` |
 | PKG-2 | E | The systemd unit lacks kernel, device, address-family and syscall restrictions and a umask, and grants an ambient `CAP_NET_BIND_SERVICE` the default ports do not need | daemon compromise | Low | Open | `packaging/systemd/sudosrv.service` |
 | PKG-3 | I | logrotate recreates the event log with `create 644`; `/etc/sudosrv/config.yaml` is installed 0644 and may hold an inline `api.auth_token` | A4 | Low | Open | `packaging/logrotate/sudosrv.logrotate`; `packaging/rpm/sudosrv.spec` |
@@ -516,7 +516,7 @@ The "regression test" column reflects the suite after this review, which added t
 10. `SRV-2`, `SRV-3`: reloads that take effect completely or not at all.
 11. `LSH-1` to `LSH-5`: recording that does not stop while the shell runs.
 
-**P2: next cycle**
+**P2: next cycle** (done, except item 13, which stays a design item)
 
 12. Remaining Medium rows; `CONN-8` identity binding (store peer identity, optional host-name rule).
 13. `LSH-6`, `LSH-7`: a privileged recorder daemon with peer credentials. This is a design change; decide it

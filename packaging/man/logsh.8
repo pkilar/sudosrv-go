@@ -10,6 +10,7 @@ logsh \- recording login shell for sudo I/O log servers
 .B logsh
 .RB [ \-validate ]
 .RB [ \-selftest ]
+.RB [ \-deliver\-spool ]
 .RB [ \-config
 .IR path ]
 .RB [ \-version ]
@@ -108,6 +109,23 @@ Nested logsh sessions, such as a shell in each tmux window, follow the renewed
 deadline of the outer session, and a session started after an extension is
 accepted although its inherited certificate has expired.
 .PP
+A certificate names a person in the record only when one of the CA keys in the
+file set by
+.I trusted_user_ca_keys
+signed it and it is valid when the session starts.
+Otherwise, and without the setting, the session is recorded as
+.B publickey\-cert\-unverified
+and attributed to nobody.
+logsh cannot tell whether the certificate is the one that authenticated this
+connection.
+.PP
+An entry in
+.I record_users
+matches an account name or uid; a name also matches every other account with
+the same uid.
+There is no group or wildcard syntax, and an entry that is neither a valid
+account name nor a uid in plain decimal makes the file unusable.
+.PP
 An account that is not listed in
 .I record_users
 gets its real shell with no recording and no log entry, which is what makes it
@@ -115,6 +133,13 @@ safe to install logsh fleet-wide before deciding whose sessions to record.
 Installing the package switches no account; see
 .I /usr/share/doc/logsh/logsh-deployment.md
 for the rollout and for the break-glass drill that must be rehearsed first.
+.PP
+The configuration file is read strictly. An unknown key, a second YAML
+document, an empty file, or a
+.I record_users
+that is absent or has no value makes it unusable, and sessions are then refused.
+To record nobody on purpose, write
+.BR "record_users: []" .
 .SH OPTIONS
 These are accepted only when the binary is invoked under its own name.
 .TP
@@ -126,6 +151,22 @@ unresolvable shells, and settings that would leave a session unrecorded.
 Check that this host can actually run logsh: the configuration loads, the
 mapped shells resolve, and a pseudo-terminal can be allocated. Run by the
 package maintainer scripts after installation.
+.TP
+.B \-deliver\-spool
+Send the journals that sessions left in
+.I server.journal_directory
+to the log server, and exit: those parked as
+.IR *.undelivered ,
+and those of a logsh that ended without finishing them. A journal is removed only
+once the server has acknowledged it. Run it as root from a timer or cron; the
+exit status is not 0 if a journal could not be delivered or was not reached.
+Each journal has
+.I server.delivery_journal_timeout
+(10m), and no new one is started after
+.I server.delivery_run_timeout
+(1h). A journal that root does not own is refused unless it names its owner as
+the submitting uid. SIGTERM and SIGINT interrupt the delivery in progress. The configuration file must pass the
+same ownership check as for a session.
 .TP
 .BI \-config " path"
 Configuration file to read. Default:
@@ -159,6 +200,13 @@ Break-glass marker. While this root-owned file exists, sessions proceed
 unrecorded with a critical-priority syslog alert and a banner on the terminal.
 Ignored, and alerted about, if it is not root-owned or is writable by anyone
 else.
+It also works when the configuration cannot be loaded. Then this path is used
+whatever
+.I break_glass_marker
+says, the directory must likewise be writable by root alone, only the built-in
+shell names resolve, and no
+.I force_command
+route applies. Without the marker such sessions are refused.
 .SH NOTES
 A session with no terminal, such as
 .B "ssh host bash"

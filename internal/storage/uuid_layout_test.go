@@ -243,7 +243,7 @@ func TestThreeLevelSessionStaysRestartable(t *testing.T) {
 		t.Fatalf("Close: %v", err)
 	}
 
-	restarted, err := NewRestartSession(&pb.RestartMessage{
+	restarted, err := NewRestartSession(t.Context(), &pb.RestartMessage{
 		LogId:       generateLogID(prefixTwinA, "6b/ca/0f"),
 		ResumePoint: &pb.TimeSpec{TvSec: 1},
 	}, securityConfig(logDir))
@@ -273,7 +273,7 @@ func TestUUIDLayoutLogIDNamesTheDirectoryAndRestarts(t *testing.T) {
 	}
 	assertLogIDMatchesDir(t, s.LogID(), cfg.LogDirectory, s.sessionDir)
 
-	restarted, err := NewRestartSession(&pb.RestartMessage{LogId: s.LogID(), ResumePoint: &pb.TimeSpec{TvSec: 1}}, cfg)
+	restarted, err := NewRestartSession(t.Context(), &pb.RestartMessage{LogId: s.LogID(), ResumePoint: &pb.TimeSpec{TvSec: 1}}, cfg)
 	if err != nil {
 		t.Fatalf("NewRestartSession: %v", err)
 	}

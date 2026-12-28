@@ -10,6 +10,10 @@
 #
 # Validate before deploying:   logsh -validate -config /etc/logsh/logsh.yaml
 # Check the host can run it:   logsh -selftest -config /etc/logsh/logsh.yaml
+#
+# This file is read strictly. An unknown key at any level, a second YAML
+# document, or a file with nothing in it makes the configuration unusable, and
+# logsh then refuses sessions rather than guess what was meant.
 
 # Which invocation name stands for which real shell. logsh is a multi-call
 # binary: install /usr/sbin/lbash as a symlink to it and set that as an account's
@@ -29,6 +33,18 @@ shells:
 # An entry matches either the account name or its numeric uid. Use the uid form
 # for LDAP/SSSD accounts: logsh is a static binary, so os/user cannot consult NSS
 # and would never match such an account by name.
+#
+# An entry matches the account's name or numeric uid. A name also matches every
+# other account with the same uid, so listing root records a second uid-0
+# account too.
+#
+# There is no group or wildcard syntax: an entry such as "%wheel" or "ALL", or
+# anything else that is neither an account name nor a plain decimal uid, is
+# refused, and sessions with it. -validate warns about a name that has no
+# account in /etc/passwd.
+#
+# The key is required. To record nobody on purpose, write `record_users: []`; a
+# key with nothing after it is refused.
 record_users:
   - root
 
@@ -136,11 +152,18 @@ server:
   # filenames are visible.
   #
   # Undelivered journals are parked as *.journal.undelivered and NEVER pruned:
-  # each is the only copy of a session that never reached the server. Sweep them
-  # with a timer, and never point logrotate at this directory. A journal that
-  # recording could not finish is parked as *.journal.incomplete: leave those
-  # out of the sweep, and have someone look at them.
+  # each is the only copy of a session that never reached the server. Run
+  # "logsh -deliver-spool" as root on a timer (the deployment guide has the
+  # units), and never point logrotate at this directory. A journal that
+  # recording could not finish is parked as *.journal.incomplete: delivery
+  # leaves those, and someone has to look at them.
   journal_directory: ""
+
+  # What "logsh -deliver-spool" spends on one journal, and how long a run goes
+  # on starting new ones. A journal cut off part way is parked
+  # *.journal.indeterminate for a person, so leave room for the largest.
+  # delivery_journal_timeout: 10m
+  # delivery_run_timeout: 1h
 
 # What to do when logsh finds itself inside something that may already be
 # recording. Values: metadata | skip | record.
@@ -186,21 +209,30 @@ nested_sessions: record
 
 # Command log: one syslog record per command executed in the session.
 #
-# INDEPENDENT of session recording in every direction — its own toggle, it goes
-# to LOCAL syslog rather than the log server, and it works whether the session
-# is recorded, journalled, or not recorded at all. The transcript shows what a
-# session looked like; this shows what it ran, and this is the one a SIEM can
-# grep. Every record carries SESSION=<uuid>, and the same uuid is attached to the
+# Its own toggle, and it goes to LOCAL syslog rather than the log server. It
+# runs for recorded and metadata-only sessions of the accounts in record_users;
+# NOT for other accounts, skipped nested sessions, or sessions running
+# unrecorded (fail-open, break-glass). The transcript shows what a session
+# looked like; this shows what it ran, and this is the one a SIEM can grep. Every record carries SESSION=<uuid>, and the same uuid is attached to the
 # recorded session as `logsh_session` in log.json, so the two join on it.
 #
 # Records look like:
 #   SESSION=<uuid> ; USER=root ; UID=0 ; TTY=pts/3 ; PID=4711 ; CMD=/usr/bin/vi /etc/passwd
 #
-# READ THIS BEFORE ENABLING. It is implemented with ptrace on the session's whole
-# process tree, which buys a property no shell hook can offer — it catches
-# commands run from scripts, from subshells and from inside editors, and cannot
-# be switched off from within the session — at three real costs:
+# READ THIS BEFORE ENABLING. It is BEST-EFFORT: the session user can get commands
+# past it (an untraced clone, a background job that outlives the shell, what a
+# setuid program such as sudo runs, killing logsh). Where that matters, use
+# kernel audit (auditd execve rules), which a session cannot switch off. See
+# the deployment guide for the list.
 #
+# It is implemented with ptrace on the session's process tree, which catches
+# commands run from scripts, from subshells and from inside editors, at these
+# costs:
+#
+#   * sudo, su and other setuid programs are released from the tracer as they
+#     start, so that they keep working. What they run is not logged.
+#   * For users other than root, shells are stopped at every system call to do
+#     that: shell loops that read line by line get much slower.
 #   * strace and gdb DO NOT WORK inside a recorded session. A process can have
 #     only one tracer. For an admin shell that is a genuine loss.
 #   * Every exec stops the process briefly. Unmeasurable interactively;
@@ -247,6 +279,9 @@ fail_closed: true
 # shell, key-only, gated to a bastion, alerting on every use -- that lives in
 # sshd_config, not here. Both must be drilled before rollout; untested
 # break-glass is not break-glass.
+#
+# If this file cannot be loaded, the setting below cannot be either: the marker
+# is then /etc/logsh/bypass, so think before moving it.
 break_glass_marker: /etc/logsh/bypass
 
 # Kerberos realms to strip from a certificate key ID before it is recorded as
@@ -264,6 +299,17 @@ break_glass_marker: /etc/logsh/bypass
 # exactly as the certificate carried it.
 #strip_cert_realms:
 #  - CORP.EXAMPLE.COM
+
+# The user CAs whose certificates may name a person, in the format of sshd's
+# TrustedUserCAKeys (it can be the same file). Forced-command mode only. The
+# file and its directory must be root-owned and not writable by anyone else.
+#
+# A certificate also has to be valid when the session starts.
+#
+# Unset, no certificate names anybody: the session is recorded with
+# logsh_auth_method publickey-cert-unverified and the certificate's claims under
+# logsh_unverified_cert_* keys, and logged at crit.
+#trusted_user_ca_keys: /etc/ssh/trusted_user_ca_keys
 
 # Forced-command mode: sshd runs logsh via `ForceCommand /usr/sbin/logsh-entry`,
 # so a session authenticating AS root produces a transcript even though sudo is

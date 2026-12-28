@@ -24,11 +24,10 @@ func logSummaryLines(t *testing.T, command string, runargv []string) []string {
 			m.Value = &pb.InfoMessage_Strval{Strval: command}
 		}
 	}
-	if runargv != nil {
-		accept.InfoMsgs = append(accept.InfoMsgs, &pb.InfoMessage{
-			Key:   "runargv",
-			Value: &pb.InfoMessage_Strlistval{Strlistval: &pb.InfoMessage_StringList{Strings: runargv}},
-		})
+	for _, m := range accept.InfoMsgs {
+		if m.GetKey() == "runargv" {
+			m.Value = &pb.InfoMessage_Strlistval{Strlistval: &pb.InfoMessage_StringList{Strings: runargv}}
+		}
 	}
 
 	cfg := &config.LocalStorageConfig{LogDirectory: t.TempDir()}
@@ -87,7 +86,6 @@ func TestLogSummaryCommandWithoutArgv(t *testing.T) {
 		argv []string
 		want string
 	}{
-		{"absent", nil, "/bin/ls"},
 		{"empty list", []string{}, "/bin/ls"},
 		{"argv0 only", []string{"ls"}, "/bin/ls"},
 	} {

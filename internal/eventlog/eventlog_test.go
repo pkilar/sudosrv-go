@@ -122,10 +122,7 @@ func TestSplitSyslogLine(t *testing.T) {
 	}
 	// Nothing may be dropped in the split.
 	var rejoined strings.Builder
-	for i, p := range parts {
-		if i > 0 {
-			rejoined.WriteString(" ")
-		}
+	for _, p := range parts {
 		p = strings.TrimPrefix(p, "   alice : ")
 		rejoined.WriteString(strings.TrimPrefix(p, "(command continued) "))
 	}

@@ -150,6 +150,7 @@ func TestDumpContentFlagKeepsMetadata(t *testing.T) {
 			ExpectIobufs: true,
 			InfoMsgs: []*pb.InfoMessage{
 				{Key: "command", Value: &pb.InfoMessage_Strval{Strval: "/bin/zsh"}},
+				{Key: "runargv", Value: &pb.InfoMessage_Strlistval{Strlistval: &pb.InfoMessage_StringList{Strings: []string{"/bin/zsh"}}}},
 				{Key: "ttyname", Value: &pb.InfoMessage_Strval{Strval: "/dev/pts/8"}},
 			},
 		}}},

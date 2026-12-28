@@ -108,6 +108,16 @@ timestamp in a replay renders in whatever timezone the person replaying it
 happens to be in, which is a real problem when reconstructing an incident across
 sites.
 
+**Values are recorded byte for byte.** File names, arguments and environment
+values need not be UTF-8, and logsh sends them as they are, as sudo does; bytes
+that are not UTF-8 never stop a session being recorded. Two values are
+shortened when long, and both are cut between characters rather than inside
+one: `logsh_ssh_command` is kept to 960 bytes and then ends in `...`, and a
+command log record is kept to `command_log.max_len` bytes by cutting out its
+middle: its beginning and end are kept around `...[truncated, N bytes]...`,
+where `N` is its full length. The command log shows `#`, `;`, control characters
+and bytes that are not UTF-8 as octal escapes: `#043`, `#073`, `#012`, `#377`.
+
 `TZ` is passed through verbatim when the session has it set, including the empty
 value POSIX defines as UTC. When it is unset the value is *derived* — the
 `/etc/localtime` symlink target, then `/etc/timezone`, then the zone
@@ -192,6 +202,53 @@ package lands, to catch a host whose config slipped through unconverted.
 
 ---
 
+## The configuration is read strictly
+
+A file logsh cannot account for in full is unusable, not partly applied:
+
+- an unknown key, at any level;
+- a second YAML document (a `---` with anything after it);
+- an empty file, or one holding only comments;
+- a `record_users` that is absent or empty-handed (`record_users:` with
+  nothing after it), or that has an empty entry;
+- a `record_users` entry that could never name an account.
+
+An entry is an account name (letters, digits, `_`, `-` and `.`, not starting
+with `-`, with an optional final `$`) or a uid in plain decimal. There is no
+group or wildcard syntax: `%wheel`, `ALL`, `*`, `root,alice`, a name with a
+space or an `@` in it, and numbers written as `00` or `0x0` are refused, since
+each would record nobody. An account whose name has other characters is listed
+by its uid. `-validate` also warns about a name that has no account in
+`/etc/passwd`; that is only a warning.
+
+**Recording nobody has to be written as `record_users: []`.** Earlier releases
+read each of the files above without complaint and recorded nobody, which is
+also what a truncated or half-edited file looks like.
+
+An unusable configuration (these, a syntax error, unsafe ownership, a missing
+file) is a recording failure that fails closed, whatever the file says about
+`fail_closed`. The session is refused, with a syslog alert that says why,
+unless the break-glass marker is in place, and then it runs unrecorded with the
+banner and a `crit` alert. Nothing is read from the file in that state:
+
+- the marker is **`/etc/logsh/bypass`**, even if `break_glass_marker` names
+  another path;
+- `/etc/logsh` itself must be root-owned and not group- or world-writable, or
+  the marker is ignored: whoever can write the directory could rename the
+  configuration to `bypass`;
+- only the built-in shell names (`lsh`, `lbash`, `lzsh`, `lksh`, `lfish`) can
+  be resolved, to their usual paths. An account whose shell is a name only your
+  `shells` map knows stays locked out;
+- `force_command` is not applied: a forced-command session runs the account's
+  own shell, so a transfer that depends on a route may fail;
+- certificate expiry is still enforced.
+
+So check a host's file with the new binary's `logsh -validate` **before**
+upgrading it; a file an earlier release accepted can lock recorded and
+unrecorded accounts alike out of the new one.
+
+---
+
 ## Rollout
 
 The install script enforces the ordering. Use it rather than doing these by hand.
@@ -238,6 +295,10 @@ Log in fresh. You must get a shell, a loud banner on the terminal, and a
 `crit`-priority syslog entry. Then remove the marker and confirm recording
 resumes. The marker is honoured only if root owns it and nobody else can write
 it — otherwise any user could switch off their own recording.
+
+Drill it a second time with a deliberately broken `logsh.yaml` (on the canary,
+with a root session held open). Without the marker the login must be refused
+with a message naming the marker; with it you must get in.
 
 **Path 2 — second uid-0 account.** Covers "the box is not reachable and you
 cannot create the marker."
@@ -346,9 +407,17 @@ not believed.
 
 ## Command log (optional, off by default)
 
-One syslog record per command executed in the session, independent of session
-recording — separate toggle, local syslog rather than the log server, and it runs
-whether the session is recorded, journalled, or not recorded at all.
+One syslog record per command executed in the session: a separate toggle, written
+to local syslog rather than to the log server.
+
+**It is a best-effort convenience, not a control.** A session can get commands
+past it. The control a session cannot switch off is kernel audit: add `execve`
+rules to `auditd` for the accounts that matter, for example
+
+```
+-a always,exit -F arch=b64 -S execve,execveat -F auid>=1000 -F auid!=unset -k logsh-exec
+-a always,exit -F arch=b64 -S execve,execveat -F auid=0 -k logsh-exec-root
+```
 
 ```
 SESSION=<uuid> ; USER=root ; UID=0 ; TTY=pts/3 ; PID=4711 ; CMD=/usr/bin/vi /etc/passwd
@@ -358,16 +427,72 @@ Every record carries `SESSION=<uuid>`, and the same uuid is attached to the
 recorded session as `logsh_session` in its `log.json`, so a command record and
 the transcript it came from join on one field.
 
-It is implemented with **ptrace** over the session's whole process tree. That
-buys what no shell hook can — commands run from scripts, from subshells and from
-inside editors are all caught, and it cannot be switched off from within the
-session — at three costs you must accept deliberately:
+It runs for the sessions of accounts in `record_users` that are recorded or
+logged as metadata only. It does **not** run for an account that is not listed,
+for a session skipped by `nested_sessions: skip`, or for one that runs
+unrecorded because recording was unavailable (`fail_closed: false`, the
+break-glass marker, or a configuration that cannot be loaded).
+
+Known ways a command runs without a record:
+
+- a program started with `clone(CLONE_UNTRACED)` is never traced;
+- a job left in the background when the session's shell exits is released, and
+  what it runs afterwards is not logged;
+- anything run by a setuid, setgid or file-capability program (see below);
+- a path swapped from a setuid program to another one in the instant between
+  the tracer letting go and the kernel opening it: that program runs untraced,
+  under a record naming the setuid one;
+- what a shell runs at once after a failed `exec` of a setuid program, if it
+  is a job of a shell with job control (see below);
+- a scheduler or service manager asked to run something (`systemd-run`, `at`,
+  `cron`, a `tmux` server started elsewhere) runs it outside the session;
+- killing `logsh`, which the session user is allowed to do, ends the tracing.
+
+**`sudo`, `su` and other setuid programs.** The kernel withholds their privilege
+from a traced process, so the tracer lets go just before one is executed. The
+record says so, and nothing the program or its children do is logged here:
+
+```
+SESSION=<uuid> ; USER=alice ; UID=1000 ; PID=4712 ; EXE=/usr/bin/sudo ; FOLLOW=no, setuid program: run without the tracer, what it does is not logged ; CMD=sudo -i
+```
+
+If it replaces the session's shell itself (`exec sudo -i`, or
+`ssh host sudo cmd`), the command log of that session ends with that record.
+An argument list too long to record whole is cut at 1024 arguments and 32 KiB
+an argument: the record then has a `CUT=` field with the true count and length,
+and a `...[truncated` mark where something is missing.
+
+An `exec` can fail after the tracer has let go, with an oversized environment
+for one, and bash with `shopt -s execfail` carries on. The tracer finds that
+out, attaches again, writes a record with `EXEC=failed` and logs a warning.
+Until it has attached again the shell runs nothing: it is stopped as `execve`
+returns. That stop is not used on a process that is a job of a shell with job
+control, which would see its job stop, so there what runs in the first moment
+after the failure can be missed, as can anything another process of the session
+lets through by continuing the stopped one. Where the tracer cannot attach again
+(a process that has lost its parent, under Yama `ptrace_scope` 1) or cannot
+tell what happened, the record says that it is not known whether the program ran
+and that the command log of the process ends there.
+Log what `sudo` runs with `sudo`'s own logging. To do this the tracer stops
+shells, and every new process until it executes something, at each system call.
+One case is not caught: a program other than a shell or a wrapper such as
+`env`, `nohup` or `timeout` that replaces itself with a setuid program. That
+one runs **without** its privilege, and the record carries `PRIVILEGE=lost`.
+Root's sessions need none of this: privilege is not withheld from them.
+
+It is implemented with **ptrace** over the session's process tree. That catches
+what no shell hook can — commands run from scripts, from subshells and from
+inside editors — at these costs:
 
 - **`strace` and `gdb` do not work inside a recorded session.** A process can
   have only one tracer. For an admin shell this is a real loss, and it is the
   most common reason to leave the command log off.
 - **Every exec stops the process briefly.** Invisible interactively; measurable
   in a build spawning 100k processes.
+- **For users other than root, shells are slower.** Starting processes costs
+  about half as much again, and a shell loop that makes a system call per step
+  (`while read line` from a pipe) can be many times slower. Other programs run
+  at full speed.
 - **`kernel.yama.ptrace_scope` of 2 or 3 blocks it entirely.** logsh runs
   unprivileged and cannot work around it. It warns to syslog, emits a `note`
   record in the command stream, and carries on with session recording intact —
@@ -400,6 +525,23 @@ Once the shell has already run, a delivery failure is **not** treated as a
 refusable session. The audit gap has happened and cannot be undone by refusing;
 logsh parks the journal, alerts at `crit`, and returns the user's real exit
 status.
+
+### What logsh expects of a log server
+
+- **A greeting.** A server that answers the opening message with anything but
+  `ServerHello` is not used; the next one in `log_servers` is tried.
+- **Progress.** Every read and write on the connection is bounded by
+  `response_timeout` (the connect and TLS handshake by `connect_timeout`). A
+  server that stops reading is a recording failure after that long, handled by
+  `fail_closed` as below.
+- **Acknowledgement before anything is deleted.** A journal of a session with I/O
+  is removed once the server has committed all of it. The protocol has no
+  acknowledgement for a metadata-only session, so logsh ends its side of the
+  connection and removes the journal only if the server then closes it without
+  refusing, having taken everything sent. A server that replies with an error
+  leaves the journal as `.rejected`.
+- **`server shutting down` is not a refusal.** The journal stays and is sent
+  again. A streamed session is offered once more, to the other servers first.
 
 ### Hangups and termination signals
 
@@ -439,7 +581,8 @@ Closing standard output (`>&-`) is not a failure: the Go runtime puts
 `/dev/null` in its place, and the record is complete.
 
 `SIGKILL` and `SIGSTOP` cannot be handled. The recorded user owns the recorder
-process and can send either; the journal is then left as `*.journal`.
+process and can send either; the journal is then left as `*.v2.journal`, for
+[delivery](#delivering-what-sessions-left-behind) to pick up.
 
 ### Recording that fails during a session
 
@@ -481,8 +624,8 @@ What this cannot see:
   record, and the buffer written as the connection broke may be lost without an
   error. An idle session notices nothing. The journal does not have either
   limit.
-- A server that stops reading without closing the connection produces no error;
-  the session stalls instead.
+- A server that stops reading is noticed only once something fills the
+  connection's buffers, or at the end of the session.
 - Under `fail_closed` a record is confirmed written (to the journal, or sent on
   the stream) before the bytes it covers are passed on, so a failure is known
   before they are acted on or shown. This adds some tens of microseconds to
@@ -499,8 +642,8 @@ What this cannot see:
   stays in `logsh`'s process group and only the processes still descended from
   it are killed.
 - A recorder that is killed between a failed write and the alert leaves a
-  journal with no exit record. Delivery refuses such a journal of a session with
-  I/O as `.corrupt`; an event-only one is delivered and shows no exit.
+  journal with no exit record. Delivery sets such a journal of a session with
+  I/O aside as `.incomplete`; an event-only one is delivered and shows no exit.
 
 #### File size limits
 
@@ -521,14 +664,108 @@ tell them apart:
 
 | Suffix | Meaning |
 |---|---|
-| `.undelivered` | Definitely not delivered; the retry budget ran out. Safe for a sweeper to replay. |
-| `.indeterminate` | Transmitted, but no acknowledgement came back. **Do not blindly replay.** The server may already hold it, and the protocol carries no idempotency key, so a second attempt can store the same transcript under a different log id. Reconcile against the server first. |
-| `.incomplete` | Recording failed and the journal could not be completed: a gap that nothing marks, no exit record, or a failed sync. **Never delivered automatically**; read it with `wiredump` and decide. |
-| `.corrupt` | Failed to parse — truncated, bad framing, or no opening AcceptMessage. Never replayable; kept because whatever survived is still evidence. |
+| `.undelivered` | Not delivered; the retry budget ran out. `logsh -deliver-spool` sends it. |
+| `.flushing` | Being delivered. One that stays was interrupted: the server may hold part or all of it, so treat it as `.indeterminate`. |
+| `.indeterminate` | Transmitted, but no acknowledgement came back, the delivery was cut off part way, or the file grew while it was sent. **Do not blindly replay.** The server may already hold it, and the protocol carries no idempotency key, so a second attempt can store the same transcript under a different log id. Reconcile against the server first. |
+| `.incomplete` | The journal could not be completed: a gap that nothing marks, no exit record, or a failed sync. **Never delivered automatically**; read it with `wiredump` and decide. |
+| `.corrupt` | Failed to parse — truncated, bad framing, a record holding no message (the zeros a crash can leave), or no opening AcceptMessage. Never replayable; kept because whatever survived is still evidence. |
 | `.rejected` | The server parsed it and refused. It stored nothing, so there is no duplication risk and no point retrying. |
 
-None of these is ever pruned. Sweep `.undelivered` with a timer; the rest want a
-human. **Never point logrotate at the spool directory.**
+None of these is ever pruned or written over. `.undelivered` is handled by the
+timer below; the rest want a human. **Never point logrotate at the spool
+directory.**
+
+### Delivering what sessions left behind
+
+Nothing sends a kept journal by itself. Run this as root on a timer:
+
+```sh
+logsh -deliver-spool
+```
+
+It sends every `*.undelivered` journal, and every `*.v2.journal` whose `logsh`
+has gone without finishing it, and removes one only when the server has
+acknowledged it as above. A journal that a running session or another delivery
+holds is left alone. Each outcome is printed; the exit status is not 0 if a
+journal could not be delivered or was not reached. What was not sent at all stays
+for the next run. SIGTERM and SIGINT interrupt the delivery in progress: a
+journal of which nothing was sent is put back, and one cut off part way is parked
+`.indeterminate`.
+
+A run does not let one journal keep the others waiting:
+
+- `server.delivery_journal_timeout` (default 10m) bounds what is spent on one
+  journal. One cut off by it is treated as above, so raise it where a session can
+  be too large to send in that time.
+- `server.delivery_run_timeout` (default 1h) is how long a run goes on starting
+  journals; the rest are reported and go next time. The one in progress still has
+  its own budget, so a run takes at most the two added together.
+- Each owner's first journal is sent before anybody's second, whatever the names.
+
+```ini
+# /etc/systemd/system/logsh-deliver.service
+[Unit]
+Description=Deliver logsh journals left in the spool
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/sbin/logsh -deliver-spool
+
+# /etc/systemd/system/logsh-deliver.timer
+[Unit]
+Description=Deliver logsh journals left in the spool
+
+[Timer]
+OnBootSec=5min
+OnUnitActiveSec=15min
+
+[Install]
+WantedBy=timers.target
+```
+
+```sh
+systemctl daemon-reload && systemctl enable --now logsh-deliver.timer
+```
+
+Without systemd, a line in `/etc/cron.d` does the same:
+`*/15 * * * * root /usr/sbin/logsh -deliver-spool`. On Arch the binary is in
+`/usr/bin`.
+
+- Journals named `*.journal` without `.v2` were written by an earlier logsh,
+  which did not mark the ones still being written. They are listed and left
+  alone. Once the session is over, rename one to `*.journal.undelivered`.
+- A journal belongs to the account it records, which can change or remove it
+  until it is delivered. Where that matters, leave `journal_directory` empty and
+  use a local relay that spools as root.
+
+#### Shared spools
+
+In a spool that recorded accounts can write (mode 1777), every byte and every
+file name is the writer's choice. Delivery, which runs as root, therefore holds
+them to this:
+
+- The spool is owned by root and has the sticky bit, or delivery refuses it.
+- A journal is a regular file with one name (link count 1).
+- A journal that root does not own must name its owner's uid as `submituid`,
+  must not name another uid later, and must hold only what `logsh` writes. A
+  journal that fails this is **refused**: it stays where it is, and is reported
+  and logged at `err` on every run until a person removes it.
+- A journal is read only as far as it reached when delivery claimed it. One that
+  changed before anything was sent is left for the next run; one that changed
+  while it was being sent is parked `.indeterminate` with all of its bytes.
+- Delivery claims a journal by giving it the suffix `.flushing`, and never writes
+  over a file. If that name is already taken, the journal is skipped and
+  reported, and a person has to remove what is in the way.
+
+What this does not do: `submituid` is the only thing tied to the file. An account
+chooses the rest of what its own journals say, `submituser`, `runuser` and
+`command` included. Join on `submituid` for sessions delivered from a shared
+spool, or keep the spool root's by using a local relay. A journal of a session
+under `sudo -u` to an account other than root, whose `sudo` `logsh` could verify,
+would be refused for naming the escalating user; an unprivileged `logsh` cannot
+verify `sudo`, so none is expected.
 
 ### Reading a parked journal
 
@@ -586,7 +823,9 @@ Config and spooled journals are left in place deliberately.
 - **NSS accounts.** logsh is built `CGO_ENABLED=0` so a broken dynamic linker
   cannot make a login shell unexecutable. `os/user` then cannot consult NSS, so
   list LDAP/SSSD accounts in `record_users` by **numeric uid**, not by name, or
-  they will silently go unrecorded.
+  they will silently go unrecorded. A name listed there also covers every other
+  local account with the same uid (`root` and a second uid-0 account are
+  recorded alike).
 
 ---
 

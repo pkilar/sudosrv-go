@@ -40,7 +40,7 @@ func ForwardRecord(ctx context.Context, id uuid.UUID, msg *pb.ClientMessage, cfg
 	s.phase.Store(&phaseWriting)
 
 	err = s.seal()
-	s.wg.Go(s.run)
+	go s.run()
 	if err != nil {
 		return nil, err
 	}

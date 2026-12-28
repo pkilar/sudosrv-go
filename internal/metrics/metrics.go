@@ -31,6 +31,12 @@ type Metrics struct {
 	connectionPanics atomic.Int64
 	backgroundPanics atomic.Int64
 
+	// Relay journals no session is writing; see relay.JournalCounts.
+	relayJournalsWaiting    atomic.Int64
+	relayJournalsRejected   atomic.Int64
+	relayJournalsIncomplete atomic.Int64
+	relayJournalsFailed     atomic.Int64
+
 	serverStartUnixNano atomic.Int64
 }
 
@@ -97,6 +103,15 @@ func (m *Metrics) IncrementBackgroundPanics() {
 	m.backgroundPanics.Add(1)
 }
 
+// SetRelayJournals records how many relay journals are waiting to be delivered
+// and how many are parked, by kind. These are levels, not running totals.
+func (m *Metrics) SetRelayJournals(waiting, rejected, incomplete, failed int64) {
+	m.relayJournalsWaiting.Store(waiting)
+	m.relayJournalsRejected.Store(rejected)
+	m.relayJournalsIncomplete.Store(incomplete)
+	m.relayJournalsFailed.Store(failed)
+}
+
 // Getters for safe reading
 func (m *Metrics) GetTotalConnections() int64 {
 	return m.totalConnections.Load()
@@ -142,6 +157,22 @@ func (m *Metrics) GetBackgroundPanics() int64 {
 	return m.backgroundPanics.Load()
 }
 
+func (m *Metrics) GetRelayJournalsWaiting() int64 {
+	return m.relayJournalsWaiting.Load()
+}
+
+func (m *Metrics) GetRelayJournalsRejected() int64 {
+	return m.relayJournalsRejected.Load()
+}
+
+func (m *Metrics) GetRelayJournalsIncomplete() int64 {
+	return m.relayJournalsIncomplete.Load()
+}
+
+func (m *Metrics) GetRelayJournalsFailed() int64 {
+	return m.relayJournalsFailed.Load()
+}
+
 func (m *Metrics) GetUptime() time.Duration {
 	return time.Since(time.Unix(0, m.serverStartUnixNano.Load()))
 }
@@ -159,5 +190,6 @@ func (m *Metrics) Reset() {
 	m.messageErrors.Store(0)
 	m.connectionPanics.Store(0)
 	m.backgroundPanics.Store(0)
+	m.SetRelayJournals(0, 0, 0, 0)
 	m.serverStartUnixNano.Store(time.Now().UnixNano())
 }

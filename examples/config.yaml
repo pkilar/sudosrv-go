@@ -7,8 +7,8 @@ server:
   # listener. tls_check_peer is refused with a plaintext listener off loopback.
   listen_address: "127.0.0.1:30343"
 #  listen_address_tls: "0.0.0.0:30344"
-#  tls_cert_file: "server.crt" # Required if listen_address_tls is set
-#  tls_key_file: "server.key"  # Required if listen_address_tls is set
+#  tls_cert_file: "/etc/sudosrv/server.crt" # Required if listen_address_tls is set
+#  tls_key_file: "/etc/sudosrv/server.key"  # Required if listen_address_tls is set
   # idle_timeout: disabled by default, matching sudo_logsrvd, which never
   # disconnects an idle client. Leave it unset unless you truly need a deadline:
   # sudo treats a lost log connection as fatal to the COMMAND (its
@@ -16,7 +16,10 @@ server:
   # session the user's shell is killed, not just its log truncated.
   # idle_timeout: 30m
   # tls_check_peer: false       # true = require and verify a client certificate
-  # tls_cacert_file: "ca.pem"   # CA bundle for client certs; empty = system trust store
+  # tls_check_submithost: false # true = refuse an accept whose submithost is not a
+  #                             # DNS name or IP of that certificate (needs
+  #                             # tls_check_peer; not for a server behind a relay)
+  # tls_cacert_file: "/etc/sudosrv/ca.pem"   # CA bundle for client certs; empty = system trust store
   # tls_ciphers_v12:            # TLS 1.2 suites by IANA name; unset = Go's default
   #   - "TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384"
   #   - "TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384"
@@ -35,7 +38,16 @@ server:
 
 # Settings for when server.mode is "local"
 local_storage:
+  # /tmp is only for trying the server out. In service, use a directory that the
+  # server's user owns and nobody else can write to.
   log_directory: "/tmp/gosudo-io"
+  # iolog_dir and iolog_file name the directory of each session; these are the
+  # defaults. Keep %{seq}, %{rand} or a trailing XXXXXX in one of them. Without
+  # one, sessions that expand to the same path share a directory and each later
+  # one replaces the files of the earlier ones, as in sudo_logsrvd. The server
+  # warns about that when it loads the configuration.
+  # iolog_dir: "%{LIVEDIR}/%{user}"
+  # iolog_file: "%{seq}"
   # iolog_mode: 0600            # single knob, as in sudo_logsrvd. The file mode
   #                             # and directory mode are DERIVED from it: owner
   #                             # read+write are always forced on, only the
@@ -45,6 +57,10 @@ local_storage:
   #                             # 0640 -> file 0640, dir 0750.
   # dir_permissions / file_permissions are DEPRECATED overrides kept so existing
   # configs keep loading. Setting either pins that one mode and warns at startup.
+  # All three are read as octal, as sudoers reads them: 440, 0440 and 0o440 are
+  # the same mode. Text that is not octal, or above 0777, is refused at load. So
+  # is a mode that is world-readable, world-writable or group-writable; the last
+  # is stricter than sudo_logsrvd.
   #
   # passprompt_regex REPLACES the built-in multi-locale prompt set rather than
   # adding to it, matching sudo_logsrvd. Leave it unset to keep the built-ins.
@@ -88,6 +104,12 @@ local_storage:
 # operational log and from the I/O session transcripts. Defaults to syslog, as
 # sudo_logsrvd does, so SIEM rules written against that stream keep working.
 # Set log_type to "none" to turn it off entirely.
+# A reload (SIGHUP) waits for the events being written, so none is lost to it,
+# and a syslog daemon that is slow but still reading loses none either. One that
+# has taken nothing for 10 seconds counts as stopped, and the events waiting for
+# it are given up. An event the destination does not take is written, with its
+# record, at ERROR in this daemon's own log. The logfile must be a regular file;
+# one another process keeps locked is written after 10 seconds without the lock.
 #eventlog:
 #  log_type: "syslog"       # none | syslog | logfile
 #  log_format: "sudo"       # sudo (KEY=value line) | json (one compact object per line)
@@ -100,7 +122,8 @@ local_storage:
 #  reject_priority: "alert"
 #  alert_priority: "alert"  # also reports commands the server refused to record
 #  maxlen: 960              # sudo-format lines longer than this are split, each further
-#                           # message marked "(command continued)"; json is not split
+#                           # message marked "(command continued)"; json is not split.
+#                           # Too small for the user name and marker: sent unsplit.
 #logfile:
 #  path: "/var/log/sudo.log"
 #  time_format: "Jan _2 15:04:05"   # Go layout, NOT strftime ("%h %e %T" in sudo)
@@ -111,5 +134,7 @@ local_storage:
 #  listen_address: "127.0.0.1:30345"
 #  auth_token_file: "/etc/sudosrv/api.token"  # preferred; file content is the bearer token
 #  # auth_token: "raw-token-here"             # alternative; inline (discouraged for prod)
-#  # tls_cert_file: "api.crt"                 # optional TLS for the API listener
-#  # tls_key_file:  "api.key"
+#  # tls_cert_file: "/etc/sudosrv/api.crt"    # optional TLS for the API listener
+#  # tls_key_file:  "/etc/sudosrv/api.key"
+#  # expose_sensitive_fields: false           # true = session responses also carry the
+#  #                                          # environment and the server's paths

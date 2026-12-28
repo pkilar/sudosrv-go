@@ -22,6 +22,7 @@ import (
 	"sudosrv/internal/storage"
 	pb "sudosrv/pkg/sudosrv_proto"
 	"sync"
+	"syscall"
 	"time"
 
 	"uuid"
@@ -54,6 +55,9 @@ type Handler struct {
 	// finished is set once a reject or alert that opened no session has been
 	// stored: C's FINISHED state, in which every further message is refused.
 	finished bool
+	// reportedIncomplete is set once the event log has been told that the
+	// session's transcript could not be stored.
+	reportedIncomplete bool
 	// finishedLinger is how long a finished connection is still read, so that
 	// such a message gets its error. Replaced in tests.
 	finishedLinger time.Duration
@@ -95,6 +99,13 @@ type logIDProvider interface {
 // and the handler must clean up.
 type doneNotifier interface {
 	IsDone() bool
+}
+
+// backgroundSession is a session with work of its own, which Wait waits for and
+// which stops when the handler's context is cancelled.
+type backgroundSession interface {
+	doneNotifier
+	Wait()
 }
 
 // Rate limiter parameters. A single client connection is allowed to sustain
@@ -178,10 +189,10 @@ func NewHandlerWithContext(ctx context.Context, conn net.Conn, cfg *config.Confi
 	// Each passes its result through asSessionHandler: a constructor's nil
 	// pointer must never reach a SessionHandler.
 	h.sessionFactories.newLocalStorageSession = func(sessionUUID uuid.UUID, acceptMsg *pb.AcceptMessage, localCfg *config.LocalStorageConfig) (SessionHandler, error) {
-		return asSessionHandler(storage.NewSession(sessionUUID, acceptMsg, localCfg))
+		return asSessionHandler(storage.NewSession(sessionUUID, acceptMsg, localCfg, storage.WithPeer(h.peer())))
 	}
 	h.sessionFactories.newLocalEventSession = func(sessionUUID uuid.UUID, acceptMsg *pb.AcceptMessage, localCfg *config.LocalStorageConfig) (SessionHandler, error) {
-		return asSessionHandler(storage.NewEventSession(sessionUUID, acceptMsg, localCfg))
+		return asSessionHandler(storage.NewEventSession(sessionUUID, acceptMsg, localCfg, storage.WithPeer(h.peer())))
 	}
 	h.sessionFactories.newRelaySession = func(sessionUUID uuid.UUID, acceptMsg *pb.AcceptMessage, relayCfg *config.RelayConfig) (SessionHandler, error) {
 		// onDone is invoked from the relay's background runner goroutine
@@ -198,10 +209,10 @@ func NewHandlerWithContext(ctx context.Context, conn net.Conn, cfg *config.Confi
 			h.registry.Deregister(sid)
 			metrics.Global.DecrementActiveSessions()
 		}
-		return asSessionHandler(relay.NewSession(h.ctx, sessionUUID, acceptMsg, relayCfg, onDone))
+		return asSessionHandler(relay.NewSession(h.ctx, sessionUUID, acceptMsg, relayCfg, onDone, relay.WithPeer(h.peer())))
 	}
 	h.sessionFactories.newLocalRestartSession = func(restartMsg *pb.RestartMessage, localCfg *config.LocalStorageConfig) (SessionHandler, error) {
-		return asSessionHandler(storage.NewRestartSession(restartMsg, localCfg))
+		return asSessionHandler(storage.NewRestartSession(h.ctx, restartMsg, localCfg, storage.WithPeer(h.peer())))
 	}
 	h.sessionFactories.newRelayRestartSession = func(restartMsg *pb.RestartMessage, relayCfg *config.RelayConfig) (SessionHandler, error) {
 		// Like newRelaySession, the relay restart session self-deregisters when
@@ -214,7 +225,7 @@ func NewHandlerWithContext(ctx context.Context, conn net.Conn, cfg *config.Confi
 			}
 			metrics.Global.DecrementActiveSessions()
 		}
-		return asSessionHandler(relay.NewRestartSession(h.ctx, restartMsg, relayCfg, onDone))
+		return asSessionHandler(relay.NewRestartSession(h.ctx, restartMsg, relayCfg, onDone, relay.WithPeer(h.peer())))
 	}
 	return h
 }
@@ -251,9 +262,19 @@ func (h *Handler) Handle() {
 			if err := h.session.Close(); err != nil {
 				slog.Error("Failed to close session", "error", err, "remote_addr", h.conn.RemoteAddr())
 			}
+			// At shutdown the process exits once the handlers have returned, so
+			// stay until the session's background work has stopped too. At any
+			// other time it carries on without the connection.
+			if background, ok := h.session.(backgroundSession); ok && h.ctx.Err() != nil {
+				background.Wait()
+			}
 		}
 		if err := h.processor.Close(); err != nil {
-			slog.Error("Failed to close processor", "error", err, "remote_addr", h.conn.RemoteAddr())
+			level := slog.LevelError
+			if peerGone(err) {
+				level = slog.LevelDebug
+			}
+			slog.Log(context.Background(), level, "Failed to close processor", "error", err, "remote_addr", h.conn.RemoteAddr())
 		}
 		slog.Info("Connection closed", "remote_addr", h.conn.RemoteAddr(),
 			"active_connections", metrics.Global.GetActiveConnections(), "active_sessions", metrics.Global.GetActiveSessions())
@@ -266,6 +287,10 @@ func (h *Handler) Handle() {
 	// max_connections slots forever. C bounds the handshake with the same
 	// [server] timeout it uses for writes. Conformance: TLS-022, ARCH-032.
 	if err := h.handshakeTLS(); err != nil {
+		if h.ctx.Err() != nil && errors.Is(err, context.Canceled) {
+			slog.Debug("TLS handshake cut off by the shutdown", "remote_addr", h.conn.RemoteAddr())
+			return
+		}
 		slog.Warn("TLS handshake failed", "error", err, "remote_addr", h.conn.RemoteAddr())
 		metrics.Global.IncrementFailedConnections()
 		return
@@ -366,9 +391,6 @@ func (h *Handler) Handle() {
 
 		serverMsg, err := h.processMessage(clientMsg)
 		if err != nil {
-			metrics.Global.IncrementMessageErrors()
-			slog.Error("Error processing message", "error", err, "remote_addr", h.conn.RemoteAddr(),
-				"message_errors", metrics.Global.GetMessageErrors())
 			// Attempt to send a fatal error to the client. A state-machine
 			// violation carries C's own wire text so the peer is told what it
 			// did wrong instead of being blamed for a server fault; anything
@@ -383,8 +405,16 @@ func (h *Handler) Handle() {
 			}
 			// A failure caused by the shutdown itself says nothing against what
 			// was sent, and must not be taken for a refusal.
-			if h.ctx.Err() != nil && errText == "Internal Server Error" {
+			shuttingDown := h.ctx.Err() != nil && errText == "Internal Server Error"
+			if shuttingDown {
 				errText = logsrvclient.ShutdownReason
+			}
+			if shuttingDown && errors.Is(err, context.Canceled) {
+				slog.Info("Message abandoned by the shutdown", "error", err, "remote_addr", h.conn.RemoteAddr())
+			} else {
+				metrics.Global.IncrementMessageErrors()
+				slog.Error("Error processing message", "error", err, "remote_addr", h.conn.RemoteAddr(),
+					"message_errors", metrics.Global.GetMessageErrors())
 			}
 			errMsg := &pb.ServerMessage{Type: &pb.ServerMessage_Error{Error: errText}}
 			_ = h.writeServerMessage(errMsg)
@@ -395,6 +425,10 @@ func (h *Handler) Handle() {
 
 		if serverMsg != nil {
 			if err := h.writeServerMessage(serverMsg); err != nil {
+				if h.ctx.Err() != nil && errors.Is(err, os.ErrDeadlineExceeded) {
+					slog.Info("Client did not take the reply before the shutdown", "error", err, "remote_addr", h.conn.RemoteAddr())
+					return
+				}
 				slog.Error("Failed to write server message", "error", err, "remote_addr", h.conn.RemoteAddr())
 				return
 			}
@@ -476,7 +510,30 @@ func (h *Handler) writeServerMessage(msg *pb.ServerMessage) error {
 	// going, still has to be sent.
 	ctx, cancel := h.boundByServerTimeout(context.WithoutCancel(h.ctx))
 	defer cancel()
+	// The deadline set when the shutdown began may have run out while the
+	// message being answered was stored, so each later write gets its own.
+	if h.ctx.Err() != nil {
+		if err := h.conn.SetWriteDeadline(time.Now().Add(shutdownWriteTimeout)); err != nil {
+			slog.Debug("Failed to set the write deadline for shutdown", "error", err, "remote_addr", h.conn.RemoteAddr())
+		}
+	}
 	return h.processor.WriteServerMessageContext(ctx, msg)
+}
+
+// peerGone reports whether an error from closing a connection only says that
+// the peer had already abandoned it or stopped answering, or that it was closed
+// already, as a cancelled TLS handshake leaves it. None of those is a fault of
+// this server.
+func peerGone(err error) bool {
+	for _, target := range []error{
+		net.ErrClosed, io.ErrClosedPipe, os.ErrDeadlineExceeded,
+		syscall.EPIPE, syscall.ECONNRESET, syscall.ETIMEDOUT,
+	} {
+		if errors.Is(err, target) {
+			return true
+		}
+	}
+	return false
 }
 
 // handshakeTLS completes the TLS handshake under server_timeout, or returns nil
@@ -576,8 +633,13 @@ func (h *Handler) dispatchMessage(clientMsg *pb.ClientMessage) (*pb.ServerMessag
 		if err := protocol.ValidateClientMessage(clientMsg, open); err != nil {
 			return nil, err
 		}
-		h.emitSessionEvent(clientMsg)
-		return h.session.HandleClientMessage(clientMsg)
+		h.warnIgnoredInfo(clientMsg)
+		if accept := clientMsg.GetAcceptMsg(); accept != nil {
+			if err := h.checkSubmitHost(accept); err != nil {
+				return h.refuseSubmitHost(err), nil
+			}
+		}
+		return h.storeInSession(clientMsg)
 	}
 
 	// These are recorded or acted on, so they are checked before anything is
@@ -589,6 +651,7 @@ func (h *Handler) dispatchMessage(clientMsg *pb.ClientMessage) (*pb.ServerMessag
 		if err := protocol.ValidateClientMessage(clientMsg, protocol.NoSession); err != nil {
 			return nil, err
 		}
+		h.warnIgnoredInfo(clientMsg)
 	}
 
 	// Handle pre-session messages
@@ -599,6 +662,9 @@ func (h *Handler) dispatchMessage(clientMsg *pb.ClientMessage) (*pb.ServerMessag
 
 	case *pb.ClientMessage_AcceptMsg:
 		slog.Info("Received AcceptMessage", "expect_io", event.AcceptMsg.ExpectIobufs, "remote_addr", h.conn.RemoteAddr())
+		if err := h.checkSubmitHost(event.AcceptMsg); err != nil {
+			return h.refuseSubmitHost(err), nil
+		}
 		return h.handleAccept(event.AcceptMsg)
 
 	case *pb.ClientMessage_AlertMsg:
@@ -665,10 +731,57 @@ func (h *Handler) emitEvent(t eventlog.EventType, info *eventInfo, reason string
 	eventlog.Global.Log(e)
 }
 
+// storeInSession hands a message to the running session and only then writes
+// what it reports to the event log, which must not claim a record that is not
+// on disk. A message that could not be stored leaves an alert instead, and one
+// that was stored without the session being sealed leaves both.
+func (h *Handler) storeInSession(clientMsg *pb.ClientMessage) (*pb.ServerMessage, error) {
+	returned := false
+	defer func() {
+		if returned {
+			return
+		}
+		// A panic is passing through, which processMessage does not see.
+		const cause = "the server failed while storing it"
+		if accept := clientMsg.GetAcceptMsg(); accept != nil {
+			h.recordRefusal(accept, true, cause)
+		}
+		h.recordUnstored(clientMsg, cause)
+	}()
+	resp, err := h.session.HandleClientMessage(clientMsg)
+	returned = true
+	switch {
+	case errors.Is(err, storage.ErrNotSealed):
+		// The message is stored, so the event log gets it as usual.
+		h.emitSessionEvent(clientMsg)
+		h.recordUnsealed(err.Error())
+	case err != nil:
+		h.recordUnstored(clientMsg, err.Error())
+	case resp.GetError() != "":
+		h.recordUnstored(clientMsg, resp.GetError())
+	default:
+		h.emitSessionEvent(clientMsg)
+	}
+	return resp, err
+}
+
+// warnIgnoredInfo reports, once for the message, the info entries that no
+// record of it will hold.
+func (h *Handler) warnIgnoredInfo(clientMsg *pb.ClientMessage) {
+	keys := protocol.IgnoredInfoKeys(clientMsg)
+	if len(keys) == 0 {
+		return
+	}
+	for i, key := range keys {
+		keys[i] = eventlog.EscapeInvalidUTF8(key)
+	}
+	slog.Warn("InfoMessage entries not recorded: no value, or not one their key takes",
+		"keys", keys, "remote_addr", h.conn.RemoteAddr())
+}
+
 // emitSessionEvent records what a message inside a running session reports: a
 // sub-command's accept or reject, an alert, or the command's exit. C logs each
-// of them (logsrvd/logsrvd_local.c). It runs before the session stores the
-// message, so a failure to store does not lose the audit line too.
+// of them (logsrvd/logsrvd_local.c).
 func (h *Handler) emitSessionEvent(clientMsg *pb.ClientMessage) {
 	switch m := clientMsg.Type.(type) {
 	case *pb.ClientMessage_AcceptMsg:
@@ -797,6 +910,13 @@ func (h *Handler) registerRestartSession(restartMsg *pb.RestartMessage, mode str
 		RemoteAddr:  h.conn.RemoteAddr().String(),
 		StartedAt:   h.startedAt,
 		Info:        map[string]any{"event_type": "restart"},
+	}
+	// The UUID is what the management API calls the session; the log_id that
+	// keys the registry here is not shown to it.
+	if id, _, err := storage.DecodeLogID(h.sessionID); err != nil {
+		slog.Error("Resumed session has a log_id without a UUID", "error", err)
+	} else {
+		info.SessionUUID = id
 	}
 	if rt := restartMsg.GetResumePoint(); rt != nil {
 		info.Info["resume_point"] = time.Unix(rt.TvSec, int64(rt.TvNsec)).UTC().Format(time.RFC3339Nano)
@@ -988,8 +1108,9 @@ func (h *Handler) handleReject(rejectMsg *pb.RejectMessage) (*pb.ServerMessage, 
 
 	// Build the event record
 	eventRecord := map[string]any{
-		"event_type": "reject",
-		"reason":     rejectMsg.GetReason(),
+		"event_type":  "reject",
+		"reason":      rejectMsg.GetReason(),
+		"server_peer": h.peer(),
 	}
 	if st := rejectMsg.GetSubmitTime(); st != nil {
 		eventRecord["submit_time"] = time.Unix(st.TvSec, int64(st.TvNsec)).UTC().Format(time.RFC3339Nano)
@@ -1027,7 +1148,11 @@ func (h *Handler) handleReject(rejectMsg *pb.RejectMessage) (*pb.ServerMessage, 
 // response is nil unless require_upstream refuses the record, as it would an
 // accept.
 func (h *Handler) forwardRecord(msg *pb.ClientMessage) (*pb.ServerMessage, error) {
-	_, err := relay.ForwardRecord(h.ctx, h.newRecordID(), msg, &h.config.Relay)
+	record, err := relay.ForwardRecord(h.ctx, h.newRecordID(), msg, &h.config.Relay)
+	if record != nil {
+		// Journalled. The upstream will know it as coming from this relay.
+		h.logPeer(record.LogID())
+	}
 	if errors.Is(err, relay.ErrUpstreamUnreachable) {
 		return h.refuseUnauditable(), nil
 	}
@@ -1040,12 +1165,14 @@ func (h *Handler) handleRestart(restartMsg *pb.RestartMessage) (*pb.ServerMessag
 	case "local":
 		session, err := h.sessionFactories.newLocalRestartSession(restartMsg, &h.config.LocalStorage)
 		if err != nil {
+			h.reportRefusedResume(restartMsg, err)
 			return nil, fmt.Errorf("failed to create restart session: %w", err)
 		}
 		h.session = session
 		h.logID = restartMsg.GetLogId()
 		h.recallAccept()
 		h.registerRestartSession(restartMsg, "local")
+		h.logPeer(h.logID)
 		metrics.Global.IncrementSessions()
 		metrics.Global.IncrementLocalSessions()
 		slog.Info("Resumed local storage session via restart",
@@ -1059,12 +1186,14 @@ func (h *Handler) handleRestart(restartMsg *pb.RestartMessage) (*pb.ServerMessag
 		// session and the client holds a relay-local log_id.
 		session, err := h.sessionFactories.newRelayRestartSession(restartMsg, &h.config.Relay)
 		if err != nil {
+			h.reportRefusedResume(restartMsg, err)
 			return nil, fmt.Errorf("failed to resume relay session: %w", err)
 		}
 		h.session = session
 		h.logID = restartMsg.GetLogId()
 		h.recallAccept()
 		h.registerRestartSession(restartMsg, "relay")
+		h.logPeer(h.logID)
 		metrics.Global.IncrementSessions()
 		metrics.Global.IncrementRelaySessions()
 		slog.Info("Resumed relay session via restart",
@@ -1125,6 +1254,7 @@ func (h *Handler) handleAccept(acceptMsg *pb.AcceptMessage) (*pb.ServerMessage, 
 		h.session = session
 		h.refreshLogIDFromSession()
 		h.registerSession(sessionUUID, "local", acceptMsg)
+		h.logPeer(h.logID)
 		metrics.Global.IncrementSessions()
 		metrics.Global.IncrementLocalSessions()
 		slog.Info("Started local storage session", "log_id", h.logID,
@@ -1145,6 +1275,7 @@ func (h *Handler) handleAccept(acceptMsg *pb.AcceptMessage) (*pb.ServerMessage, 
 		h.session = session
 		h.refreshLogIDFromSession()
 		h.registerSession(sessionUUID, "relay", acceptMsg)
+		h.logPeer(h.logID)
 		metrics.Global.IncrementSessions()
 		metrics.Global.IncrementRelaySessions()
 		slog.Info("Started relay session", "log_id", h.logID, "upstream", h.config.Relay.UpstreamHost,
@@ -1181,6 +1312,7 @@ func (h *Handler) handleEventOnlyAccept(sessionUUID uuid.UUID, acceptMsg *pb.Acc
 		h.session = session
 		h.refreshLogIDFromSession()
 		h.registerSession(sessionUUID, "local", acceptMsg)
+		h.logPeer(h.logID)
 		metrics.Global.IncrementSessions()
 		metrics.Global.IncrementLocalSessions()
 		slog.Info("Started local event-only session", "log_id", h.logID,
@@ -1200,6 +1332,7 @@ func (h *Handler) handleEventOnlyAccept(sessionUUID uuid.UUID, acceptMsg *pb.Acc
 		h.session = session
 		h.refreshLogIDFromSession()
 		h.registerSession(sessionUUID, "relay", acceptMsg)
+		h.logPeer(h.logID)
 		metrics.Global.IncrementSessions()
 		metrics.Global.IncrementRelaySessions()
 		slog.Info("Started relay event-only session", "log_id", h.logID, "upstream", h.config.Relay.UpstreamHost,

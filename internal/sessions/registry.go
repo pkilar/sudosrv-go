@@ -156,6 +156,18 @@ func (r *Registry) Get(id string) (SessionInfo, bool) {
 // Snapshot returns copies of the active sessions, sorted by StartedAt
 // descending (newest first). The returned slice is decoupled from the
 // underlying map; callers may iterate without holding the registry lock.
+// ByUUID returns the session with that UUID, the newest if there are several:
+// one that was resumed may still be listed beside the one resuming it. Unlike
+// Get it does not know log_ids.
+func (r *Registry) ByUUID(id string) (SessionInfo, bool) {
+	for _, s := range r.Snapshot() {
+		if s.SessionUUID.String() == id {
+			return s, true
+		}
+	}
+	return SessionInfo{}, false
+}
+
 func (r *Registry) Snapshot() []SessionInfo {
 	if r == nil {
 		return nil

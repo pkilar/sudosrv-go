@@ -26,6 +26,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"math"
 	"net"
 	"os"
 	"sudosrv/internal/config"
@@ -132,11 +133,34 @@ func (c Config) WithTimeout(parent context.Context, fn func(context.Context) err
 	return fn(ctx)
 }
 
+// checkHello requires the server's first message to be its ServerHello. An
+// error here is about the connection: no session has been sent, so it is never
+// ErrUpstreamRejected, which would retire one.
+func checkHello(msg *pb.ServerMessage) error {
+	switch m := msg.Type.(type) {
+	case *pb.ServerMessage_Hello:
+		return nil
+	case *pb.ServerMessage_Error:
+		if m.Error == ShutdownReason {
+			return ErrServerShuttingDown
+		}
+		return fmt.Errorf("server answered ClientHello with an error: %q", m.Error)
+	case *pb.ServerMessage_Abort:
+		return fmt.Errorf("server answered ClientHello with an abort: %q", m.Abort)
+	default:
+		return fmt.Errorf("server answered ClientHello with %T, not a ServerHello", msg.Type)
+	}
+}
+
 // Connect dials the log server, completes the ClientHello/ServerHello
 // handshake, and returns a Processor positioned to send session messages.
 // The caller owns the returned Processor and must Close it.
 func Connect(ctx context.Context, cfg Config) (protocol.Processor, error) {
 	dialer := &net.Dialer{Timeout: cfg.ConnectTimeout}
+	// The dial budget also bounds the TLS handshake, so there is always one.
+	if dialer.Timeout <= 0 {
+		dialer.Timeout = cfg.OperationTimeout()
+	}
 	var conn net.Conn
 	var raw *eofRecorder
 	var err error
@@ -165,12 +189,17 @@ func Connect(ctx context.Context, cfg Config) (protocol.Processor, error) {
 		_ = proc.Close()
 		return nil, fmt.Errorf("failed to send ClientHello: %w", err)
 	}
+	var greeting *pb.ServerMessage
 	if err := cfg.WithTimeout(ctx, func(opCtx context.Context) error {
-		_, err = proc.ReadServerMessageContext(opCtx)
+		greeting, err = proc.ReadServerMessageContext(opCtx)
 		return err
 	}); err != nil {
 		_ = proc.Close()
 		return nil, fmt.Errorf("failed to receive ServerHello: %w", err)
+	}
+	if err := checkHello(greeting); err != nil {
+		_ = proc.Close()
+		return nil, err
 	}
 	tcp := conn
 	if raw != nil {
@@ -255,14 +284,22 @@ func buildTLSConfig(cfg Config) (*tls.Config, error) {
 // A commit point carries the elapsed time the server has committed, so the
 // final one is identified the way C's client identifies it: committed >=
 // elapsed, where elapsed is the sum of the delays the client itself sent.
+//
+// The wait is not bounded as a whole, only by progress: it fails, with an error
+// that is context.DeadlineExceeded, once OperationTimeout has passed without a
+// commit point later than every one before it and, on Linux, without the server
+// acknowledging more data. A server that repeats a commit point, or goes back
+// to an earlier one, is getting nowhere.
 func ReadCommitAtLeast(ctx context.Context, proc protocol.Processor, cfg Config, minElapsed time.Duration) error {
+	wait := watchProgress(ctx, proc, cfg.OperationTimeout())
+	defer wait.stop()
+
+	latest := time.Duration(math.MinInt64)
 	for {
-		var srvMsg *pb.ServerMessage
-		err := cfg.WithTimeout(ctx, func(opCtx context.Context) error {
-			var readErr error
-			srvMsg, readErr = proc.ReadServerMessageContext(opCtx)
-			return readErr
-		})
+		srvMsg, err := proc.ReadServerMessageContext(wait.ctx)
+		if err != nil && ctx.Err() == nil && wait.ctx.Err() != nil {
+			err = context.Cause(wait.ctx)
+		}
 		if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
 			return fmt.Errorf("server closed the connection before acknowledging the session: %w", err)
 		}
@@ -276,20 +313,17 @@ func ReadCommitAtLeast(ctx context.Context, proc protocol.Processor, cfg Config,
 		case *pb.ServerMessage_Abort:
 			return fmt.Errorf("%w (abort): %s", ErrUpstreamRejected, m.Abort)
 		case *pb.ServerMessage_CommitPoint:
-			if commitDuration(m.CommitPoint) >= minElapsed {
+			committed := protocol.DelayDuration(m.CommitPoint)
+			if committed >= minElapsed {
 				return nil
 			}
 			// An interim commit point from earlier in the session. Keep reading.
+			if committed > latest {
+				latest = committed
+				wait.advanced()
+			}
 		}
 	}
-}
-
-// commitDuration reads a commit point's elapsed time.
-func commitDuration(ts *pb.TimeSpec) time.Duration {
-	if ts == nil {
-		return 0
-	}
-	return time.Duration(ts.GetTvSec())*time.Second + time.Duration(ts.GetTvNsec())
 }
 
 func ReadAck(ctx context.Context, proc protocol.Processor, cfg Config, waitCommit bool) error {

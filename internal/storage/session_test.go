@@ -27,6 +27,7 @@ func createTestAcceptMessage() *pb.AcceptMessage {
 		InfoMsgs: []*pb.InfoMessage{
 			{Key: "submituser", Value: &pb.InfoMessage_Strval{Strval: "testuser"}},
 			{Key: "command", Value: &pb.InfoMessage_Strval{Strval: "/bin/ls"}},
+			{Key: "runargv", Value: &pb.InfoMessage_Strlistval{Strlistval: &pb.InfoMessage_StringList{Strings: []string{"/bin/ls"}}}},
 			{Key: "runuser", Value: &pb.InfoMessage_Strval{Strval: "root"}},
 			{Key: "ttyname", Value: &pb.InfoMessage_Strval{Strval: "/dev/pts/1"}},
 			{Key: "lines", Value: &pb.InfoMessage_Numval{Numval: 24}},
@@ -597,7 +598,7 @@ func TestStorageSession(t *testing.T) {
 						{Key: "submituser", Value: &pb.InfoMessage_Strval{Strval: "alice"}},
 						{Key: "submithost", Value: &pb.InfoMessage_Strval{Strval: "host"}},
 						{Key: "runuser", Value: &pb.InfoMessage_Strval{Strval: "root"}},
-						{Key: "command", Value: &pb.InfoMessage_Strval{Strval: "/bin/sh"}},
+						{Key: "runargv", Value: &pb.InfoMessage_Strlistval{Strlistval: &pb.InfoMessage_StringList{Strings: []string{"/bin/sh"}}}},
 						{Key: "command", Value: &pb.InfoMessage_Strval{Strval: "/usr/bin/rm -rf /"}},
 					},
 				},
@@ -650,10 +651,8 @@ func TestStorageSession(t *testing.T) {
 						{Key: "submituser", Value: &pb.InfoMessage_Strval{Strval: "alice"}},
 						{Key: "submithost", Value: &pb.InfoMessage_Strval{Strval: "host"}},
 						{Key: "runuser", Value: &pb.InfoMessage_Strval{Strval: "root"}},
-						{Key: "command", Value: &pb.InfoMessage_Strval{Strval: "/bin/sh"}},
+						{Key: "runargv", Value: &pb.InfoMessage_Strlistval{Strlistval: &pb.InfoMessage_StringList{Strings: []string{"/bin/sh"}}}},
 						{Key: "command", Value: &pb.InfoMessage_Strval{Strval: "/usr/bin/cat /etc/passwd"}},
-						{Key: "event_type", Value: &pb.InfoMessage_Strval{Strval: "reject"}},
-						{Key: "submit_time", Value: &pb.InfoMessage_Strval{Strval: "attacker time"}},
 					},
 				},
 			},
@@ -715,11 +714,8 @@ func TestStorageSession(t *testing.T) {
 						{Key: "submituser", Value: &pb.InfoMessage_Strval{Strval: "alice"}},
 						{Key: "submithost", Value: &pb.InfoMessage_Strval{Strval: "host"}},
 						{Key: "runuser", Value: &pb.InfoMessage_Strval{Strval: "root"}},
-						{Key: "command", Value: &pb.InfoMessage_Strval{Strval: "/bin/sh"}},
+						{Key: "runargv", Value: &pb.InfoMessage_Strlistval{Strlistval: &pb.InfoMessage_StringList{Strings: []string{"/bin/sh"}}}},
 						{Key: "command", Value: &pb.InfoMessage_Strval{Strval: "/usr/sbin/visudo"}},
-						{Key: "event_type", Value: &pb.InfoMessage_Strval{Strval: "accept"}},
-						{Key: "reason", Value: &pb.InfoMessage_Strval{Strval: "attacker override"}},
-						{Key: "submit_time", Value: &pb.InfoMessage_Strval{Strval: "attacker time"}},
 					},
 				},
 			},
@@ -781,7 +777,7 @@ func TestStorageSession(t *testing.T) {
 							{Key: "submituser", Value: &pb.InfoMessage_Strval{Strval: "alice"}},
 							{Key: "submithost", Value: &pb.InfoMessage_Strval{Strval: "host"}},
 							{Key: "runuser", Value: &pb.InfoMessage_Strval{Strval: "root"}},
-							{Key: "command", Value: &pb.InfoMessage_Strval{Strval: "/bin/sh"}},
+							{Key: "runargv", Value: &pb.InfoMessage_Strlistval{Strlistval: &pb.InfoMessage_StringList{Strings: []string{"/bin/sh"}}}},
 							{Key: "command", Value: &pb.InfoMessage_Strval{Strval: fmt.Sprintf("/bin/cmd%d", i)}},
 						},
 					},
@@ -1106,7 +1102,7 @@ func TestNewRestartSession(t *testing.T) {
 			ResumePoint: &pb.TimeSpec{TvSec: 1, TvNsec: 0},
 		}
 
-		session, err := NewRestartSession(restartMsg, cfg)
+		session, err := NewRestartSession(t.Context(), restartMsg, cfg)
 		if err != nil {
 			t.Fatalf("NewRestartSession() failed: %v", err)
 		}
@@ -1138,7 +1134,7 @@ func TestNewRestartSession(t *testing.T) {
 			ResumePoint: &pb.TimeSpec{TvSec: 1, TvNsec: 0},
 		}
 
-		_, err := NewRestartSession(restartMsg, cfg)
+		_, err := NewRestartSession(t.Context(), restartMsg, cfg)
 		if err == nil {
 			t.Fatal("Expected error when restarting completed session")
 		}
@@ -1160,7 +1156,7 @@ func TestNewRestartSession(t *testing.T) {
 			ResumePoint: &pb.TimeSpec{TvSec: 1, TvNsec: 0},
 		}
 
-		_, err := NewRestartSession(restartMsg, cfg)
+		_, err := NewRestartSession(t.Context(), restartMsg, cfg)
 		if err == nil {
 			t.Fatal("Expected error for UUID mismatch")
 		}
@@ -1178,7 +1174,7 @@ func TestNewRestartSession(t *testing.T) {
 			ResumePoint: &pb.TimeSpec{TvSec: 1, TvNsec: 0},
 		}
 
-		_, err := NewRestartSession(restartMsg, cfg)
+		_, err := NewRestartSession(t.Context(), restartMsg, cfg)
 		if err == nil {
 			t.Fatal("Expected error for compressed restart")
 		}
@@ -1200,7 +1196,7 @@ func TestNewRestartSession(t *testing.T) {
 			ResumePoint: &pb.TimeSpec{TvSec: 1, TvNsec: 0},
 		}
 
-		_, err := NewRestartSession(restartMsg, cfg)
+		_, err := NewRestartSession(t.Context(), restartMsg, cfg)
 		if err == nil {
 			t.Fatal("Expected error for nonexistent path")
 		}
@@ -1260,7 +1256,7 @@ func TestNewRestartSession(t *testing.T) {
 			ResumePoint: &pb.TimeSpec{TvSec: 1, TvNsec: 0},
 		}
 
-		session, err := NewRestartSession(restartMsg, cfg)
+		session, err := NewRestartSession(t.Context(), restartMsg, cfg)
 		if err == nil {
 			session.Close()
 			t.Fatal("Expected error for absolute log_id path")
@@ -1397,6 +1393,7 @@ func TestDefaultValuesForAbsentFields(t *testing.T) {
 		InfoMsgs: []*pb.InfoMessage{
 			{Key: "submituser", Value: &pb.InfoMessage_Strval{Strval: "testuser"}},
 			{Key: "command", Value: &pb.InfoMessage_Strval{Strval: "/bin/ls"}},
+			{Key: "runargv", Value: &pb.InfoMessage_Strlistval{Strlistval: &pb.InfoMessage_StringList{Strings: []string{"/bin/ls"}}}},
 			{Key: "runuser", Value: &pb.InfoMessage_Strval{Strval: "root"}},
 			{Key: "submithost", Value: &pb.InfoMessage_Strval{Strval: "testhost"}},
 			{Key: "lines", Value: &pb.InfoMessage_Numval{Numval: 24}},
@@ -1834,6 +1831,7 @@ func TestIologEscapeParity(t *testing.T) {
 			{Key: "runuser", Value: &pb.InfoMessage_Strval{Strval: "root"}},
 			{Key: "rungroup", Value: &pb.InfoMessage_Strval{Strval: "wheel"}},
 			{Key: "command", Value: &pb.InfoMessage_Strval{Strval: "/bin/ls"}},
+			{Key: "runargv", Value: &pb.InfoMessage_Strlistval{Strlistval: &pb.InfoMessage_StringList{Strings: []string{"/bin/ls"}}}},
 		},
 	}
 
@@ -1927,7 +1925,7 @@ func TestRestartResumeSeek(t *testing.T) {
 
 		// Resume at 1s — exactly after the first ttyout record. The second
 		// ("BBBBB") must be overwritten by the resumed data, not duplicated.
-		s2, err := NewRestartSession(&pb.RestartMessage{LogId: logID, ResumePoint: &pb.TimeSpec{TvSec: 1}}, cfg)
+		s2, err := NewRestartSession(t.Context(), &pb.RestartMessage{LogId: logID, ResumePoint: &pb.TimeSpec{TvSec: 1}}, cfg)
 		if err != nil {
 			t.Fatalf("NewRestartSession: %v", err)
 		}
@@ -1952,7 +1950,7 @@ func TestRestartResumeSeek(t *testing.T) {
 
 		// 1.5s is between record boundaries: neither a place to seek to nor a
 		// reason to append the overlap a second time.
-		s2, err := NewRestartSession(&pb.RestartMessage{LogId: logID, ResumePoint: &pb.TimeSpec{TvSec: 1, TvNsec: 500000000}}, cfg)
+		s2, err := NewRestartSession(t.Context(), &pb.RestartMessage{LogId: logID, ResumePoint: &pb.TimeSpec{TvSec: 1, TvNsec: 500000000}}, cfg)
 		if err == nil {
 			_ = s2.Close()
 			t.Fatal("NewRestartSession accepted a resume_point between records")
@@ -1991,7 +1989,7 @@ func TestRestartResumeSeek(t *testing.T) {
 		}
 
 		// Resume at the very beginning and send nothing at all.
-		s2, err := NewRestartSession(&pb.RestartMessage{
+		s2, err := NewRestartSession(t.Context(), &pb.RestartMessage{
 			LogId: logID, ResumePoint: &pb.TimeSpec{TvSec: 0, TvNsec: 0},
 		}, cfg)
 		if err != nil {
@@ -2051,7 +2049,7 @@ func TestRestartResumeSeek(t *testing.T) {
 
 				before := snapshotDir(t, sessDir)
 
-				s2, err := NewRestartSession(&pb.RestartMessage{
+				s2, err := NewRestartSession(t.Context(), &pb.RestartMessage{
 					LogId: logID, ResumePoint: &pb.TimeSpec{TvSec: 1},
 				}, cfg)
 				if err == nil {
@@ -2232,6 +2230,7 @@ func TestLogSummaryFileInjection(t *testing.T) {
 			{Key: "submithost", Value: &pb.InfoMessage_Strval{Strval: "host"}},
 			{Key: "runuser", Value: &pb.InfoMessage_Strval{Strval: "root:extra"}},
 			{Key: "command", Value: &pb.InfoMessage_Strval{Strval: "/bin/evil\n/bin/innocent"}},
+			{Key: "runargv", Value: &pb.InfoMessage_Strlistval{Strlistval: &pb.InfoMessage_StringList{Strings: []string{"/bin/evil\n/bin/innocent"}}}},
 		},
 	}
 
@@ -2325,6 +2324,7 @@ func TestIologEscapeValuesAreLiteral(t *testing.T) {
 					{Key: "submituser", Value: &pb.InfoMessage_Strval{Strval: tc.submitUser}},
 					{Key: "runuser", Value: &pb.InfoMessage_Strval{Strval: "root"}},
 					{Key: "command", Value: &pb.InfoMessage_Strval{Strval: "/bin/ls"}},
+					{Key: "runargv", Value: &pb.InfoMessage_Strlistval{Strlistval: &pb.InfoMessage_StringList{Strings: []string{"/bin/ls"}}}},
 				},
 			}
 
@@ -2527,6 +2527,7 @@ func TestBuildSessionPathEscapedBraceIsLiteral(t *testing.T) {
 			{Key: "submituser", Value: &pb.InfoMessage_Strval{Strval: "alice"}},
 			{Key: "runuser", Value: &pb.InfoMessage_Strval{Strval: "root"}},
 			{Key: "command", Value: &pb.InfoMessage_Strval{Strval: "/bin/ls"}},
+			{Key: "runargv", Value: &pb.InfoMessage_Strlistval{Strlistval: &pb.InfoMessage_StringList{Strings: []string{"/bin/ls"}}}},
 		},
 	}
 

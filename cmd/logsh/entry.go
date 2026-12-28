@@ -3,6 +3,7 @@
 package main
 
 import (
+	"fmt"
 	"log/syslog"
 	"os"
 	"path/filepath"
@@ -16,7 +17,7 @@ import (
 // warns and proceeds: an unattributed recording is enormously better than a
 // refused login, and putting a file sshd wrote on the critical path of every
 // root login is exactly the fragility this design avoids elsewhere.
-func sessionInfoFromEnv() logshell.SessionInfo {
+func sessionInfoFromEnv(cfg *logshell.Config, caOwner uint32) logshell.SessionInfo {
 	info := logshell.SessionInfo{SSHCommand: os.Getenv("SSH_ORIGINAL_COMMAND")}
 
 	// SSH_CONNECTION is "<client ip> <client port> <server ip> <server port>".
@@ -40,6 +41,11 @@ func sessionInfoFromEnv() logshell.SessionInfo {
 		logshell.Alertf(syslog.LOG_CRIT,
 			"SSH session authenticated by a plain key (%s), not a certificate: "+
 				"no human is named in this session's credential", auth.KeyFingerprint)
+	}
+	if err := cfg.VerifyAuthInfo(&auth, caOwner); err != nil {
+		logshell.Alertf(syslog.LOG_CRIT,
+			"SSH certificate claiming key ID %q is not verified (%v): this session is "+
+				"recorded as unverified and attributed to nobody", auth.KeyID, err)
 	}
 	info.Auth = auth
 	return info
@@ -81,10 +87,11 @@ func policyInfoFromEnv() logshell.SessionInfo {
 // the client a session that nothing recorded.
 //
 // cfg is a parameter rather than a path this function loads itself: acquiring
-// it -- via logshell.Load, which enforces logshell.RequiredOwnerUID -- is main's
-// job, before runForceCommand is ever called. This function TRUSTS cfg without
-// re-checking ownership, because main is the only production caller and main
-// obtained cfg through that gate. A test may hand it a config built with
+// it -- via logshell.Load, which enforces logshell.RequiredOwnerUID -- is run's
+// job, before runForceCommand is ever called, and unusable says why cfg is the
+// fallback when that failed. This function TRUSTS cfg without re-checking
+// ownership, because run is the only production caller and obtained cfg through
+// that gate. A test may hand it a config built with
 // logshell.LoadUnchecked instead, which validates content but skips the gate --
 // deliberately, since exercising routing here is not exercising the
 // authentication path's file-selection decision, and an unprivileged test
@@ -94,10 +101,10 @@ func policyInfoFromEnv() logshell.SessionInfo {
 // an environment the client influences, at the start of a root session, and the
 // file main loads decides both which binary gets exec'd and whether the session
 // is recorded at all.
-func runForceCommand(cfg *logshell.Config) int {
+func runForceCommand(cfg *logshell.Config, unusable string) int {
 	// Read the credential before anything else: sshd removes the file at session
 	// end, and every later moment is another chance for it to be gone.
-	info := sessionInfoFromEnv()
+	info := sessionInfoFromEnv(cfg, logshell.RequiredOwnerUID)
 
 	target := cfg.ForceCommand.Resolve(info.SSHCommand)
 
@@ -113,6 +120,9 @@ func runForceCommand(cfg *logshell.Config) int {
 			// to, so neither fail-open nor break-glass can rescue this. sshd
 			// would equally have failed to exec this entry. Same treatment
 			// runShell gives an unresolvable shell.
+			if unusable != "" {
+				return refuse(cfg, nil, fmt.Sprintf("%s; cannot resolve a shell: %v", unusable, shellErr))
+			}
 			logshell.Alertf(syslog.LOG_ERR, "cannot resolve a shell: %v", shellErr)
 			return exitConfig
 		}
@@ -122,8 +132,9 @@ func runForceCommand(cfg *logshell.Config) int {
 	tgt := targetFromRoute(target)
 
 	return runSession(session{
-		Config: cfg,
-		Target: tgt,
+		Config:   cfg,
+		Unusable: unusable,
+		Target:   tgt,
 		// The route's argv, expressed as an Invocation so the recorders build
 		// argv[0] the one way ChildArgv0 knows.
 		Invocation: logshell.Invocation{

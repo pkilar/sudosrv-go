@@ -360,8 +360,9 @@ func TestZeroServerTimeoutDisablesTheBound(t *testing.T) {
 	stillConnected(t, c.conn)
 }
 
-// The bound and the first message race. Whichever wins stays won, and a lost
-// bound cannot be re-armed by a later read deadline.
+// The bound and the first message race. A message that got through settles it
+// whether the timer acted before or after; a bound that ran out on a peer that
+// sent none cannot be re-armed by a later read deadline.
 func TestPreSessionConnSettlesOnce(t *testing.T) {
 	accept := ioAccept("/bin/true")
 	newConn := func(t *testing.T) (*preSessionConn, net.Conn) {
@@ -393,10 +394,21 @@ func TestPreSessionConnSettlesOnce(t *testing.T) {
 			t.Errorf("read after establishment: %v", err)
 		}
 	})
-	t.Run("bound first", func(t *testing.T) {
+	// The timer fired while a message already read was being decoded. The
+	// handler admits that session, so it must not lose its connection.
+	t.Run("timer first, message already read", func(t *testing.T) {
 		c, peer := newConn(t)
+		c.arm(time.Hour)
 		c.expire(time.Hour)
 		c.ObserveClientMessage(accept)
+		if err := readOne(t, c, peer, c.SetReadDeadline); err != nil {
+			t.Errorf("read after establishment: %v", err)
+		}
+	})
+	t.Run("bound ran out, no session message", func(t *testing.T) {
+		c, peer := newConn(t)
+		c.expire(time.Hour)
+		c.ObserveClientMessage(helloMessage())
 		for name, set := range map[string]func(time.Time) error{"SetReadDeadline": c.SetReadDeadline, "SetDeadline": c.SetDeadline} {
 			err := readOne(t, c, peer, set)
 			if netErr, ok := errors.AsType[net.Error](err); !ok || !netErr.Timeout() {
