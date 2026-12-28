@@ -9,6 +9,7 @@ packaging/
 ├── config/sudosrv.yaml          ┐
 ├── logrotate/sudosrv.logrotate  │
 ├── systemd/sudosrv.service      │ SHARED: one copy, installed by every format
+├── systemd/logsh-deliver.*      │
 ├── sysusers/sudosrv.conf        │ that needs it
 ├── tmpfiles/sudosrv.conf        │
 ├── man/{sudosrv,logsh}.8        │
@@ -67,6 +68,7 @@ recording which formats install it fails the suite.
 | Service account | `sysusers.d` via `%sysusers_create_compat` | `sysusers.d` via `dh_installsysusers` | `sysusers.d` via a pacman hook |
 | State directories | `%attr` in `%files`, plus `tmpfiles.d` | `tmpfiles.d` | `tmpfiles.d` |
 | `/bin/kill` for `ExecReload` | `util-linux` | `procps` | `procps-ng` |
+| Delivery timer | preset decides | enabled and started | not enabled |
 
 All three create the account from the same `sysusers.d` file; the `-` shell
 field lets systemd substitute each distribution's own nologin path, which is at
@@ -103,6 +105,31 @@ default ports are unaffected.
 
 The unit sets `UMask=0027`: nothing the daemon creates is open to "other", and a
 group-readable `iolog_mode` such as `0640` still takes effect.
+
+## Spool delivery (logsh)
+
+`systemd/logsh-deliver.service` and `.timer` send the journals that logsh
+sessions left in `server.journal_directory`. The service is the one unit that
+differs by format, and only in two paths: each recipe replaces `@SBINDIR@` and
+`@LIBEXECDIR@` in its `Exec` lines. The timer is installed verbatim.
+
+| Format | Timer after installation |
+|---|---|
+| Debian | enabled and started (`dh_installsystemd`) |
+| RPM | as the systemd presets say, so not enabled on a stock host |
+| Arch | not enabled; the install message says how |
+
+`ExecCondition=` asks `logsh-install.sh spool-configured` first, so a host
+with no journal directory skips the run instead of failing it. No maintainer
+script starts or stops the service: stopping one in the middle of a delivery
+leaves a journal that a person has to reconcile with the server.
+
+The service runs as root, because journals are `0600` and belong to the
+accounts they record, with `CAP_DAC_READ_SEARCH` and `CAP_FOWNER` only and
+`/var/spool/logsh` as its one writable directory. A spool elsewhere needs a
+drop-in (`systemctl edit logsh-deliver.service`) with
+`ReadWritePaths=/that/directory`, and must not be under `/tmp`, `/var/tmp` or
+`/home`.
 
 ## File modes
 

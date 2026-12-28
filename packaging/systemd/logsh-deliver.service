@@ -1,0 +1,71 @@
+# Sends the journals that logsh sessions left in server.journal_directory to the
+# log server, and removes one only when the server has acknowledged it. Started
+# by logsh-deliver.timer.
+#
+# The one copy for all three packaging formats. Where the logsh binary and its
+# helper directory live differs between them, so each recipe replaces
+# @SBINDIR@ and @LIBEXECDIR@ as it installs the file.
+#
+# OTHER SPOOL DIRECTORIES. ProtectSystem=strict leaves only /var/spool/logsh
+# writable. If server.journal_directory is anywhere else, name it in a drop-in
+# (systemctl edit logsh-deliver.service), or every delivery fails:
+#
+#   [Service]
+#   ReadWritePaths=/srv/logsh-spool
+#
+# Do not keep a spool under /tmp, /var/tmp or /home: this unit cannot see the
+# host's copies of those.
+#
+# ZONED ADDRESSES. A log server with a link-local address and a zone needs
+# "RestrictAddressFamilies=AF_NETLINK" in a drop-in; it extends the list.
+[Unit]
+Description=Deliver logsh journals left in the spool
+Documentation=man:logsh(8)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+# Skips the run, without failing the unit, on a host whose logsh.yaml names no
+# journal directory: there is no spool to deliver there.
+ExecCondition=@LIBEXECDIR@/logsh-install.sh spool-configured
+ExecStart=@SBINDIR@/logsh -deliver-spool
+# A journal that is being sent when the unit is stopped is finished first. One
+# that is cut off has to be reconciled with the server by a person.
+TimeoutStopSec=5min
+
+# Privileges. It runs as root because each journal is mode 0600 and belongs to
+# the account it records, and keeps only what that needs: CAP_DAC_READ_SEARCH to
+# read the journals, and CAP_FOWNER to hard-link them under their next names,
+# which is what stops one journal being renamed over another. Without it
+# fs.protected_hardlinks refuses the link.
+NoNewPrivileges=yes
+CapabilityBoundingSet=CAP_DAC_READ_SEARCH CAP_FOWNER
+UMask=0077
+
+# Filesystem and devices. /etc/logsh and the CA bundle are only read.
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectSystem=strict
+ProtectHome=yes
+ReadWritePaths=-/var/spool/logsh
+
+# Kernel and host
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+
+# Process. AF_UNIX is needed for syslog (/dev/log).
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallFilter=~@privileged @resources
+SystemCallErrorNumber=EPERM

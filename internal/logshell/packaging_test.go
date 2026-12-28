@@ -494,14 +494,16 @@ var recipeFiles = map[string][]string{
 // install it. Where a format is absent the reason is recorded, because an
 // unexplained absence is exactly what this test exists to catch.
 var sharedAssets = map[string][]string{
-	"packaging/config/sudosrv.yaml":         {"deb", "rpm", "arch"},
-	"packaging/systemd/sudosrv.service":     {"deb", "rpm", "arch"},
-	"packaging/logrotate/sudosrv.logrotate": {"deb", "rpm", "arch"},
-	"packaging/man/sudosrv.8":               {"deb", "rpm", "arch"},
-	"packaging/man/logsh.8":                 {"deb", "rpm", "arch"},
-	"packaging/logsh/logsh-install.sh":      {"deb", "rpm", "arch"},
-	"examples/logsh.yaml":                   {"deb", "rpm", "arch"},
-	"docs/logsh-deployment.md":              {"deb", "rpm", "arch"},
+	"packaging/config/sudosrv.yaml":           {"deb", "rpm", "arch"},
+	"packaging/systemd/sudosrv.service":       {"deb", "rpm", "arch"},
+	"packaging/systemd/logsh-deliver.service": {"deb", "rpm", "arch"},
+	"packaging/systemd/logsh-deliver.timer":   {"deb", "rpm", "arch"},
+	"packaging/logrotate/sudosrv.logrotate":   {"deb", "rpm", "arch"},
+	"packaging/man/sudosrv.8":                 {"deb", "rpm", "arch"},
+	"packaging/man/logsh.8":                   {"deb", "rpm", "arch"},
+	"packaging/logsh/logsh-install.sh":        {"deb", "rpm", "arch"},
+	"examples/logsh.yaml":                     {"deb", "rpm", "arch"},
+	"docs/logsh-deployment.md":                {"deb", "rpm", "arch"},
 	// All three, since the RPM stopped hand-rolling groupadd/useradd: without a
 	// shipped sysusers file rpm generates Requires: user(sudosrv) from the
 	// %attr entries and nothing provides it, so the package will not install.

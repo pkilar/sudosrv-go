@@ -86,6 +86,8 @@ usage: logsh-install.sh <command> [args]
                           sshd reference check)
   check-sshd              exit non-zero if sshd still references logsh-entry;
                           changes nothing (used by the pacman removal hook)
+  spool-configured        exit 0 unless logsh.yaml names no journal directory
+                          (used by logsh-deliver.service)
 
 Environment: ROOT, SBINDIR, CONFDIR, SHELLS_FILE
 USAGE
@@ -233,6 +235,22 @@ cmd_verify() {
 	"$_bin" -validate -config "$(r "$CONFIG")" || die "configuration did not validate"
 	"$_bin" -selftest -config "$(r "$CONFIG")" || die "selftest failed"
 	note "verify passed"
+}
+
+# cmd_spool_configured succeeds if the configuration may name a journal
+# directory, and fails if it certainly names none. logsh-deliver.service uses it
+# as its ExecCondition, so that a host without a spool does not run a delivery
+# that can only fail. Whatever it cannot decide is success: the delivery then
+# runs and reports the problem.
+cmd_spool_configured() {
+	[ $# -eq 0 ] || usage
+	_config="$(r "$CONFIG")"
+	[ -r "$_config" ] || return 0
+	# Every line that mentions the key, other than comments and an explicitly
+	# empty value. A value on the following line counts as one.
+	_found="$(grep -v '^[[:space:]]*#' "$_config" | grep 'journal_directory' |
+		grep -Ev "journal_directory:[[:space:]]+(\"\"|''|~|null)[[:space:]]*(#.*)?\$")" || true
+	[ -n "$_found" ]
 }
 
 cmd_enable() {
@@ -467,5 +485,6 @@ case "$command" in
 	disable)   cmd_disable "$@" ;;
 	uninstall) cmd_uninstall "$@" ;;
 	check-sshd) cmd_check_sshd "$@" ;;
+	spool-configured) cmd_spool_configured "$@" ;;
 	*)         usage ;;
 esac

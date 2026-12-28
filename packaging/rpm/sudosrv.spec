@@ -68,6 +68,9 @@ Requires:       grep
 Requires:       /bin/sh
 # usermod, which changes login shells under the password file lock.
 Requires:       shadow-utils
+Requires(post): systemd
+Requires(preun): systemd
+Requires(postun): systemd
 Recommends:     sudosrv
 
 %description -n logsh
@@ -146,6 +149,13 @@ install -D -m 0644 docs/logsh-deployment.md \
 install -D -m 0644 docs/logsh-forcecommand.md \
     %{buildroot}%{_docdir}/logsh/logsh-forcecommand.md
 install -D -m 0644 packaging/man/logsh.8 %{buildroot}%{_mandir}/man8/logsh.8
+# Delivery of the journals sessions left in the spool. One source file for all
+# formats; the paths in its Exec lines are this format's.
+install -d %{buildroot}%{_unitdir}
+sed -e '/^Exec/s|@SBINDIR@|%{_sbindir}|' -e '/^Exec/s|@LIBEXECDIR@|%{_libexecdir}/logsh|' \
+    packaging/systemd/logsh-deliver.service > %{buildroot}%{_unitdir}/logsh-deliver.service
+chmod 0644 %{buildroot}%{_unitdir}/logsh-deliver.service
+install -m 0644 packaging/systemd/logsh-deliver.timer %{buildroot}%{_unitdir}/logsh-deliver.timer
 
 %pre
 # Creates the account from the shared sysusers file, falling back to useradd on
@@ -194,6 +204,8 @@ esac
 if ! %{_libexecdir}/logsh/logsh-install.sh verify; then
     echo "logsh: verification FAILED -- do not enable any account until this is fixed." >&2
 fi
+# The delivery timer is enabled only where a preset says so.
+%systemd_post logsh-deliver.timer
 exit 0
 
 %preun -n logsh
@@ -210,12 +222,19 @@ if [ "$1" = 0 ]; then
         exit 1
     fi
 fi
+# Only the timer: stopping the service would cut off a delivery in progress.
+%systemd_preun logsh-deliver.timer
 exit 0
+
+%postun -n logsh
+%systemd_postun_with_restart logsh-deliver.timer
 
 %files -n logsh
 %{_sbindir}/logsh
 %dir %{_libexecdir}/logsh
 %{_libexecdir}/logsh/logsh-install.sh
+%{_unitdir}/logsh-deliver.service
+%{_unitdir}/logsh-deliver.timer
 %dir %{_sysconfdir}/logsh
 %config(noreplace) %{_sysconfdir}/logsh/logsh.yaml
 %dir %{_docdir}/logsh

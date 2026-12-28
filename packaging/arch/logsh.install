@@ -1,6 +1,12 @@
 # SPDX-License-Identifier: Apache-2.0
 # Maintainer scripts for the logsh package.
 
+_timer_hint() {
+	echo ":: logsh: the timer that delivers spooled journals is not enabled. Where"
+	echo ":: server.journal_directory is set:"
+	echo "::   systemctl enable --now logsh-deliver.timer"
+}
+
 _verify() {
 	if ! SBINDIR=/usr/bin /usr/lib/logsh/logsh-install.sh verify; then
 		echo ":: logsh: verification FAILED -- do not enable any account until this is fixed."
@@ -18,6 +24,7 @@ post_install() {
 	echo ":: Read /usr/share/doc/logsh/logsh-deployment.md, then:"
 	echo "::   /usr/lib/logsh/logsh-install.sh enable <user> lbash"
 	echo ":: Keep an open root session until a fresh login is confirmed working."
+	_timer_hint
 }
 
 post_upgrade() {
@@ -26,6 +33,10 @@ post_upgrade() {
 	# change who is recorded.
 	SBINDIR=/usr/bin /usr/lib/logsh/logsh-install.sh install
 	_verify
+	# A host upgraded from a package without the timer has not been told of it.
+	if ! systemctl --quiet is-enabled logsh-deliver.timer 2>/dev/null; then
+		_timer_hint
+	fi
 }
 
 pre_remove() {
@@ -36,6 +47,14 @@ pre_remove() {
 	# rpm. By post_remove the binary and symlinks would already be gone, and any
 	# account still pointing at /usr/sbin/lbash would have a login shell that
 	# does not exist.
+	#
+	# The delivery timer goes first: pacman removes the package even if the
+	# restore below fails. Only the timer, because stopping the service would
+	# cut off a delivery in progress.
+	if ! systemctl disable --quiet --now logsh-deliver.timer; then
+		echo ":: logsh: could not stop and disable logsh-deliver.timer."
+	fi
+
 	if ! SBINDIR=/usr/bin /usr/lib/logsh/logsh-install.sh uninstall; then
 		echo ":: logsh: FAILED to restore account shells."
 		echo ":: logsh: check /etc/passwd for accounts still pointing at /usr/sbin/l*"

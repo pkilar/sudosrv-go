@@ -87,6 +87,16 @@ override_dh_auto_install:
 	install -D -m 0644 docs/logsh-forcecommand.md \
 		$(CURDIR)/debian/logsh/usr/share/doc/logsh/logsh-forcecommand.md
 
+	# Delivery of the journals sessions left in the spool. One source file for
+	# all formats; the paths in its Exec lines are this format's.
+	install -d $(CURDIR)/debian/logsh/usr/lib/systemd/system
+	sed -e '/^Exec/s|@SBINDIR@|/usr/sbin|' -e '/^Exec/s|@LIBEXECDIR@|/usr/libexec/logsh|' \
+		packaging/systemd/logsh-deliver.service \
+		> $(CURDIR)/debian/logsh/usr/lib/systemd/system/logsh-deliver.service
+	chmod 0644 $(CURDIR)/debian/logsh/usr/lib/systemd/system/logsh-deliver.service
+	install -m 0644 packaging/systemd/logsh-deliver.timer \
+		$(CURDIR)/debian/logsh/usr/lib/systemd/system/logsh-deliver.timer
+
 	# The symlinks and the /etc/shells entries are deliberately NOT shipped as
 	# package files. /etc/shells is a shared file no package owns, so it has to
 	# be edited by script either way, and splitting ownership -- dpkg for the
@@ -114,6 +124,14 @@ override_dh_fixperms:
 	if [ -f debian/sudosrv/etc/sudosrv/config.yaml ]; then \
 		chmod 0640 debian/sudosrv/etc/sudosrv/config.yaml; \
 	fi
+
+# sudosrv gets debhelper's defaults. For logsh only the timer is enabled and
+# started: the service is a oneshot the timer runs, and a maintainer script that
+# started or stopped it would deliver in the middle of apt, or cut a delivery
+# off.
+override_dh_installsystemd:
+	dh_installsystemd -psudosrv
+	dh_installsystemd -plogsh logsh-deliver.timer
 
 override_dh_auto_test:
 	# Run tests
