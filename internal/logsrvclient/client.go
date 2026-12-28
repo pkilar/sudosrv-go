@@ -290,13 +290,22 @@ func buildTLSConfig(cfg Config) (*tls.Config, error) {
 // final one is identified the way C's client identifies it: committed >=
 // elapsed, where elapsed is the sum of the delays the client itself sent.
 //
-// The wait is not bounded as a whole, only by progress: it fails, with an error
-// that is context.DeadlineExceeded, once OperationTimeout has passed without a
-// commit point later than every one before it and, on Linux, without the server
-// acknowledging more data. A server that repeats a commit point, or goes back
-// to an earlier one, is getting nowhere.
+// The wait fails, with an error that is context.DeadlineExceeded, once
+// OperationTimeout has passed without a commit point later than every one before
+// it and, on Linux, without the server acknowledging more data. A server that
+// repeats a commit point, or goes back to an earlier one, is getting nowhere.
+//
+// Progress does not extend the wait past closeWaitCeiling, or OperationTimeout
+// if that is longer. A server that goes on sending later commit points, none of them covering minElapsed,
+// would otherwise be waited for without end. An honest one has at most what the
+// socket buffers hold still to store when the wait begins, and then a commit
+// point to send, which one of this project does within two commit intervals.
 func ReadCommitAtLeast(ctx context.Context, proc protocol.Processor, cfg Config, minElapsed time.Duration) error {
-	wait := watchProgress(ctx, proc, cfg.OperationTimeout())
+	ceiling := max(closeCeiling(ctx), cfg.OperationTimeout())
+	bounded, cancel := context.WithTimeoutCause(ctx, ceiling,
+		fmt.Errorf("no commit point covering the session after %v: %w", ceiling, context.DeadlineExceeded))
+	defer cancel()
+	wait := watchProgress(bounded, proc, cfg.OperationTimeout())
 	defer wait.stop()
 
 	latest := time.Duration(math.MinInt64)

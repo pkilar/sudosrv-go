@@ -590,7 +590,11 @@ for as long as the upstream is getting somewhere: a commit point later than any
 before it, or (on Linux) more data acknowledged, starts `response_timeout` over.
 A repeated or earlier commit point does not. A delivery that makes no progress
 for that long fails, gives up its place among the eight and is retried behind the
-journals that have not been tried. `logsh` waits for its server by the same rule.
+journals that have not been tried. However it progresses, no wait for one commit
+point lasts more than 5 minutes (or `response_timeout`, if that is longer), so
+that an upstream that sends ever later commit points, none of them covering the
+session, cannot keep its place for good. `logsh` waits for its server by the
+same rules.
 
 **Sending an unfinished I/O session.** Nothing sends a parked journal again, so
 before an I/O session with no `ExitMessage` is parked the upstream has to show

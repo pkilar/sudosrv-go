@@ -34,8 +34,8 @@ const recordAllowance = 100 * time.Millisecond
 // a synced write. A response_timeout set above this is honoured instead.
 const closeWaitCeiling = 5 * time.Minute
 
-// closeCeilingKey carries a replacement for closeWaitCeiling in a context. Only
-// tests set it.
+// closeCeilingKey carries a replacement for closeWaitCeiling in a context, for
+// the wait for a commit point as well. Only tests set it.
 type closeCeilingKey struct{}
 
 func closeCeiling(ctx context.Context) time.Duration {
