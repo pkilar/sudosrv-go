@@ -501,8 +501,11 @@ int main(void) {
 `)
 	r := runUnderShell(t, bin)
 	letGo, _, _ := sudoRecords(t, r, sudo)
-	if len(letGo) != 1 || letGo[0].Unsure != "" {
-		t.Errorf("want one record of letting go, with no doubt:%s", r.dump())
+	// Without kcmp, which container seccomp profiles refuse, the tracer cannot
+	// tell that the waiting parent is all that shares the memory.
+	doubt := !canCompareMemory()
+	if len(letGo) != 1 || (letGo[0].Unsure != "") != doubt {
+		t.Errorf("want one record of letting go, unsure %v:%s", doubt, r.dump())
 	}
 }
 

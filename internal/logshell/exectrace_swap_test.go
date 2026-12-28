@@ -335,8 +335,11 @@ func TestAPrivilegedProgramByAChangeablePathIsNotVouchedFor(t *testing.T) {
 			// An exit code of its own, so that the shell waits for it.
 			run := runTraced(t, exec.Command(bashPath(t), "-c", tc.path+" -l "+user+" >/dev/null 2>&1; :"))
 			got := run.unfollowed()
-			if len(got) != 1 || (got[0].Unsure != "") != tc.doubt {
-				t.Errorf("want one released program, unsure %v:%s", tc.doubt, run.dump())
+			// Without kcmp, which container seccomp profiles refuse, nothing
+			// rules out that another process can rewrite the path.
+			doubt := tc.doubt || !canCompareMemory()
+			if len(got) != 1 || (got[0].Unsure != "") != doubt {
+				t.Errorf("want one released program, unsure %v:%s", doubt, run.dump())
 			}
 		})
 	}
@@ -506,4 +509,11 @@ func TestCommandLogSaysWhatMayBeMissing(t *testing.T) {
 			t.Errorf("record = %q, want %q in it", got[i], want)
 		}
 	}
+}
+
+// canCompareMemory reports whether the kernel lets this process compare address
+// spaces, which the tracer needs to vouch for a path it read from one.
+func canCompareMemory() bool {
+	_, err := kcmp(os.Getpid(), os.Getpid(), kcmpVM)
+	return err == nil
 }
