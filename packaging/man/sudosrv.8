@@ -48,9 +48,24 @@ the sudo event log and from the session transcripts.
 .TP
 .B \-validate
 Check the configuration and load the certificates, keys, CA bundles and API
-token it names, without binding a socket or creating a file. Exits 0 when the
-configuration is usable and 2 when it is not. Run it as the service user, so
-that file permissions are those the daemon will have.
+token it names, without binding a socket or creating a file. It also checks
+that the host in each listen address resolves and, where they are configured,
+that the event logfile and the relay cache directory can be used: each must be
+writable, or be something startup can create. Exits 0 when the configuration is
+usable and 2 when it is not. What only binding can tell, such as a port already
+in use, is not covered.
+.IP
+Permissions are checked for the user running the command, so run it as the
+service user: a check run as root does not show that the service user can read
+or write those paths.
+.IP
+.I logfile.path
+must be a regular file, not a symbolic link, FIFO or device. A listen address
+takes no
+.B *
+as its host; leave the host empty, as in
+.BR :30343 ,
+to listen on all interfaces.
 .TP
 .B \-dry-run
 As
