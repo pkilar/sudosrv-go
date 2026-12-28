@@ -333,7 +333,11 @@ and the raw-mode keystroke-timing regression stacked at every layer.
 `nested_sessions` controls it.
 
 **Inside another logsh it skips**, whatever the setting says, but only on proof
-that the outer logsh is recording this very session. Otherwise it records.
+that the outer logsh is recording this very session. Otherwise it records. The
+proof includes reading which binary the outer process runs, which a recorder
+[denies to other processes of its user](#what-the-recorder-does-and-does-not-withstand),
+so in practice only a logsh running as root (with `CAP_SYS_PTRACE`) skips. A
+logsh of an ordinary account records the session a second time.
 
 **How an enclosing recorder is recognised.** Skipping and attribution are things
 a user would want to fake, so neither rests on an environment variable or a
@@ -352,6 +356,9 @@ which therefore produce a second transcript:
 
 - logsh started with any of its three standard streams redirected or piped to
   something the outer logsh does not record;
+- a logsh of an account other than root (or a root without `CAP_SYS_PTRACE`,
+  as in most containers), which may not inspect the outer recorder; its record
+  also carries no `logsh_parent_session`;
 - a logsh inside `tmux`, `screen`, `script` or anything else that allocates its
   own terminal;
 - a logsh under `su` to a different account, or an outer logsh that keeps no
@@ -360,9 +367,34 @@ which therefore produce a second transcript:
 - a shell that outlives an upgrade of the logsh binary.
 
 **What this does not guarantee.** logsh runs as the recorded user. That user can
-still interfere with a recorder of their own, for instance by running one under
-a debugger, or by stopping it. The checks above only mean that faking a recorder
-takes that, not setting a variable or renaming a file.
+still interfere with a recorder of their own, for instance by stopping it, or by
+running one under a debugger from its start. The checks above only mean that
+faking a recorder takes that, not setting a variable or renaming a file.
+
+### What the recorder does and does not withstand
+
+At startup logsh clears its dumpable flag (`PR_SET_DUMPABLE`), as does the
+expiry supervisor it executes. Another process of the recorded user then cannot
+attach to the running recorder with `ptrace`, or open its memory, environment or
+descriptors through `/proc`, and it leaves no core file. What it records keeps
+its usual flag, and the command log traces it as before.
+
+**This raises the cost of tampering. It is not a boundary.** The recorder still
+runs as the user it records:
+
+- The user can kill it. That ends what they can reach: the terminal is hung up,
+  or the pipes close, and nothing more passes between the client and the session.
+  A process that ignores the hangup goes on running without that terminal,
+  unrecorded, and so does anything holding a stream that was not being recorded.
+  No exit record is written.
+- The user can stop it (`SIGSTOP`), which freezes the session.
+- The user can change, replace or delete the journal until it is delivered.
+- The user can influence how it starts, and root, or anything with
+  `CAP_SYS_PTRACE`, is not held off at all.
+
+A real boundary needs a recorder under another uid, which logsh does not have.
+Treat its records as evidence from a subject who did not set out to defeat it,
+and use kernel audit where that is not enough.
 
 **Under sudo it is a judgement call, and logsh cannot make it.** sudo records I/O
 only when the matched sudoers rule carries `log_output`, and nothing visible from

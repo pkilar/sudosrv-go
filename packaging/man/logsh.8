@@ -231,6 +231,15 @@ anything written to it, and when the session ends. One that cannot be is a
 recording failure, and is kept as
 .IR *.journal.incomplete .
 .PP
+logsh clears its dumpable flag at startup, so that another process of the
+recorded user cannot trace it or read it through
+.IR /proc .
+This raises the cost of tampering and is no boundary: that user can still kill or
+stop the recorder and replace its journal. A logsh without
+.B CAP_SYS_PTRACE
+that is started inside a recorded session therefore cannot verify the recorder,
+and records the session again.
+.PP
 A session with no terminal, such as
 .B "ssh host bash"
 or

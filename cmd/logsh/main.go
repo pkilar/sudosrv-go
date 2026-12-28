@@ -80,6 +80,8 @@ func main() {
 // in place. It still goes through runSession, which enforces certificate expiry
 // on an unrecorded session too.
 func run(inv logshell.Invocation, load func() (*logshell.Config, error), fallback *logshell.Config) int {
+	// First, before anything this process holds is worth reading.
+	denyTracing()
 	loadSystemTrust()
 	cfg, err := load()
 	unusable := ""
@@ -95,6 +97,14 @@ func run(inv logshell.Invocation, load func() (*logshell.Config, error), fallbac
 		return runForceCommand(cfg, unusable)
 	}
 	return runShell(cfg, inv, unusable)
+}
+
+// denyTracing keeps the recorded user's other processes out of this one. A
+// failure is reported and the session goes on: the flag is a hardening.
+func denyTracing() {
+	if err := logshell.DenyTracing(); err != nil {
+		logshell.Alertf(syslog.LOG_WARNING, "%v", err)
+	}
 }
 
 // loadSystemTrust keeps the invoker's environment out of the trust store used
@@ -263,6 +273,8 @@ func runAdmin(inv logshell.Invocation) int {
 	if len(inv.Args) > 0 && inv.Args[0] == logshell.ExpirySupervisorArg {
 		// Started only by logsh itself, to keep enforcing certificate expiry on
 		// processes that outlive a session's shell. See startExpirySupervisor.
+		// Executing it made the process traceable again.
+		denyTracing()
 		return logshell.RunExpirySupervisor(inv.Args[1:])
 	}
 	if len(inv.Args) > 0 && inv.Args[0] == "extend" {
