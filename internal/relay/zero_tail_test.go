@@ -34,7 +34,9 @@ func recordingUpstream(t *testing.T) (addr string, received func() []*pb.ClientM
 				return
 			}
 			msgs = append(msgs, msg)
-			elapsed += protocol.DelayDuration(messageDelay(msg))
+			if err := ackIO(proc, msg, &elapsed); err != nil {
+				return
+			}
 			switch {
 			case msg.GetAcceptMsg() != nil && msg.GetAcceptMsg().GetExpectIobufs():
 				err = proc.WriteServerMessage(&pb.ServerMessage{Type: &pb.ServerMessage_LogId{LogId: "x"}})

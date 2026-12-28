@@ -24,25 +24,42 @@ func (f *failureRecorder) Read(p []byte) (int, error) {
 	return n, err
 }
 
+// journalShape describes the whole records of a journal, numbered from 1.
+type journalShape struct {
+	whole   int64 // their length in bytes
+	ended   bool  // one of them is an ExitMessage
+	firstIO int   // the number of the first I/O buffer, or 0 with none
+	lastIO  int   // the number of the last one, likewise
+}
+
 // scanJournal reads a journal up to its end or its first damaged record, and
-// returns the length of the whole records before that. damage says what is wrong
+// describes the whole records before that. damage says what is wrong
 // with the record there: a length over the limit, content that does not parse,
 // no message type, or an end inside it. It is a property of the bytes, so no
 // later attempt reads it differently. err is a failure to read them, which may
 // well not happen again.
-func scanJournal(journal io.Reader) (whole int64, damage, err error) {
+func scanJournal(journal io.Reader) (shape journalShape, damage, err error) {
 	source := &failureRecorder{r: journal}
 	records := &byteCounter{r: bufio.NewReader(source)}
-	for {
-		_, readErr := readProtoMessage(records)
+	for record := 1; ; record++ {
+		msg, readErr := readProtoMessage(records)
 		switch {
 		case source.err != nil:
-			return 0, nil, fmt.Errorf("read relay journal: %w", source.err)
+			return journalShape{}, nil, fmt.Errorf("read relay journal: %w", source.err)
 		case errors.Is(readErr, io.EOF):
-			return whole, nil, nil
+			return shape, nil, nil
 		case readErr != nil:
-			return whole, readErr, nil
+			return shape, readErr, nil
 		}
-		whole = records.n
+		shape.whole = records.n
+		if isExitMessage(msg) {
+			shape.ended = true
+		}
+		if stream, _ := extractIoDelay(msg); stream != "" {
+			if shape.firstIO == 0 {
+				shape.firstIO = record
+			}
+			shape.lastIO = record
+		}
 	}
 }

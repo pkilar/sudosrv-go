@@ -32,6 +32,7 @@ func (r *received) upstream(t *testing.T) string {
 	t.Helper()
 	return startExchangeUpstream(t, nil, func(proc protocol.Processor, _ net.Conn) {
 		var io bool
+		var elapsed time.Duration
 		for {
 			msg, err := proc.ReadClientMessage()
 			if err != nil {
@@ -40,6 +41,9 @@ func (r *received) upstream(t *testing.T) string {
 			r.mu.Lock()
 			r.msgs = append(r.msgs, msg)
 			r.mu.Unlock()
+			if err := ackIO(proc, msg, &elapsed); err != nil {
+				return
+			}
 			if accept := msg.GetAcceptMsg(); accept != nil && accept.GetExpectIobufs() {
 				io = true
 				_ = proc.WriteServerMessage(&pb.ServerMessage{Type: &pb.ServerMessage_LogId{LogId: "x"}})
@@ -105,12 +109,12 @@ func requireSentOnceAndParked(t *testing.T, j parkedJournal, content []byte, wan
 	cfg := durabilityConfig(up.upstream(t))
 	cfg.RelayCacheDirectory = j.dir
 
-	if err := flushParked(t, j, cfg); err != nil {
+	if err := FlushOrphanedFile(quickCommits(t.Context()), j.path, cfg); err != nil {
 		t.Fatalf("flush: %v", err)
 	}
 	requireParkedAs(t, j.path, IncompleteSuffix, content)
 	for range 2 {
-		if err := RecoverOrphans(t.Context(), cfg); err != nil {
+		if err := RecoverOrphans(quickCommits(t.Context()), cfg); err != nil {
 			t.Fatalf("RecoverOrphans: %v", err)
 		}
 	}

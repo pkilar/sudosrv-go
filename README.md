@@ -423,7 +423,8 @@ follow directly from that and are worth stating plainly:
   journal stays in the cache for a grace period, in which the client can still
   resume the session with a `RestartMessage`. After that the running daemon
   sends what the journal holds, and an I/O session is then parked as
-  `*.log.incomplete` (below). The grace period is five times
+  `*.log.incomplete` (below) once the upstream has confirmed it. The grace
+  period is five times
   `max_reconnect_interval` and at least one minute: five minutes by default. A
   restart that arrives later is refused. A daemon that shuts down during the
   grace period sends the journal at its next start.
@@ -490,7 +491,8 @@ delete them yourself.
 A journal is deleted only once it has been read to its end and delivered. One
 that cannot get that far is renamed and kept, and nothing retries or removes it:
 
-- `*.log.incomplete`: an I/O session with no `ExitMessage`, or a journal with a
+- `*.log.incomplete`: an I/O session with no `ExitMessage` whose records the
+  upstream has confirmed (see below), or a journal with a
   damaged record: a length over the limit, content that does not parse, no
   message type, or an end inside it. The journal is read through before any of it
   is sent; the records before the damage are then sent upstream and the file is
@@ -502,6 +504,26 @@ that cannot get that far is renamed and kept, and nothing retries or removes it:
   on disk, so the session cannot be resumed and nothing of it is sent upstream.
   If even the rename fails, an `ERROR` says so: restarts are refused until the
   daemon is restarted, and repair the disk before restarting it.
+
+**Sending an unfinished I/O session.** Nothing sends a parked journal again, so
+before an I/O session with no `ExitMessage` is parked the upstream has to show
+that it has all of it. The relay sends the records, holds the last I/O record
+until the upstream has sent no new commit point for 11 seconds, then waits for a
+commit point that covers that record and for a clean close, as for an event-only
+session (below). The pause is there because a server of this project sends a
+commit point only as it stores a record at least 10 seconds after the previous
+one. A session with two or more I/O records therefore takes about 11 seconds to
+deliver to such a server and about 30 to `sudo_logsrvd`, occupying one of the
+eight deliveries that can run at once.
+
+If the upstream refuses the session the journal is parked as `*.log.rejected`.
+If it does not send that commit point within `response_timeout` plus 10
+seconds, does not close the connection, or resets it, the journal stays
+`*.log` and is sent again from the start under the usual retry rules. Each
+attempt is a new session to the upstream, so it can then hold more than one copy
+of it, under different log IDs, some of them partial; the relay logs a `WARN`
+with the number of times the journal has been sent. (`sudo_logsrvd` as a relay
+never forwards a journal without an `ExitMessage`.)
 
 The upstream acknowledges nothing for an event-only session (one with I/O
 logging off), a reject or an alert. After sending one the relay ends its side of

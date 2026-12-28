@@ -134,11 +134,12 @@ func exists(path string) bool {
 
 // storingUpstream acknowledges a whole session as sudo_logsrvd does and hands
 // the records of each connection to got once the peer is gone. A session
-// without an ExitMessage gets its log_id and no commit point.
+// without an ExitMessage gets its log_id and a commit point for each I/O record.
 func storingUpstream(t *testing.T, got chan<- []*pb.ClientMessage) string {
 	t.Helper()
 	return startExchangeUpstream(t, nil, func(proc protocol.Processor, conn net.Conn) {
 		var records []*pb.ClientMessage
+		var elapsed time.Duration
 		defer func() { got <- records }()
 		for {
 			msg, err := proc.ReadClientMessage()
@@ -146,6 +147,9 @@ func storingUpstream(t *testing.T, got chan<- []*pb.ClientMessage) string {
 				return
 			}
 			records = append(records, msg)
+			if err := ackIO(proc, msg, &elapsed); err != nil {
+				return
+			}
 			var reply *pb.ServerMessage
 			switch {
 			case msg.GetAcceptMsg().GetExpectIobufs():

@@ -1011,7 +1011,9 @@ func deadLetter(filePath, suffix, reason string) {
 //     log_id for the accept (logsrvd/logsrvd_local.c:209-223, gated on
 //     new_session && log_io) and a final commit_point once the ExitMessage is
 //     stored (logsrvd/logsrvd.c handle_exit → state EXITED → commit_ev). The
-//     commit point is the durability signal, and we wait for it.
+//     commit point is the durability signal, and we wait for it. A journal with
+//     no ExitMessage has no final one: the upstream confirms what there is of
+//     it (unfinished.go) before the journal is set aside.
 //   - Event-only session (expect_iobufs=false): the upstream acknowledges
 //     nothing — handle_exit goes straight to FINISHED with the comment "No
 //     commit point to send to client, we are finished." There is no reply to
@@ -1042,10 +1044,11 @@ func flushFile(ctx context.Context, proc protocol.Processor, filePath string, cf
 // once and the file is parked, and a failure to read the file costs the upstream
 // nothing.
 func flushRecords(ctx context.Context, proc protocol.Processor, journal io.ReadSeeker, filePath string, cfg *config.RelayConfig) (outcome error) {
-	whole, damage, err := scanJournal(journal)
+	shape, damage, err := scanJournal(journal)
 	if err != nil {
 		return err
 	}
+	whole := shape.whole
 	if damage != nil {
 		slog.Warn("Relay journal is damaged; only the records before the damage are sent",
 			"file", journalKey(filePath), "offset", whole, "error", damage)
@@ -1069,6 +1072,11 @@ func flushRecords(ctx context.Context, proc protocol.Processor, journal io.ReadS
 		// ones emitted during the replay.
 		elapsed time.Duration
 		sent    bool // at least one record was written to the upstream
+		record  int  // the number of the message, as in shape
+		// For a session without an ExitMessage: the elapsed time at its last
+		// I/O record, and whether a commit point has already covered it.
+		lastIOElapsed time.Duration
+		covered       bool
 	)
 	defer func() {
 		if sent {
@@ -1091,6 +1099,18 @@ func flushRecords(ctx context.Context, proc protocol.Processor, journal io.ReadS
 		// what is sent is changed; the journal keeps the client's message.
 		if exit := msg.GetExitMsg(); exit != nil && exit.RunTime == nil {
 			exit.RunTime = &pb.TimeSpec{}
+		}
+
+		record++
+		if expectAck && !shape.ended && record == shape.lastIO {
+			lastIOElapsed = protocol.AddDelay(elapsed, protocol.DelayDuration(messageDelay(msg)))
+			// With no I/O before it, the upstream answers this record with a
+			// commit point as it is.
+			if record != shape.firstIO {
+				if covered, err = awaitCommitLull(ctx, proc, cfg, lastIOElapsed); err != nil {
+					return fmt.Errorf("upstream did not take the unfinished session; keeping cache file: %w", err)
+				}
+			}
 		}
 
 		if err := withOperationTimeout(ctx, cfg, func(opCtx context.Context) error {
@@ -1131,21 +1151,23 @@ func flushRecords(ctx context.Context, proc protocol.Processor, journal io.ReadS
 
 	case expectAck:
 		// An I/O session whose journal holds no ExitMessage: the client died
-		// mid-session, or damage hides the rest of it.
-		// The upstream is still waiting for more of a session that has no more,
-		// so no commit point is coming -- not on this attempt and not on any
-		// future one.
+		// mid-session, or damage hides the rest of it. The upstream never
+		// acknowledges the session as a whole, but it can and must confirm
+		// what there is of it before the journal stops being retried.
 		//
-		// Both of the obvious moves are wrong. Unlinking discards the only copy
-		// of a session the upstream may not have persisted, which is exactly the
-		// silent audit loss RELAY-042 is about; C unlinks only at FINISHED
-		// (logsrvd/logsrvd.c:296-305). Keeping it for retry replays the same
+		// Both of the obvious moves are wrong after that. Unlinking discards
+		// the only copy of a session the upstream holds no complete record of
+		// (RELAY-042; C unlinks only at FINISHED,
+		// logsrvd/logsrvd.c:296-305). Keeping it for retry replays the same
 		// unfinishable session on every restart, forever. So park it: the bytes
 		// stay on disk for an operator, and the loop ends.
 		// Conformance: docs/logsrvd-reference/ RELAY-042.
-		reason := "I/O session journal has no ExitMessage, so the upstream can never acknowledge it"
+		if err := confirmUnfinished(ctx, proc, cfg, shape.lastIO > 0 && !covered, lastIOElapsed); err != nil {
+			return fmt.Errorf("upstream did not take the unfinished session; keeping cache file: %w", err)
+		}
+		reason := "I/O session journal has no ExitMessage: what it holds was sent upstream, which has no complete session"
 		if damage != nil {
-			reason = fmt.Sprintf("cache file is damaged at offset %d, so the session has no ExitMessage and can never be acknowledged: %v", whole, damage)
+			reason = fmt.Sprintf("cache file is damaged at offset %d, so the session has no ExitMessage; the records before the damage were sent: %v", whole, damage)
 		}
 		deadLetter(filePath, IncompleteSuffix, reason)
 		return nil
