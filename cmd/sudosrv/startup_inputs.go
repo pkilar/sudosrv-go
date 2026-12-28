@@ -16,6 +16,7 @@ import (
 	"sudosrv/internal/api"
 	"sudosrv/internal/config"
 	"sudosrv/internal/eventlog"
+	"sudosrv/internal/relay"
 	"sudosrv/internal/sessions"
 )
 
@@ -95,7 +96,28 @@ func checkRelayInputs(cfg *config.Config) error {
 	if err := checkCacheDirectory(cfg.Relay.RelayCacheDirectory); err != nil {
 		return fmt.Errorf("relay.relay_cache_directory: %w", err)
 	}
+	if err := checkCacheRename(cfg.Relay.RelayCacheDirectory); err != nil {
+		return fmt.Errorf("relay.relay_cache_directory: %w", err)
+	}
 	return nil
+}
+
+// probeCacheRename is a variable so that a test can stand in for a filesystem
+// with neither kind of rename.
+var probeCacheRename = relay.CheckNoReplaceRename
+
+// checkCacheRename tries in the relay cache directory the rename that startup
+// requires of it. A directory not made yet is left to startup, as is one that
+// whoever runs this may not write to, which checkCacheDirectory has judged.
+func checkCacheRename(path string) error {
+	err := probeCacheRename(path)
+	switch {
+	case errors.Is(err, relay.ErrNoReplaceRename):
+		return err
+	case errors.Is(err, fs.ErrNotExist), errors.Is(err, fs.ErrPermission), errors.Is(err, syscall.EROFS):
+		return nil
+	}
+	return err
 }
 
 // checkCABundle requires a named bundle to be readable and to hold at least one

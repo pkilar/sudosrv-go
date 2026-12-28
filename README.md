@@ -546,7 +546,13 @@ that cannot get that far is renamed and kept, and nothing retries or removes it.
 No rename in the cache directory replaces a file. Where a name is taken, the
 journal gets a numbered one (`<uuid>.2.log`, `<uuid>.2.log.rejected`), which is
 delivered, counted or left alone as the name without the number would be. So the
-cache directory needs a filesystem that has hard links or `RENAME_NOREPLACE`.
+cache directory needs a filesystem that has hard links or `RENAME_NOREPLACE`:
+at startup, and with `-validate` and `-dry-run`, relay mode tries the rename
+there once and refuses a directory that has neither. (The report-only modes skip
+a directory that does not exist yet or that they may not write to.) Where only
+hard links work, a journal is renamed by linking it and removing the old name.
+If a crash in between leaves a parked journal with its `*.log` name as well,
+the next start removes that name with a `WARN` and does not send it.
 
 - `*.log.incomplete`: an I/O session with no `ExitMessage` whose records the
   upstream has confirmed (see below), or a journal with a

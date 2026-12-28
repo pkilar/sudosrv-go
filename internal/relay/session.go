@@ -813,6 +813,10 @@ func ScanOrphans(cfg *config.RelayConfig) ([]string, error) {
 		return nil, fmt.Errorf("relay cache directory %s is not readable: %w",
 			cfg.RelayCacheDirectory, err)
 	}
+	// Without this, the restores below fail and no journal is ever sent.
+	if err := CheckNoReplaceRename(cfg.RelayCacheDirectory); err != nil {
+		return nil, err
+	}
 
 	// Restore any mid-flush files from a prior crash by renaming them back to *.log.
 	flushingPattern := filepath.Join(cfg.RelayCacheDirectory, "*.log"+FlushingSuffix)
@@ -843,6 +847,11 @@ func ScanOrphans(cfg *config.RelayConfig) ([]string, error) {
 	files, err := filepath.Glob(pattern)
 	if err != nil {
 		return nil, fmt.Errorf("failed to scan relay cache directory: %w", err)
+	}
+	// After the restores, which can bring back a name of a parked journal.
+	files, err = dropParkedNames(cfg.RelayCacheDirectory, files)
+	if err != nil {
+		return nil, err
 	}
 	if err := scanInventory(cfg.RelayCacheDirectory); err != nil {
 		return nil, fmt.Errorf("failed to count relay journals: %w", err)
