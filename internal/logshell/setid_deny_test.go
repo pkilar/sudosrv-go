@@ -27,7 +27,7 @@ func TestDenyRunsSetIDProgramsWithoutPrivilege(t *testing.T) {
 			if strings.Contains(run.output, "Last password change") {
 				t.Fatalf("the program kept its privilege: %q", run.output)
 			}
-			lost := run.ranAs(probe[0])
+			lost := run.ranAs(resolved(t, probe[0]))
 			if len(lost) != 1 || !strings.HasSuffix(lost[0].Unprivileged, "program: executed while traced") {
 				t.Errorf("want one record of %s without privilege:%s", probe[0], run.dump())
 			}
@@ -52,7 +52,8 @@ func TestDenyKeepsEveryCommandAfterAFailedExec(t *testing.T) {
 			t.Errorf("%s not recorded:%s", marker, run.dump())
 		}
 	}
-	lost := func(e ExecEvent) bool { return e.Exe == sudo && e.Unprivileged != "" }
+	exe := resolved(t, sudo)
+	lost := func(e ExecEvent) bool { return e.Exe == exe && e.Unprivileged != "" }
 	if !slices.ContainsFunc(run.events, lost) || len(run.unfollowed())+len(run.failed()) != 0 {
 		t.Errorf("records:%s", run.dump())
 	}
