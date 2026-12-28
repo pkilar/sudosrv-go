@@ -314,7 +314,8 @@ break_glass_marker: /etc/logsh/bypass
 # TrustedUserCAKeys (it can be the same file). Forced-command mode only. The
 # file and its directory must be root-owned and not writable by anyone else.
 #
-# A certificate also has to be valid when the session starts.
+# A certificate also has to be valid when the session starts. Revocation is not
+# checked here: sshd's RevokedKeys refuses a revoked certificate at login.
 #
 # Unset, no certificate names anybody: the session is recorded with
 # logsh_auth_method publickey-cert-unverified and the certificate's claims under

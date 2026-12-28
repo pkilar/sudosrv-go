@@ -5,11 +5,16 @@ package logshell
 import (
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
+	"syscall"
+
+	"golang.org/x/crypto/ssh"
 )
 
 // sshd starts a forced command as "$SHELL -c command", with the account's own
@@ -38,8 +43,10 @@ func startupFileOfShell(name string) string {
 // ForcedCommandWarnings names the recorded accounts whose shell can run a file
 // of theirs before a forced command reaches logsh. The forced command counts as
 // in use when sshd_config forces logsh-entry anywhere, or the configuration has
-// a force_command section. A force-command in a certificate alone cannot be
-// seen from this host.
+// a force_command section, and for one account when a key in its
+// ~/.ssh/authorized_keys forces it, which is seen only by a caller that can read
+// the file. A force-command in a certificate alone cannot be seen from this
+// host.
 //
 // An account whose shell is a logsh link is not named: sshd starts the forced
 // command through logsh itself. Only accounts in the passwd file are known.
@@ -53,17 +60,17 @@ func (c *Config) ForcedCommandWarnings(sshdConfigPath, passwdPath string) []stri
 		forced = true
 		return true
 	})
-	if !forced {
-		if err != nil && !errors.Is(err, fs.ErrNotExist) {
-			warnings = append(warnings, fmt.Sprintf("cannot tell whether sshd forces %s, so the shell "+
-				"startup files that would run before it are not checked: %v", EntryName, err))
-		}
-		return warnings
+	if !forced && err != nil && !errors.Is(err, fs.ErrNotExist) {
+		warnings = append(warnings, fmt.Sprintf("cannot tell whether sshd forces %s, so the shell "+
+			"startup files that would run before it are not checked: %v", EntryName, err))
 	}
 
 	raw, err := os.ReadFile(passwdPath) // #nosec G304 -- PasswdPath, or a test's copy of it
 	if err != nil {
-		return append(warnings, fmt.Sprintf("cannot check the shells of the recorded accounts: %v", err))
+		if forced {
+			warnings = append(warnings, fmt.Sprintf("cannot check the shells of the recorded accounts: %v", err))
+		}
+		return warnings
 	}
 	for line := range strings.SplitSeq(string(raw), "\n") {
 		fields := strings.Split(line, ":")
@@ -78,6 +85,9 @@ func (c *Config) ForcedCommandWarnings(sshdConfigPath, passwdPath string) []stri
 		if _, logsh := c.Shells[name]; logsh {
 			continue
 		}
+		if !forced && !keyForcesEntry(filepath.Join(fields[5], ".ssh", "authorized_keys")) {
+			continue
+		}
 		if reads := startupFileOfShell(name); reads != "" {
 			warnings = append(warnings, fmt.Sprintf("record_users[%s]: the shell %s %s, so the account "+
 				"can run something else before a forced %s is recorded; record it in login-shell "+
@@ -87,4 +97,40 @@ func (c *Config) ForcedCommandWarnings(sshdConfigPath, passwdPath string) []stri
 		}
 	}
 	return warnings
+}
+
+// maxAuthorizedKeys bounds what is read of an account's file.
+const maxAuthorizedKeys = 1 << 20
+
+// keyForcesEntry reports whether a key in the authorized_keys file at path has
+// a command option naming logsh-entry. The file is the account's and the caller
+// may be root: a symbolic link is not followed, and nothing but a regular file
+// is read.
+func keyForcesEntry(path string) bool {
+	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0) // #nosec G304 -- read only, and nothing of it is shown
+	if err != nil {
+		return false
+	}
+	defer func() { _ = f.Close() }()
+	if info, err := f.Stat(); err != nil || !info.Mode().IsRegular() {
+		return false
+	}
+	raw, err := io.ReadAll(io.LimitReader(f, maxAuthorizedKeys))
+	if err != nil {
+		return false
+	}
+	for len(raw) > 0 {
+		_, _, options, rest, err := ssh.ParseAuthorizedKey(raw)
+		if err != nil {
+			return false
+		}
+		if slices.ContainsFunc(options, func(option string) bool {
+			name, command, _ := strings.Cut(option, "=")
+			return strings.EqualFold(name, "command") && strings.Contains(command, EntryName)
+		}) {
+			return true
+		}
+		raw = rest
+	}
+	return false
 }

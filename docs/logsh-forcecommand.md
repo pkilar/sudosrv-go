@@ -106,9 +106,19 @@ on its own (see [logsh-deployment.md](logsh-deployment.md#the-recorded-users-env
 
 `logsh -validate` warns for every account in `record_users` whose shell is one of
 the above, when it can see that the forced command is in use: `sshd_config`
-forces `logsh-entry`, or `logsh.yaml` has a `force_command` section. It cannot see
-a `force-command` carried only by a certificate, or the shells of accounts that
-are not in `/etc/passwd`.
+forces `logsh-entry`, `logsh.yaml` has a `force_command` section, or a key in the
+account's `~/.ssh/authorized_keys` has `command="...logsh-entry"`. The last is seen
+only when `-validate` can read that file, which for other accounts means running
+it as root, and only at that path (not another `AuthorizedKeysFile`). It cannot
+see a `force-command` carried only by a certificate, or the shells of accounts
+that are not in `/etc/passwd`.
+
+The `/bin/sh` remedy holds only while the account cannot change its shell back. A
+user who may run `chsh` can choose any shell in `/etc/shells`, `bash` and `zsh`
+among them, and then runs a startup file ahead of `logsh` again. Where the
+account is one you do not trust to leave it, deny it `chsh` (through
+`/etc/pam.d/chsh`, for one) or deploy login-shell mode, and run
+`logsh -validate` regularly.
 
 Deploy this the way you deploy any `sshd_config` change and no other way:
 package it, gate it on `sshd -t`, **reload rather than restart**, canary one
@@ -564,7 +574,12 @@ again when the session starts, because certificates are not secret and an
 expired copy must not name its holder. A bound that is not set is recorded as
 `always` or `forever`.
 
-One limit remains. logsh cannot bind the certificate to the key that
+logsh does not check whether a certificate has been revoked. sshd's
+`RevokedKeys` is what refuses a revoked certificate at login. A copy of a revoked
+certificate that is still in date, presented to `logsh-entry` by hand, would
+still name its holder.
+
+One more limit remains. logsh cannot bind the certificate to the key that
 authenticated this connection: it shows that a trusted CA issued it and that it
 is in date, and relies on `SSH_USER_AUTH` naming the file sshd wrote for who
 presented it. Somebody who can run `logsh-entry` with an environment of their own

@@ -113,6 +113,11 @@ A certificate names a person in the record only when one of the CA keys in the
 file set by
 .I trusted_user_ca_keys
 signed it and it is valid when the session starts.
+.B logsh
+does not check revocation;
+.BR sshd (8)
+refuses a revoked certificate at login through
+.BR RevokedKeys .
 Otherwise, and without the setting, the session is recorded as
 .B publickey\-cert\-unverified
 and attributed to nobody.
@@ -155,6 +160,14 @@ section, it also names each account in
 .I record_users
 whose shell (zsh, csh, tcsh, fish, and possibly bash) runs a startup file of
 the account's before the forced command reaches logsh.
+An account whose own
+.I authorized_keys
+forces
+.B logsh\-entry
+is named too, when the file can be read (run as root).
+An account allowed to use
+.BR chsh (1)
+can go back to such a shell.
 .TP
 .B \-selftest
 Check that this host can actually run logsh: the configuration loads, the
@@ -256,6 +269,12 @@ A journal is forced to disk when its session begins, within ten seconds of
 anything written to it, and when the session ends. One that cannot be is a
 recording failure, and is kept as
 .IR *.journal.incomplete .
+So is the journal of a session with I/O whose logsh was killed.
+Delivery never sends either one:
+read it with
+.BR wiredump (8),
+keep a copy as evidence, then remove it from the spool.
+Do not rename it to have it sent.
 .PP
 logsh clears its dumpable flag at startup, so that another process of the
 recorded user cannot trace it or read it through

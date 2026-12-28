@@ -446,7 +446,8 @@ runs as the user it records:
   or the pipes close, and nothing more passes between the client and the session.
   A process that ignores the hangup goes on running without that terminal,
   unrecorded, and so does anything holding a stream that was not being recorded.
-  No exit record is written.
+  No exit record is written, and a journal in the spool is then
+  [set aside](#what-to-do-with-an-incomplete-journal) and not sent to the server.
 - The user can stop it (`SIGSTOP`), which freezes the session.
 - The user can change, replace or delete the journal until it is delivered.
 - The user can influence how it starts, and root, or anything with
@@ -827,6 +828,9 @@ What this cannot see:
 - A recorder that is killed between a failed write and the alert leaves a
   journal with no exit record. Delivery sets such a journal of a session with
   I/O aside as `.incomplete`; an event-only one is delivered and shows no exit.
+  The same is true of any recorder that is killed (`kill -9`, the kernel's
+  out-of-memory killer, a power failure): see
+  [incomplete journals](#what-to-do-with-an-incomplete-journal).
 
 #### File size limits
 
@@ -862,6 +866,25 @@ digits of fresh randomness behind the uuid
 None of these is ever pruned or written over. `.undelivered` is handled by the
 timer below; the rest want a human. **Never point logrotate at the spool
 directory.**
+
+#### What to do with an `.incomplete` journal
+
+The server does not have it, or has only what was streamed before the failure,
+and no delivery run will send it. It waits for a person, and `logsh
+-deliver-spool` keeps reporting it until it is gone. It is evidence of a
+privileged session, so:
+
+1. Find out why it is there: the `crit` alert in syslog, or a host or recorder
+   that died at the time of its last record.
+2. Copy it, unchanged, to wherever your site keeps audit evidence, with the
+   owner, the modification time and that reason.
+3. Read it with `wiredump` (see [below](#reading-a-parked-journal)). It names
+   the user, host and command, and holds the I/O up to where it stops.
+4. Remove it from the spool once the copy is verified.
+
+Do not rename it to have it sent. One with no exit record is set aside again, and
+one set aside for a gap or a failed sync may be sent and stored as if it were
+whole.
 
 ### Delivering what sessions left behind
 
@@ -978,7 +1001,7 @@ one the real code can replay:
 
 ```sh
 make build-wiredump
-./wiredump /var/spool/logsh/logsh-<uuid>.journal.undelivered
+./wiredump /var/spool/logsh/logsh-<uuid>.v2.journal.undelivered
 ```
 
 It prints one line per message with the delay the CLIENT recorded, a running
