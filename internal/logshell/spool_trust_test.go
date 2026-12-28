@@ -24,6 +24,16 @@ func spoolOfMode(t *testing.T, mode os.FileMode) string {
 	return dir
 }
 
+// spoolUnder returns a private spool in a directory of the given mode.
+func spoolUnder(t *testing.T, mode os.FileMode) string {
+	t.Helper()
+	dir := filepath.Join(spoolOfMode(t, mode), "spool")
+	if err := os.Mkdir(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	return dir
+}
+
 // beSomebodyElse makes the directories of this test another account's.
 func beSomebodyElse(t *testing.T) {
 	t.Helper()
@@ -44,6 +54,29 @@ var untrustedSpools = map[string]struct {
 	"anybody may write it": {func(t *testing.T) string { return spoolOfMode(t, 0o777) }, "no sticky bit"},
 	"a group may write it": {func(t *testing.T) string { return spoolOfMode(t, 0o770) }, "no sticky bit"},
 	"others may write it":  {func(t *testing.T) string { return spoolOfMode(t, 0o702) }, "no sticky bit"},
+	"a directory above it is open to anybody": {func(t *testing.T) string {
+		return spoolUnder(t, 0o777)
+	}, "above it is writable by others"},
+	"a directory above it is open to a group": {func(t *testing.T) string {
+		if os.Getegid() == 0 {
+			t.Skip("group root has root's trust")
+		}
+		return spoolUnder(t, 0o770)
+	}, "above it is writable by others"},
+	"a link on the way to it is in an open directory": {func(t *testing.T) string {
+		open := filepath.Dir(spoolUnder(t, 0o777))
+		if err := os.Symlink(spoolOfMode(t, 0o700), filepath.Join(open, "link")); err != nil {
+			t.Fatal(err)
+		}
+		return filepath.Join(open, "link")
+	}, "above it is writable by others"},
+	"a link on the way to it leads through an open directory": {func(t *testing.T) string {
+		link := filepath.Join(t.TempDir(), "link")
+		if err := os.Symlink(spoolUnder(t, 0o777), link); err != nil {
+			t.Fatal(err)
+		}
+		return link
+	}, "above it is writable by others"},
 	"reached through a link": {func(t *testing.T) string {
 		link := filepath.Join(t.TempDir(), "link")
 		if err := os.Symlink(spoolOfMode(t, 0o777), link); err != nil {
@@ -58,16 +91,52 @@ var untrustedSpools = map[string]struct {
 	}, "is owned by uid"},
 }
 
-// A session is not journalled where another account could change the journal,
-// nor recorded some other way instead: it is a recording failure, which names
-// the spool and what is wrong with it.
-func TestSessionIsNotJournalledIntoAnUntrustedSpool(t *testing.T) {
+// A session is not journalled where another account could change the journal.
+// The server is there, so it is recorded there instead, and an alert names the
+// spool and what is wrong with it.
+func TestSessionWithAnUntrustedSpoolIsRecordedByTheServer(t *testing.T) {
 	for name, tc := range untrustedSpools {
 		for _, mode := range []string{"pty", "pipes"} {
 			t.Run(name+"/"+mode, func(t *testing.T) {
 				dir := tc.spool(t)
 				srv := newMockServer(t)
 				cfg := testConfig(srv.addr)
+				cfg.Server.JournalDirectory = dir
+				cfg.FailClosed = false // makes no difference while the server can take it
+				alerts := captureAlerts(t, nil)
+				marker := filepath.Join(t.TempDir(), "ran")
+
+				if outcome, _, err := runFailing(t, cfg, mode, ": > "+marker); err != nil {
+					t.Fatalf("run: %v (outcome %+v)", err, outcome)
+				}
+				if _, err := os.Stat(marker); err != nil {
+					t.Errorf("the shell did not run: %v", err)
+				}
+				if left := journalFiles(t, dir); len(left) != 0 {
+					t.Errorf("made in the spool: %q", left)
+				}
+				if _, _, _, _, accept := srv.snapshot(); accept == nil {
+					t.Error("the session was not recorded by the server")
+				}
+				said := strings.Join(alerts.all(), "\n")
+				for _, want := range []string{"spool is refused", dir, tc.why} {
+					if !strings.Contains(said, want) {
+						t.Errorf("alerts = %q, want them to say %q", said, want)
+					}
+				}
+			})
+		}
+	}
+}
+
+// With neither the spool nor a server it is a recording failure, which
+// fail_closed decides, and which names both.
+func TestSessionWithAnUntrustedSpoolAndNoServerIsNotRecorded(t *testing.T) {
+	for name, tc := range untrustedSpools {
+		for _, mode := range []string{"pty", "pipes"} {
+			t.Run(name+"/"+mode, func(t *testing.T) {
+				dir := tc.spool(t)
+				cfg := testConfig(unreachableServer)
 				cfg.Server.JournalDirectory = dir
 				marker := filepath.Join(t.TempDir(), "ran")
 
@@ -76,7 +145,7 @@ func TestSessionIsNotJournalledIntoAnUntrustedSpool(t *testing.T) {
 				if !errors.Is(err, ErrRecordingUnavailable) {
 					t.Fatalf("err = %v (outcome %+v), want ErrRecordingUnavailable", err, outcome)
 				}
-				for _, want := range []string{dir, tc.why} {
+				for _, want := range []string{dir, tc.why, "no log server reachable"} {
 					if !strings.Contains(err.Error(), want) {
 						t.Errorf("err = %q, want it to say %q", err, want)
 					}
@@ -86,9 +155,6 @@ func TestSessionIsNotJournalledIntoAnUntrustedSpool(t *testing.T) {
 				}
 				if left := journalFiles(t, dir); len(left) != 0 {
 					t.Errorf("made in the spool: %q", left)
-				}
-				if _, _, _, _, accept := srv.snapshot(); accept != nil {
-					t.Error("the session was streamed to the server instead")
 				}
 			})
 		}
@@ -129,6 +195,38 @@ func TestSessionIsJournalledIntoATrustedSpool(t *testing.T) {
 			t.Fatal(err)
 		}
 	})
+}
+
+// A sticky directory above, a link made by a trusted account and a way back up
+// are all as good as the directories they lead through.
+func TestSpoolReachedSafelyIsTrusted(t *testing.T) {
+	under := spoolUnder(t, os.ModeSticky|0o777)
+	link := filepath.Join(t.TempDir(), "link")
+	if err := os.Symlink(under, link); err != nil {
+		t.Fatal(err)
+	}
+	relative := filepath.Join(filepath.Dir(link), "relative")
+	up, err := filepath.Rel(filepath.Dir(relative), under)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(up, relative); err != nil {
+		t.Fatal(err)
+	}
+	for _, dir := range []string{under, link, relative} {
+		if err := CheckSpoolTrust(dir); err != nil {
+			t.Errorf("CheckSpoolTrust(%s): %v", dir, err)
+		}
+	}
+}
+
+func TestOnlyAnUnmappedOwnerIsOutsideTheNamespace(t *testing.T) {
+	// The tests run where nobody's uid is one of the accounts.
+	for _, uid := range []uint32{uint32(os.Getuid()), 65534} {
+		if outsideNamespace(uid) {
+			t.Errorf("uid %d is taken to be no account of this host", uid)
+		}
+	}
 }
 
 // A spool that cannot be used, as opposed to one that cannot be trusted, still

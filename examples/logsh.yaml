@@ -147,8 +147,10 @@ server:
   # When empty (or unwritable), logsh streams straight to the server instead.
   # A directory that another account could change the journals in -- one owned by
   # neither root nor the recorded user, or writable by a group or everybody
-  # without the sticky bit -- is not used and not streamed past either: the
-  # session is a recording failure (see fail_closed).
+  # without the sticky bit -- is not used, nor is one below a directory that
+  # another account could replace it in. The session then streams to the server
+  # and an alert says why; only with no server either is it a recording failure
+  # (see fail_closed).
   # Leave it empty with the loopback topology above: the local relay already
   # spools, as root, and adding a second spool here only duplicates the job.
   #

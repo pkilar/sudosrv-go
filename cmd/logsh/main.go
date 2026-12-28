@@ -434,8 +434,8 @@ func runSelftest(path string) int {
 		fmt.Fprintf(os.Stderr, "warn  %s\n", w)
 	}
 
-	// Sessions are not recorded into a spool that fails this, so enabling must
-	// not get past one.
+	// Nothing is journalled into a spool that fails this, so enabling must not
+	// get past one.
 	if dir := cfg.Server.JournalDirectory; dir != "" {
 		if err := logshell.CheckSpoolTrust(dir); err != nil {
 			fmt.Fprintf(os.Stderr, "FAIL  journal_directory: %v\n", err)

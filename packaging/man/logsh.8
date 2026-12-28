@@ -180,8 +180,15 @@ Each journal has
 (10m), and no new one is started after
 .I server.delivery_run_timeout
 (1h). A journal that root does not own is refused unless it names its owner as
-the submitting uid. SIGTERM and SIGINT interrupt the delivery in progress. The configuration file must pass the
-same ownership check as for a session.
+the submitting uid. Journals that a run has not run out of time on are tried
+first, each owner's in turn, the longest waiting first. SIGTERM and SIGINT
+interrupt the delivery in progress. The configuration file must pass the same
+ownership check as for a session.
+.PP
+Nothing is journalled into, or delivered from, a
+.I server.journal_directory
+that another account could change the journals in or put another directory in
+the place of. Such a session is streamed to a log server instead.
 .TP
 .BI \-config " path"
 Configuration file to read. Default:

@@ -100,10 +100,13 @@ var (
 
 // OpenSink chooses how this session will be recorded.
 //
-//	journal_directory untrusted? -> ErrRecordingUnavailable (see checkSpool)
-//	journal_directory usable?    -> journal, forward when the session ends
-//	otherwise, server reachable? -> stream live
-//	neither                      -> ErrRecordingUnavailable
+//	journal_directory usable and trusted? -> journal, forward when the session ends
+//	otherwise, server reachable?          -> stream live
+//	neither                               -> ErrRecordingUnavailable
+//
+// A spool in which another account could change a journal is not used (see
+// checkSpool), and an alert says so. That never costs a recording that the
+// server can take.
 //
 // Journalling FIRST when a spool is configured is deliberate. It keeps the
 // network out of the keystroke path entirely, so a slow or distant log server
@@ -123,14 +126,12 @@ func OpenSink(ctx context.Context, cfg *Config) (Sink, error) {
 		if err == nil {
 			return newBufferedSink(wrapSink(s)), nil
 		}
-		// A spool that cannot be trusted is not one that merely cannot be used:
-		// the session is not recorded some other way, and fail_closed decides
-		// what becomes of it.
-		if _, untrusted := errors.AsType[untrustedSpool](err); untrusted {
-			return nil, err
-		}
 		journalErr = err
-		slog.Warn("logsh journal unavailable, trying the log server directly", "dir", dir, "error", err)
+		if _, untrusted := errors.AsType[untrustedSpool](err); untrusted {
+			recordingAlert(fmt.Sprintf("the journal spool is refused, so the session goes to the log server or is not recorded: %v", err))
+		} else {
+			slog.Warn("logsh journal unavailable, trying the log server directly", "dir", dir, "error", err)
+		}
 	}
 
 	// Not returned directly on failure: doing so would drop journalErr on a
@@ -400,7 +401,9 @@ func newJournalSink(dir string, cfg *Config) (*journalSink, error) {
 	}
 	lock, err := holdJournal(making)
 	if err == nil {
-		if err = renameNoReplace(making, path); err != nil {
+		// The name it is due can be read off the one it has, and may be
+		// taken by the time it gets there.
+		if path, err = renameFree(making, path); err != nil {
 			_ = lock.Close()
 		}
 	}
@@ -513,7 +516,11 @@ func (j *journalSink) Finish(ctx context.Context, _ time.Duration) error {
 	}
 
 	err := retryFlush(ctx, journalRetryBudget, func() error {
-		return flushHeld(ctx, j.path, j.lock, j.cfg, nil)
+		now, err := flushHeld(ctx, j.path, j.lock, j.cfg, nil)
+		if now != "" {
+			j.path = now
+		}
+		return err
 	})
 	if err == nil {
 		return nil
@@ -527,8 +534,8 @@ func (j *journalSink) Finish(ctx context.Context, _ time.Duration) error {
 	}
 
 	// Retryable, but the budget ran out while the user waits to log out.
-	dead := j.path + journalUndelivered
-	if rnErr := renameNoReplace(j.path, dead); rnErr != nil {
+	dead, rnErr := renameFree(j.path, j.path+journalUndelivered)
+	if rnErr != nil {
 		return fmt.Errorf("journal %s could not be delivered (%w) and could not be parked (%w)", j.path, err, rnErr)
 	}
 	return fmt.Errorf("session recorded to %s but not delivered: %w", dead, err)
@@ -552,8 +559,8 @@ func (j *journalSink) seal() error {
 // delivers, and returns where it is.
 func (j *journalSink) abandon() (kept string, err error) {
 	err = j.seal()
-	held := j.path + journalIncomplete
-	if rnErr := renameNoReplace(j.path, held); rnErr != nil {
+	held, rnErr := renameFree(j.path, j.path+journalIncomplete)
+	if rnErr != nil {
 		return j.path, errors.Join(err, fmt.Errorf("set aside journal %s: %w", j.path, rnErr))
 	}
 	return held, err
@@ -598,15 +605,22 @@ func (j *journalSink) Close() error {
 //
 // It does not ask who wrote the journal. DeliverSpool does.
 func FlushJournal(ctx context.Context, path string, cfg *Config) error {
+	_, err := flushJournal(ctx, path, cfg)
+	return err
+}
+
+// flushJournal is FlushJournal that also returns the name the journal has
+// afterwards, which is empty once it is delivered.
+func flushJournal(ctx context.Context, path string, cfg *Config) (string, error) {
 	// Its name is what says so, and delivering it could store a session with a
 	// gap that nothing marks. A person decides what to do with it.
 	if strings.HasSuffix(path, journalIncomplete) {
-		return fmt.Errorf("%w, not delivered: %s", ErrJournalIncomplete, path)
+		return path, fmt.Errorf("%w, not delivered: %s", ErrJournalIncomplete, path)
 	}
 
 	held, err := holdJournal(path)
 	if err != nil {
-		return fmt.Errorf("claim journal %s: %w", path, err)
+		return path, fmt.Errorf("claim journal %s: %w", path, err)
 	}
 	defer func() { _ = held.Close() }()
 	return flushHeld(ctx, path, held, cfg, nil)
@@ -615,11 +629,12 @@ func FlushJournal(ctx context.Context, path string, cfg *Config) error {
 // flushHeld is FlushJournal for a journal whose lock the caller holds. It reads
 // through held, so that what is sent is the file that was locked and validated,
 // whatever its name comes to mean. Every record has to pass check, if there is
-// one.
-func flushHeld(ctx context.Context, path string, held *os.File, cfg *Config, check recordCheck) error {
+// one. It returns the name the journal has afterwards, which is empty once it is
+// delivered.
+func flushHeld(ctx context.Context, path string, held *os.File, cfg *Config, check recordCheck) (string, error) {
 	claimed, err := held.Stat()
 	if err != nil {
-		return fmt.Errorf("claim journal %s: %w", path, err)
+		return path, fmt.Errorf("claim journal %s: %w", path, err)
 	}
 	// The journal is what was there when it was claimed. Its writer may be able
 	// to go on appending, and reading to the end would then never end.
@@ -636,20 +651,20 @@ func flushHeld(ctx context.Context, path string, held *os.File, cfg *Config, che
 		return nil
 	}
 
-	flushing := path + journalFlushing
-	if err := renameNoReplace(path, flushing); err != nil {
-		if errors.Is(err, fs.ErrExist) {
-			return fmt.Errorf("claim journal %s: something else already has the name %s and is left as it is: %w", path, flushing, err)
-		}
-		return fmt.Errorf("claim journal %s: %w", path, err)
+	// The claim is what keeps a crash from having the journal sent twice: no
+	// delivery sends what is named .flushing, whoever named it so.
+	flushing, err := renameFree(path, path+journalFlushing)
+	if err != nil {
+		return path, fmt.Errorf("claim journal %s: %w", path, err)
 	}
 	// putBack undoes the claim of a journal of which nothing was sent, so that
 	// it is tried again.
-	putBack := func(cause error) error {
-		if err := renameNoReplace(flushing, path); err != nil {
-			return fmt.Errorf("%w, and the journal could not be un-claimed: %w", cause, err)
+	putBack := func(cause error) (string, error) {
+		back, err := renameFree(flushing, path)
+		if err != nil {
+			return flushing, fmt.Errorf("%w, and the journal could not be un-claimed: %w", cause, err)
 		}
-		return cause
+		return back, cause
 	}
 	// A journal kept after an earlier attempt takes its terminal name from the
 	// session, not from that attempt.
@@ -721,12 +736,14 @@ func flushHeld(ctx context.Context, path string, held *os.File, cfg *Config, che
 		// Delivered but not removable. Renaming it out of the way is essential:
 		// left as-is it would be replayed again on the next sweep and the server
 		// would store the same session twice under two log ids.
-		if rnErr := renameNoReplace(flushing, name+journalDelivered); rnErr != nil {
+		kept, rnErr := renameFree(flushing, name+journalDelivered)
+		if rnErr != nil {
 			expiryAuditf(syslog.LOG_ERR, "journal %s was delivered but can be neither removed (%v) nor renamed (%v); replaying it would duplicate the session",
 				flushing, err, rnErr)
 		}
+		return kept, nil
 	}
-	return nil
+	return "", nil
 }
 
 // park moves a journal aside under a terminal name and reports why.
@@ -734,16 +751,17 @@ func flushHeld(ctx context.Context, path string, held *os.File, cfg *Config, che
 // The bytes are always kept. A journal is frequently the only copy of a
 // privileged session, so every failure path here ends in a rename rather than a
 // delete.
-func park(from, to string, sentinel, cause error) error {
-	if rnErr := renameNoReplace(from, to); rnErr != nil {
-		return fmt.Errorf("%w and the journal could not be parked: %w", errors.Join(sentinel, cause), rnErr)
+func park(from, to string, sentinel, cause error) (string, error) {
+	kept, rnErr := renameFree(from, to)
+	if rnErr != nil {
+		return from, fmt.Errorf("%w and the journal could not be parked: %w", errors.Join(sentinel, cause), rnErr)
 	}
 	if cause == nil {
-		return fmt.Errorf("%w; journal kept at %s", sentinel, to)
+		return kept, fmt.Errorf("%w; journal kept at %s", sentinel, kept)
 	}
 	// Joined rather than formatted so errors.Is matches BOTH the terminal
 	// sentinel the caller switches on and whatever underlying failure caused it.
-	return fmt.Errorf("%w; journal kept at %s", errors.Join(sentinel, cause), to)
+	return kept, fmt.Errorf("%w; journal kept at %s", errors.Join(sentinel, cause), kept)
 }
 
 // validateJournal parses a journal end to end without sending anything, and
@@ -1121,7 +1139,13 @@ var journalRetryBudget = 10 * time.Second
 // it does give up the journal is kept, so the cost of stopping is delay,
 // never loss.
 func flushWithBudget(ctx context.Context, path string, cfg *Config, budget time.Duration) error {
-	return retryFlush(ctx, budget, func() error { return FlushJournal(ctx, path, cfg) })
+	return retryFlush(ctx, budget, func() error {
+		now, err := flushJournal(ctx, path, cfg)
+		if now != "" {
+			path = now
+		}
+		return err
+	})
 }
 
 // terminalOutcome reports that a journal has been parked and is not to be tried

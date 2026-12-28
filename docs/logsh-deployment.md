@@ -607,21 +607,27 @@ deploy time rather than discovered later.
 Recording is refused only when **both** paths fail:
 
 ```
-journal_directory untrusted?  -> session REFUSED (fail_closed: true)
-journal_directory usable?     -> journal, forward at logout
-otherwise, server reachable?  -> stream live
-neither                       -> session REFUSED (fail_closed: true)
+journal_directory usable and trusted?  -> journal, forward at logout
+otherwise, server reachable?           -> stream live
+neither                                -> session REFUSED (fail_closed: true)
 ```
 
 A spool is **untrusted** when another account could replace or remove a journal
-in it: it is owned by neither root nor the recorded user, or a group or everybody
-may write it and it has no sticky bit. logsh then journals nothing there and does
-not stream the session instead. It is a recording failure at the start of the
-session, handled by `fail_closed` like any other (refused, or run unrecorded),
-and the alert names the directory and what is wrong with it. `logsh -selftest`
+in it, or put another directory in its place:
+
+- it is owned by neither root nor the recorded user, or a group or everybody may
+  write it and it has no sticky bit;
+- or a directory or symbolic link on the way to it, up to `/`, is owned by
+  another account, or such a directory is writable by everybody or by a group
+  other than root's and has no sticky bit. (`/var/local` on Debian is
+  group-writable by `staff`, so a spool below it is refused.)
+
+logsh journals nothing into such a spool. The session streams to the log server
+instead, and an alert at `crit` names the directory and what is wrong with it.
+Only when no server can take it either is it a recording failure, handled by
+`fail_closed` like any other (refused, or run unrecorded). `logsh -selftest`
 fails on such a spool, so `enable` does too, and `logsh -deliver-spool` will not
-read it. Only the spool directory itself is examined: keep the directories above
-it writable by root alone.
+read it.
 
 A network blip alone never refuses a session — that is what the journal absorbs.
 Were it otherwise, one outage would lock every recorded account out of the whole
@@ -819,6 +825,11 @@ tell them apart:
 | `.corrupt` | Failed to parse — truncated, bad framing, a record holding no message (the zeros a crash can leave), or no opening AcceptMessage. Never replayable; kept because whatever survived is still evidence. |
 | `.rejected` | The server parsed it and refused. It stored nothing, so there is no duplication risk and no point retrying. |
 
+A journal is named `logsh-<uuid>.v2.journal` followed by these suffixes. Where
+something else already has the name a journal is due, it takes one with 32 hex
+digits of fresh randomness behind the uuid
+(`logsh-<uuid>.<random>.v2.journal.undelivered`), so search by the uuid.
+
 None of these is ever pruned or written over. `.undelivered` is handled by the
 timer below; the rest want a human. **Never point logrotate at the spool
 directory.**
@@ -847,7 +858,13 @@ A run does not let one journal keep the others waiting:
 - `server.delivery_run_timeout` (default 1h) is how long a run goes on starting
   journals; the rest are reported and go next time. The one in progress still has
   its own budget, so a run takes at most the two added together.
-- Each owner's first journal is sent before anybody's second, whatever the names.
+- Journals no run has run out of time on are tried first. Among them each
+  owner's first goes before anybody's second, and within that the one that has
+  waited longest since it was written or last tried. So a journal that waits is
+  overtaken by none that appears after it in the same turn, however many
+  accounts somebody writes journals under, and a run too short for all of them
+  takes up the others next time. A delivery marks a journal it ran out of time on
+  by setting the sticky bit on the file.
 
 Debian enables and starts the timer. On RHEL, Fedora and Arch enable it (RPM
 follows systemd presets, a stock host has none for it, and an upgrade never
@@ -892,8 +909,14 @@ file name is the writer's choice. Delivery, which runs as root, therefore holds
 them to this:
 
 - The spool is owned by root and, being writable by others, has the sticky bit,
-  or neither recording nor delivery uses it.
-- A journal is a regular file with one name (link count 1).
+  and nothing on the way to it can be replaced by another account, or neither
+  recording nor delivery uses it.
+- A journal is a regular file with one name (link count 1). Where a crash cut
+  off a move of a journal by link and remove (a filesystem that cannot rename
+  without replacing, such as NFS), the next run removes the second name. Keep
+  `fs.protected_hardlinks=1`, the default of the usual distributions: without
+  it an account can give another's journal a second name, which delivery then
+  refuses.
 - A journal that root does not own must name its owner's uid as `submituid`,
   must not name another uid later, and must hold only what `logsh` writes. A
   journal that fails this is **refused**: it stays where it is, and is reported
@@ -901,9 +924,12 @@ them to this:
 - A journal is read only as far as it reached when delivery claimed it. One that
   changed before anything was sent is left for the next run; one that changed
   while it was being sent is parked `.indeterminate` with all of its bytes.
-- Delivery claims a journal by giving it the suffix `.flushing`, and never writes
-  over a file. If that name is already taken, the journal is skipped and
-  reported, and a person has to remove what is in the way.
+- Delivery claims a journal by giving it the suffix `.flushing`. No file is
+  ever written over, and no name that is taken stops a journal being made, moved
+  or delivered: it gets one that nobody can foresee instead. What was put in the
+  way stays, and may be reported as waiting for a person.
+- A file named `.flushing` is never sent, whoever named it so, and what is sent
+  from any other name has passed the checks above on the file that was opened.
 
 What this does not do: `submituid` is the only thing tied to the file. An account
 chooses the rest of what its own journals say, `submituser`, `runuser` and
