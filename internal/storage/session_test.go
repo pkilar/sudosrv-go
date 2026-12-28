@@ -1102,7 +1102,7 @@ func TestNewRestartSession(t *testing.T) {
 			ResumePoint: &pb.TimeSpec{TvSec: 1, TvNsec: 0},
 		}
 
-		session, err := NewRestartSession(restartMsg, cfg)
+		session, err := NewRestartSession(t.Context(), restartMsg, cfg)
 		if err != nil {
 			t.Fatalf("NewRestartSession() failed: %v", err)
 		}
@@ -1134,7 +1134,7 @@ func TestNewRestartSession(t *testing.T) {
 			ResumePoint: &pb.TimeSpec{TvSec: 1, TvNsec: 0},
 		}
 
-		_, err := NewRestartSession(restartMsg, cfg)
+		_, err := NewRestartSession(t.Context(), restartMsg, cfg)
 		if err == nil {
 			t.Fatal("Expected error when restarting completed session")
 		}
@@ -1156,7 +1156,7 @@ func TestNewRestartSession(t *testing.T) {
 			ResumePoint: &pb.TimeSpec{TvSec: 1, TvNsec: 0},
 		}
 
-		_, err := NewRestartSession(restartMsg, cfg)
+		_, err := NewRestartSession(t.Context(), restartMsg, cfg)
 		if err == nil {
 			t.Fatal("Expected error for UUID mismatch")
 		}
@@ -1174,7 +1174,7 @@ func TestNewRestartSession(t *testing.T) {
 			ResumePoint: &pb.TimeSpec{TvSec: 1, TvNsec: 0},
 		}
 
-		_, err := NewRestartSession(restartMsg, cfg)
+		_, err := NewRestartSession(t.Context(), restartMsg, cfg)
 		if err == nil {
 			t.Fatal("Expected error for compressed restart")
 		}
@@ -1196,7 +1196,7 @@ func TestNewRestartSession(t *testing.T) {
 			ResumePoint: &pb.TimeSpec{TvSec: 1, TvNsec: 0},
 		}
 
-		_, err := NewRestartSession(restartMsg, cfg)
+		_, err := NewRestartSession(t.Context(), restartMsg, cfg)
 		if err == nil {
 			t.Fatal("Expected error for nonexistent path")
 		}
@@ -1256,7 +1256,7 @@ func TestNewRestartSession(t *testing.T) {
 			ResumePoint: &pb.TimeSpec{TvSec: 1, TvNsec: 0},
 		}
 
-		session, err := NewRestartSession(restartMsg, cfg)
+		session, err := NewRestartSession(t.Context(), restartMsg, cfg)
 		if err == nil {
 			session.Close()
 			t.Fatal("Expected error for absolute log_id path")
@@ -1925,7 +1925,7 @@ func TestRestartResumeSeek(t *testing.T) {
 
 		// Resume at 1s — exactly after the first ttyout record. The second
 		// ("BBBBB") must be overwritten by the resumed data, not duplicated.
-		s2, err := NewRestartSession(&pb.RestartMessage{LogId: logID, ResumePoint: &pb.TimeSpec{TvSec: 1}}, cfg)
+		s2, err := NewRestartSession(t.Context(), &pb.RestartMessage{LogId: logID, ResumePoint: &pb.TimeSpec{TvSec: 1}}, cfg)
 		if err != nil {
 			t.Fatalf("NewRestartSession: %v", err)
 		}
@@ -1950,7 +1950,7 @@ func TestRestartResumeSeek(t *testing.T) {
 
 		// 1.5s is between record boundaries: neither a place to seek to nor a
 		// reason to append the overlap a second time.
-		s2, err := NewRestartSession(&pb.RestartMessage{LogId: logID, ResumePoint: &pb.TimeSpec{TvSec: 1, TvNsec: 500000000}}, cfg)
+		s2, err := NewRestartSession(t.Context(), &pb.RestartMessage{LogId: logID, ResumePoint: &pb.TimeSpec{TvSec: 1, TvNsec: 500000000}}, cfg)
 		if err == nil {
 			_ = s2.Close()
 			t.Fatal("NewRestartSession accepted a resume_point between records")
@@ -1989,7 +1989,7 @@ func TestRestartResumeSeek(t *testing.T) {
 		}
 
 		// Resume at the very beginning and send nothing at all.
-		s2, err := NewRestartSession(&pb.RestartMessage{
+		s2, err := NewRestartSession(t.Context(), &pb.RestartMessage{
 			LogId: logID, ResumePoint: &pb.TimeSpec{TvSec: 0, TvNsec: 0},
 		}, cfg)
 		if err != nil {
@@ -2049,7 +2049,7 @@ func TestRestartResumeSeek(t *testing.T) {
 
 				before := snapshotDir(t, sessDir)
 
-				s2, err := NewRestartSession(&pb.RestartMessage{
+				s2, err := NewRestartSession(t.Context(), &pb.RestartMessage{
 					LogId: logID, ResumePoint: &pb.TimeSpec{TvSec: 1},
 				}, cfg)
 				if err == nil {

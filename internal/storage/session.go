@@ -8,6 +8,7 @@ package storage
 import (
 	"bytes"
 	"compress/gzip"
+	"context"
 	"crypto/rand"
 	"encoding/base64"
 	"encoding/binary"
@@ -2170,8 +2171,9 @@ func removeStaleCuts(root *os.Root) error {
 // Only an interrupted session can be resumed: one that no other writer holds
 // and that has not recorded its exit. Holding the log_id is not enough, since
 // it is visible to more than the client the session belongs to. A refused
-// restart changes nothing on disk.
-func NewRestartSession(restartMsg *pb.RestartMessage, cfg *config.LocalStorageConfig, opts ...Option) (_ *Session, retErr error) {
+// restart changes nothing on disk. Cancelling ctx refuses a restart that is
+// still reading the recording.
+func NewRestartSession(ctx context.Context, restartMsg *pb.RestartMessage, cfg *config.LocalStorageConfig, opts ...Option) (_ *Session, retErr error) {
 	sessionUUID, relativePath, err := DecodeLogID(restartMsg.GetLogId())
 	if err != nil {
 		return nil, fmt.Errorf("invalid log_id in RestartMessage: %w", err)
@@ -2385,9 +2387,17 @@ func NewRestartSession(restartMsg *pb.RestartMessage, cfg *config.LocalStorageCo
 		}
 		// A prompt recorded before the resume point is still waiting for its
 		// answer. A failure leaves the filter armed, so the restart goes on.
-		if err := filter.prime(root, timingOffset); err != nil {
+		primed, err := filter.prime(ctx, root, timingOffset)
+		switch {
+		case ctx.Err() != nil:
+			// Nothing has been written yet, so the restart can be sent again.
+			return nil, fmt.Errorf("cannot restart %s: %w", restartMsg.GetLogId(), ctx.Err())
+		case err != nil:
 			slog.Warn("Failed to read the stored terminal session; masking input until the next newline",
 				"log_id", session.logID, "error", err)
+		case primed.capped:
+			slog.Warn("Too much terminal session to search for an unanswered password prompt; masking input until the next newline",
+				"log_id", session.logID, "limit_bytes", primeBudget)
 		}
 		session.passwordFilter = filter
 	}

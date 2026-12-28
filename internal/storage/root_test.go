@@ -193,7 +193,7 @@ func TestRestartSessionRefusesSymlinkedStream(t *testing.T) {
 		t.Fatalf("plant symlink: %v", err)
 	}
 
-	restarted, err := NewRestartSession(&pb.RestartMessage{
+	restarted, err := NewRestartSession(t.Context(), &pb.RestartMessage{
 		LogId:       logID,
 		ResumePoint: &pb.TimeSpec{TvSec: 0, TvNsec: 0},
 	}, cfg)

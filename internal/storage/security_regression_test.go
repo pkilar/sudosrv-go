@@ -109,8 +109,8 @@ func resumableSession(t *testing.T, cfg *config.LocalStorageConfig) *Session {
 }
 
 // restartErr runs NewRestartSession and closes the session if one came back.
-func restartErr(cfg *config.LocalStorageConfig, logID string) error {
-	session, err := NewRestartSession(&pb.RestartMessage{LogId: logID, ResumePoint: &pb.TimeSpec{TvSec: 1}}, cfg)
+func restartErr(t *testing.T, cfg *config.LocalStorageConfig, logID string) error {
+	session, err := NewRestartSession(t.Context(), &pb.RestartMessage{LogId: logID, ResumePoint: &pb.TimeSpec{TvSec: 1}}, cfg)
 	if err == nil {
 		_ = session.Close()
 	}
@@ -172,7 +172,7 @@ func TestRestartRejectsLogIDEscapingLogRoot(t *testing.T) {
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			before := snapshotDir(t, tc.target)
-			err := restartErr(securityConfig(logRoot), generateLogID(tc.id, tc.relPath))
+			err := restartErr(t, securityConfig(logRoot), generateLogID(tc.id, tc.relPath))
 			wantErrContaining(t, err, tc.wantErr)
 			for name, data := range snapshotDir(t, tc.target) {
 				if before[name] != data {
@@ -183,10 +183,10 @@ func TestRestartRejectsLogIDEscapingLogRoot(t *testing.T) {
 	}
 
 	// Controls: both planted sessions are restartable when named legitimately.
-	if err := restartErr(securityConfig(logRoot), generateLogID(insideID, "inside")); err != nil {
+	if err := restartErr(t, securityConfig(logRoot), generateLogID(insideID, "inside")); err != nil {
 		t.Errorf("control: restart of the inside session failed: %v", err)
 	}
-	if err := restartErr(securityConfig(base), generateLogID(outsideID, "outside")); err != nil {
+	if err := restartErr(t, securityConfig(base), generateLogID(outsideID, "outside")); err != nil {
 		t.Errorf("control: restart of the outside session under its own root failed: %v", err)
 	}
 }
@@ -230,7 +230,7 @@ func TestRestartRejectsUnrestartableLogIDs(t *testing.T) {
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			wantErrContaining(t, restartErr(cfg, tc.logID), tc.wantErr)
+			wantErrContaining(t, restartErr(t, cfg, tc.logID), tc.wantErr)
 		})
 	}
 }
@@ -345,7 +345,7 @@ func TestRestartRefusesSymlinksLeavingSessionDir(t *testing.T) {
 				t.Fatal(err)
 			}
 
-			wantErrContaining(t, restartErr(cfg, s.LogID()), "path escapes from parent")
+			wantErrContaining(t, restartErr(t, cfg, s.LogID()), "path escapes from parent")
 			check()
 		})
 	}

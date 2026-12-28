@@ -37,8 +37,8 @@ func interrupted(t *testing.T, cfg *config.LocalStorageConfig) *Session {
 	return s
 }
 
-func resumeAt(cfg *config.LocalStorageConfig, logID string, point *pb.TimeSpec) (*Session, error) {
-	return NewRestartSession(&pb.RestartMessage{LogId: logID, ResumePoint: point}, cfg)
+func resumeAt(t *testing.T, cfg *config.LocalStorageConfig, logID string, point *pb.TimeSpec) (*Session, error) {
+	return NewRestartSession(t.Context(), &pb.RestartMessage{LogId: logID, ResumePoint: point}, cfg)
 }
 
 func readLogJSON(t *testing.T, dir string) map[string]any {
@@ -76,7 +76,7 @@ func assertStateUnchanged(t *testing.T, dir string, before map[string]string) {
 func mustRefuseRestart(t *testing.T, cfg *config.LocalStorageConfig, logID, dir string, point *pb.TimeSpec) error {
 	t.Helper()
 	before := sessionState(t, dir)
-	s, err := resumeAt(cfg, logID, point)
+	s, err := resumeAt(t, cfg, logID, point)
 	if err == nil {
 		_ = s.Close()
 		t.Fatalf("restart at %v was accepted, want a refusal", point)
@@ -87,7 +87,7 @@ func mustRefuseRestart(t *testing.T, cfg *config.LocalStorageConfig, logID, dir 
 
 func mustResume(t *testing.T, cfg *config.LocalStorageConfig, logID string) *Session {
 	t.Helper()
-	s, err := resumeAt(cfg, logID, &pb.TimeSpec{TvSec: 2})
+	s, err := resumeAt(t, cfg, logID, &pb.TimeSpec{TvSec: 2})
 	if err != nil {
 		t.Fatalf("restart of an interrupted session: %v", err)
 	}
@@ -218,7 +218,7 @@ func TestConcurrentRestartsHaveOneWinner(t *testing.T) {
 	for range racers {
 		go func() {
 			<-start
-			s, err := resumeAt(cfg, logID, &pb.TimeSpec{TvSec: 2})
+			s, err := resumeAt(t, cfg, logID, &pb.TimeSpec{TvSec: 2})
 			results <- result{s, err}
 		}()
 	}
@@ -255,7 +255,7 @@ func TestRestartRacingExitIsRefused(t *testing.T) {
 	go func() {
 		defer close(done)
 		for {
-			if r, err := resumeAt(cfg, s.LogID(), &pb.TimeSpec{TvSec: 2}); err == nil {
+			if r, err := resumeAt(t, cfg, s.LogID(), &pb.TimeSpec{TvSec: 2}); err == nil {
 				_ = r.Close()
 				t.Error("a restart attached to a session that was exiting")
 				return
@@ -284,7 +284,7 @@ func TestRestartedSessionIsReleasedOnClose(t *testing.T) {
 		t.Fatalf("Close: %v", err)
 	}
 
-	second, err := resumeAt(cfg, original.LogID(), &pb.TimeSpec{TvSec: 3})
+	second, err := resumeAt(t, cfg, original.LogID(), &pb.TimeSpec{TvSec: 3})
 	if err != nil {
 		t.Fatalf("restart after the previous writer closed: %v", err)
 	}

@@ -85,7 +85,7 @@ func startNumberListSession(t *testing.T, cfg *config.LocalStorageConfig, accept
 
 func restartNumberListSession(t *testing.T, cfg *config.LocalStorageConfig, logID string) *Session {
 	t.Helper()
-	s, err := NewRestartSession(&pb.RestartMessage{LogId: logID, ResumePoint: &pb.TimeSpec{TvNsec: 100}}, cfg)
+	s, err := NewRestartSession(t.Context(), &pb.RestartMessage{LogId: logID, ResumePoint: &pb.TimeSpec{TvNsec: 100}}, cfg)
 	if err != nil {
 		t.Fatalf("NewRestartSession: %v", err)
 	}

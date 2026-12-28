@@ -150,7 +150,7 @@ func restartAfter(t *testing.T, cfg *config.LocalStorageConfig, s *Session) *Ses
 	if err := s.Close(); err != nil {
 		t.Fatalf("Close: %v", err)
 	}
-	resumed, err := NewRestartSession(restartAtOneNanosecond(s.LogID()), cfg)
+	resumed, err := NewRestartSession(t.Context(), restartAtOneNanosecond(s.LogID()), cfg)
 	if err != nil {
 		t.Fatalf("NewRestartSession: %v", err)
 	}
@@ -584,7 +584,7 @@ func TestRestartThatCannotBeRecordedIsRefused(t *testing.T) {
 	}
 	before := snapshot(t, s.sessionDir)
 
-	if resumed, err := NewRestartSession(restartAtOneNanosecond(s.LogID()), cfg); err == nil {
+	if resumed, err := NewRestartSession(t.Context(), restartAtOneNanosecond(s.LogID()), cfg); err == nil {
 		_ = resumed.Close()
 		t.Fatal("restart accepted although it could not be recorded")
 	}
@@ -596,7 +596,7 @@ func TestRestartThatCannotBeRecordedIsRefused(t *testing.T) {
 	if err := os.Remove(sidecar); err != nil {
 		t.Fatal(err)
 	}
-	resumed, err := NewRestartSession(restartAtOneNanosecond(s.LogID()), cfg)
+	resumed, err := NewRestartSession(t.Context(), restartAtOneNanosecond(s.LogID()), cfg)
 	if err != nil {
 		t.Fatalf("restart after repair: %v", err)
 	}

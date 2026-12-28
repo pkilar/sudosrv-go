@@ -270,7 +270,7 @@ func TestRestartOfASessionCompletedBeforeTheLockIsRefused(t *testing.T) {
 	}
 	t.Cleanup(func() { beforeSessionLock = nil })
 
-	resumed, err := NewRestartSession(restartAtOneNanosecond(s.LogID()), cfg)
+	resumed, err := NewRestartSession(t.Context(), restartAtOneNanosecond(s.LogID()), cfg)
 	if err == nil {
 		t.Cleanup(func() { _ = resumed.Close() })
 	}

@@ -51,7 +51,7 @@ func TestSessionRecordKeepsTheClientThatOpenedIt(t *testing.T) {
 		"no certificate":      {WithPeer(sessions.Peer{Address: "192.0.2.1:4000"})},
 		"nothing said":        nil,
 	} {
-		if _, err := NewRestartSession(restart, cfg, opts...); !errors.Is(err, sessions.ErrPeerMismatch) {
+		if _, err := NewRestartSession(t.Context(), restart, cfg, opts...); !errors.Is(err, sessions.ErrPeerMismatch) {
 			t.Errorf("%s: NewRestartSession = %v, want ErrPeerMismatch", name, err)
 		}
 	}
@@ -64,7 +64,7 @@ func TestSessionRecordKeepsTheClientThatOpenedIt(t *testing.T) {
 	for i := range 2 {
 		// The end of what is stored, so that nothing is cut.
 		restart.ResumePoint.TvNsec = int32(i + 1)
-		r, err := NewRestartSession(restart, cfg, WithPeer(moved))
+		r, err := NewRestartSession(t.Context(), restart, cfg, WithPeer(moved))
 		if err != nil {
 			t.Fatalf("NewRestartSession: %v", err)
 		}

@@ -60,7 +60,7 @@ func longRecording(t *testing.T, cfg *config.LocalStorageConfig) *Session {
 // resumeAtFirstRecord resumes a longRecording after its first record.
 func resumeAtFirstRecord(t *testing.T, cfg *config.LocalStorageConfig, logID string) *Session {
 	t.Helper()
-	s, err := NewRestartSession(restartAtOneNanosecond(logID), cfg)
+	s, err := NewRestartSession(t.Context(), restartAtOneNanosecond(logID), cfg)
 	if err != nil {
 		t.Fatalf("NewRestartSession: %v", err)
 	}
@@ -185,7 +185,7 @@ func TestRepeatedResumesKeepEveryCut(t *testing.T) {
 	original := mustRead(t, filepath.Join(dir, "ttyout"))
 
 	// From the very start, then again.
-	resumed, err := resumeAt(cfg, s.LogID(), &pb.TimeSpec{})
+	resumed, err := resumeAt(t, cfg, s.LogID(), &pb.TimeSpec{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -193,7 +193,7 @@ func TestRepeatedResumesKeepEveryCut(t *testing.T) {
 	if err := resumed.Close(); err != nil {
 		t.Fatal(err)
 	}
-	resumed, err = resumeAt(cfg, s.LogID(), &pb.TimeSpec{})
+	resumed, err = resumeAt(t, cfg, s.LogID(), &pb.TimeSpec{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -232,7 +232,7 @@ func TestResumeAfterATornTimingRecord(t *testing.T) {
 		stored := mustRead(t, timing)
 		appendRaw(t, timing, "4 0.0000")
 
-		resumed, err := resumeAt(cfg, s.LogID(), &pb.TimeSpec{TvSec: 2})
+		resumed, err := resumeAt(t, cfg, s.LogID(), &pb.TimeSpec{TvSec: 2})
 		if err != nil {
 			t.Fatal(err)
 		}

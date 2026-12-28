@@ -33,7 +33,7 @@ func resumedAfter(t *testing.T, cfg *config.LocalStorageConfig, keep int32, msgs
 
 func resumeSession(t *testing.T, cfg *config.LocalStorageConfig, logID string, nsec int32) *Session {
 	t.Helper()
-	s, err := resumeAt(cfg, logID, &pb.TimeSpec{TvNsec: nsec})
+	s, err := resumeAt(t, cfg, logID, &pb.TimeSpec{TvNsec: nsec})
 	if err != nil {
 		t.Fatalf("resume: %v", err)
 	}
@@ -199,7 +199,7 @@ func TestPrimeLeavesTheFilterArmedOnAnyFailure(t *testing.T) {
 			defer func() { _ = root.Close() }()
 
 			filter := NewPasswordFilter()
-			if err := filter.prime(root, int64(len(tc.timing))); err == nil {
+			if _, err := filter.prime(t.Context(), root, int64(len(tc.timing))); err == nil {
 				t.Error("no error")
 			}
 			if !filter.IsFiltering() {

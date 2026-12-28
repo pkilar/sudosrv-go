@@ -209,7 +209,7 @@ func NewHandlerWithContext(ctx context.Context, conn net.Conn, cfg *config.Confi
 		return asSessionHandler(relay.NewSession(h.ctx, sessionUUID, acceptMsg, relayCfg, onDone, relay.WithPeer(h.peer())))
 	}
 	h.sessionFactories.newLocalRestartSession = func(restartMsg *pb.RestartMessage, localCfg *config.LocalStorageConfig) (SessionHandler, error) {
-		return asSessionHandler(storage.NewRestartSession(restartMsg, localCfg, storage.WithPeer(h.peer())))
+		return asSessionHandler(storage.NewRestartSession(h.ctx, restartMsg, localCfg, storage.WithPeer(h.peer())))
 	}
 	h.sessionFactories.newRelayRestartSession = func(restartMsg *pb.RestartMessage, relayCfg *config.RelayConfig) (SessionHandler, error) {
 		// Like newRelaySession, the relay restart session self-deregisters when

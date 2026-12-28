@@ -127,7 +127,7 @@ func TestExitIsNotAcknowledgedUnlessTheSessionIsStored(t *testing.T) {
 			if fault.compress {
 				return
 			}
-			resumed, err := resumeAt(cfg, s.LogID(), &pb.TimeSpec{TvNsec: 1})
+			resumed, err := resumeAt(t, cfg, s.LogID(), &pb.TimeSpec{TvNsec: 1})
 			if err != nil {
 				t.Fatalf("resume: %v", err)
 			}

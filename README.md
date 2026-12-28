@@ -804,10 +804,15 @@ behind the new ones. What is cut off is kept beside each file as
 no I/O cuts nothing. `sudo_logsrvd` overwrites in place instead.
 
 With `password_filter` on, a restart first replays the stored terminal session
-up to the resume point, so a password that is re-sent after its prompt is masked
-as it was the first time. If the stored streams are shorter than `timing` says,
-input is masked until the next newline. `sudo_logsrvd` starts a restarted
-session with nothing armed.
+from the last line that was entered up to the resume point, so a password that is
+re-sent after its prompt is masked as it was the first time. It reads only that
+part of the terminal streams, however long the recording is, and searches at
+most about 4 MiB of it: if
+more terminal traffic than that followed the last entered line, the server does
+not look for a prompt in it and masks input until the next newline, with a
+warning in the server log. It does the same if the stored streams are shorter
+than `timing` says. `sudo_logsrvd` starts a restarted session with nothing
+armed.
 
 A refused restart changes nothing on disk. The `log_id` is not a secret, and
 anyone who holds it can still resume an interrupted session that was opened
