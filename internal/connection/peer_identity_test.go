@@ -649,7 +649,9 @@ func TestSubCommandSubmitHostMustMatchTheCertificate(t *testing.T) {
 	cert := ca.issue(t, "web1", "web1")
 	for _, mode := range []string{"local", "relay"} {
 		for _, resumed := range []bool{false, true} {
-			for host, accepted := range map[string]bool{"web1": true, "db1": false} {
+			// The refused name is looked for in all that is stored, so it must not
+			// be one that the UUIDs there can spell, as "db1" can.
+			for host, accepted := range map[string]bool{"web1": true, "other-host": false} {
 				name := mode + "/" + map[bool]string{false: "new", true: "resumed"}[resumed] + "/" + host
 				t.Run(name, func(t *testing.T) {
 					dir := t.TempDir()
@@ -675,7 +677,7 @@ func TestSubCommandSubmitHostMustMatchTheCertificate(t *testing.T) {
 						}
 						lh.expectClosed(t)
 						lh.expectReturned(t)
-						if strings.Contains(allStored(t, dir), "db1") {
+						if strings.Contains(allStored(t, dir), host) {
 							t.Error("the refused sub-command was stored")
 						}
 						return

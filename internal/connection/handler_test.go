@@ -109,7 +109,7 @@ func TestConnectionHandler(t *testing.T) {
 			}, nil
 		}
 
-		go handler.Handle()
+		serve(t, handler)
 
 		clientProc := protocol.NewProcessor(clientConn, clientConn)
 
@@ -376,7 +376,7 @@ func TestPreSessionAlertMessage(t *testing.T) {
 	}
 
 	handler := NewHandler(serverConn, cfg)
-	go handler.Handle()
+	serve(t, handler)
 
 	clientProc := protocol.NewProcessor(clientConn, clientConn)
 
@@ -430,7 +430,7 @@ func TestPreSessionRejectEventLogging(t *testing.T) {
 	}
 
 	handler := NewHandler(serverConn, cfg)
-	go handler.Handle()
+	serve(t, handler)
 
 	clientProc := protocol.NewProcessor(clientConn, clientConn)
 
@@ -683,7 +683,7 @@ func TestRestartMessageStartsSession(t *testing.T) {
 		}, nil
 	}
 
-	go handler.Handle()
+	serve(t, handler)
 
 	clientProc := protocol.NewProcessor(clientConn, clientConn)
 
@@ -853,7 +853,7 @@ func TestClientHelloValidation(t *testing.T) {
 		}
 
 		handler := NewHandler(serverConn, cfg)
-		go handler.Handle()
+		serve(t, handler)
 
 		clientProc := protocol.NewProcessor(clientConn, clientConn)
 
@@ -888,7 +888,7 @@ func TestClientHelloValidation(t *testing.T) {
 		}
 
 		handler := NewHandler(serverConn, cfg)
-		go handler.Handle()
+		serve(t, handler)
 
 		clientProc := protocol.NewProcessor(clientConn, clientConn)
 
@@ -933,7 +933,7 @@ func TestRequiredFieldValidation(t *testing.T) {
 			}
 
 			handler := NewHandler(serverConn, cfg)
-			go handler.Handle()
+			serve(t, handler)
 
 			clientProc := protocol.NewProcessor(clientConn, clientConn)
 
@@ -1013,7 +1013,7 @@ func TestRequiredFieldValidation(t *testing.T) {
 			}, nil
 		}
 
-		go handler.Handle()
+		serve(t, handler)
 
 		clientProc := protocol.NewProcessor(clientConn, clientConn)
 

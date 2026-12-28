@@ -99,6 +99,23 @@ func TestFindingAResumePointDoesNotReadAllOfTiming(t *testing.T) {
 	}
 }
 
+// A record that every state would have to search, at more than the work a replay
+// has left, is not read at all.
+func TestPrimingDoesNotReadWhatItCannotAffordToSearch(t *testing.T) {
+	// Each of the short records ahead of the answered line makes a state.
+	records := repeatRecord(tailWindowSize, ttyWrite{data: "x"})
+	long := strings.Repeat(".", 5000)
+	records = append(records, ttyWrite{input: true, data: "typed\n"}, ttyWrite{data: long})
+
+	_, res := primed(t, records, primeLimits{budget: 10_000, warmUp: 0})
+	if !res.capped {
+		t.Fatal("priming did not give up: the case shows nothing")
+	}
+	if res.read >= int64(len(long)) {
+		t.Errorf("read %d bytes of the terminal streams, the long record among them", res.read)
+	}
+}
+
 // onePrompt is a pattern set of one, which these tests are quicker with: what
 // they are about does not depend on the patterns.
 var onePrompt = []string{`(?i)pass(word|phrase|wd)[\s:：]*`}
