@@ -632,6 +632,13 @@ or where the memory holding the path could be rewritten by another thread or by
 a process sharing it. It is a warning, not a proof: a process of the same user
 that writes into another's memory is not detected.
 
+A record has the field too where the tracer could not look at the file that
+ran: without `CAP_SYS_PTRACE`, as for root in most containers, it is refused
+that of a process that changed group by running a setgid program, or that runs
+a file it may not read. Such a record has no `EXE=`, which otherwise means that
+the file is the one `CMD=` names; here `CMD=` is only what the caller named the
+program.
+
 **What the tracer adds later, and only when it sees it.** It watches the
 process for the privilege that the file grants. A change of credentials of
 another kind, a new user namespace for one, does not count.
