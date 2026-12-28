@@ -155,3 +155,30 @@ func TestReload_NamesTheRelaySettingsWaitingJournalsIgnore(t *testing.T) {
 		})
 	}
 }
+
+// A reload that turns on a risky setting warns of it as startup does.
+func TestReload_WarnsOfRiskyRelaySettings(t *testing.T) {
+	cases := map[string]struct{ extra, upstream, want string }{
+		"unverified upstream": {extra: "  use_tls: true\n  tls_skip_verify: true\n", want: "tls_skip_verify is enabled"},
+		"remote plaintext":    {upstream: "192.0.2.1:30343", want: "relay.use_tls is off"},
+		"never delivering":    {extra: "  reconnect_attempts: 0\n", want: "reconnect_attempts is 0"},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			settings := initialRelaySettings(t)
+			srv, configPath := startRelayForReload(t, settings)
+			settings.extra = tc.extra
+			if tc.upstream != "" {
+				settings.upstream = tc.upstream
+			}
+			settings.write(t, configPath)
+
+			logs := captureAllLogs(t)
+			srv.reload()
+
+			if text := logs.String(); !strings.Contains(text, tc.want) {
+				t.Errorf("no warning holds %q:\n%s", tc.want, text)
+			}
+		})
+	}
+}

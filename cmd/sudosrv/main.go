@@ -10,6 +10,7 @@ import (
 	"os"
 	"sudosrv/internal/config"
 	"sudosrv/internal/eventlog"
+	"sudosrv/internal/relay"
 	"sudosrv/internal/server"
 	"time"
 )
@@ -241,11 +242,7 @@ func initializeRelayMode(cfg *config.Config) error {
 
 	slog.Info("Initializing relay mode", "cache_directory", cfg.Relay.RelayCacheDirectory)
 
-	if cfg.Relay.UseTLS && cfg.Relay.TLSSkipVerify {
-		slog.Warn("INSECURE: relay.tls_skip_verify is enabled — upstream TLS certificate validation is DISABLED. "+
-			"This exposes sudo session transcripts to man-in-the-middle attacks and MUST only be used for testing.",
-			"upstream_host", cfg.Relay.UpstreamHost)
-	}
+	relay.LogSettingWarnings(&cfg.Relay)
 
 	// 0700 matches relay.NewSession: cache files carry raw sudo I/O (keystrokes,
 	// sometimes passwords — the storage password filter does not apply to the

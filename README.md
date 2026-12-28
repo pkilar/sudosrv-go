@@ -185,7 +185,7 @@ local_storage:
 #   connect_timeout: 15s           # bounds the dial only
 #   response_timeout: 30s          # how long the upstream may take to answer
 #   relay_cache_directory: "/var/log/gosudo-relay-cache"
-#   reconnect_attempts: -1         # -1 = infinite
+#   reconnect_attempts: -1         # -1 = infinite, 0 = only once, at the next start
 #   require_upstream: false        # true = refuse commands when upstream is down
 #   tls_cert_file: "/etc/sudosrv/relay.crt"# client cert presented upstream (inherits server's)
 #   tls_key_file: "/etc/sudosrv/relay.key"# (inherits server's)
@@ -734,7 +734,29 @@ system root store is used, so a private CA is trusted by installing it in the
 system trust store or by pointing `SSL_CERT_FILE` at the bundle. If the upstream
 uses a self-signed certificate that cannot be trusted that way,
 `tls_skip_verify: true` reproduces C's posture; it is the only escape hatch and
-the daemon logs a loud warning at startup when it is set.
+the daemon logs a loud warning when it is set, at startup and on a SIGHUP that
+reads it.
+
+For TLS 1.2 (`tls_min_version: "1.2"`) the relay, like `logsh`, offers only the
+forward-secret AEAD suites (AES-GCM and ChaCha20-Poly1305) that the server side
+accepts, and no CBC suite. A `sudo_logsrvd` built against OpenSSL 1.1.1 or later
+offers them.
+
+With `use_tls` off and an `upstream_host` that is not `localhost` or a loopback
+address, the daemon warns at startup and on reload: transcripts, passwords
+included, cross the network unencrypted, and whoever answers can acknowledge
+them.
+
+**The relay trusts its upstream.** A journal is deleted on the upstream's word:
+its commit point says a session is stored, and nothing in the protocol lets the
+relay check that. An upstream that lies, is compromised, or is not the server
+you meant to name can therefore make the relay delete the only copy of a
+session. `sudo_logsrvd` as a relay trusts its upstream in the same way. Verified
+TLS is what establishes which server is being trusted.
+
+With `reconnect_attempts: 0` nothing is sent upstream while the daemon runs. A
+finished session stays in the cache until orphan recovery at the next start
+tries it once. The daemon warns of this at startup and on reload.
 
 ### Supported Escape Sequences
 

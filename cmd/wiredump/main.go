@@ -11,7 +11,10 @@
 //
 //	{journal_directory}/logsh-*.journal          and the parked .undelivered,
 //	                                             .incomplete, .corrupt, .rejected
-//	{relay_cache_directory}/{uuid}.log           and .flushing, .incomplete
+//	{relay_cache_directory}/{uuid}.log           and .flushing, the parked
+//	                                             .incomplete, .rejected, .failed,
+//	                                             .delivered, and the .cut<n>
+//	                                             copies of cut-off ends
 //
 // The delays it prints are the ones the client computed, before any server ever
 // saw them, which is what makes it the tool for answering "did the client

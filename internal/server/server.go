@@ -621,6 +621,7 @@ func (s *Server) commitReload(cfg *config.Config, plan *reloadPlan) {
 
 	if cfg.Server.Mode == "relay" {
 		applyRelayReload(&s.config.Load().Relay, &cfg.Relay)
+		relay.LogSettingWarnings(&cfg.Relay)
 	}
 
 	// New connections use the new config from here on.

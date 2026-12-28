@@ -222,7 +222,7 @@ later change in this series closes the rest, or the row says what remains.
 | RLY-8 | R | A session that ends without `ExitMessage` is not forwarded until the next daemon start and is then parked `*.incomplete`; no metric, API field or alert reports parked journals | A3, A8 | Medium | Partly fixed | `relay/session.go` (`run`, `flushFile`) |
 | RLY-9 | D | One retrying flush goroutine per completed session with no cap during an upstream outage | A8 | Medium | Partly fixed | `relay/session.go:336-399` |
 | RLY-10 | T | Relay restart trusts `resume_point`; orphan recovery races client restarts and can rename over a newer journal; reloading `upstream_host` or the cache directory is silently ineffective | A2, A7 | Low | Partly fixed | `relay/session.go:291-293, 736-749`; `server.go:206-213, 477-496` |
-| RLY-11 | S,I | The upstream is trusted: a false commit point retires the journal; `tls_skip_verify` can be switched on by reload without the startup warning; plaintext to a remote upstream is accepted silently | A6, A7 | Low | Accepted / Open | `internal/logsrvclient/client.go`; `cmd/sudosrv/main.go:242-246` |
+| RLY-11 | S,I | The upstream is trusted: a false commit point retires the journal; `tls_skip_verify` can be switched on by reload without the startup warning; plaintext to a remote upstream is accepted silently | A6, A7 | Low | Fixed | `internal/logsrvclient/client.go`; `cmd/sudosrv/main.go:242-246` |
 
 ### Event log (EVT)
 

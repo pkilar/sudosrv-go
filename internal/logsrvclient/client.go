@@ -218,7 +218,13 @@ func buildTLSConfig(cfg Config) (*tls.Config, error) {
 	if err != nil {
 		return nil, fmt.Errorf("invalid tls_min_version: %w", err)
 	}
-	tlsConfig := &tls.Config{InsecureSkipVerify: cfg.TLSSkipVerify, MinVersion: minVer}
+	// The forward-secret AEAD suites the server side accepts. Without a list,
+	// crypto/tls also offers CBC suites for TLS 1.2.
+	suites, err := config.CipherSuites(nil)
+	if err != nil {
+		return nil, fmt.Errorf("TLS 1.2 cipher suites: %w", err)
+	}
+	tlsConfig := &tls.Config{InsecureSkipVerify: cfg.TLSSkipVerify, MinVersion: minVer, CipherSuites: suites}
 
 	// Present a client certificate when one is configured, so a server running
 	// with tls_checkpeer accepts us. Without this, such a server rejects every
