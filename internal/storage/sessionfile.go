@@ -232,3 +232,56 @@ func chmodFileAt(root *os.Root, name string, mode os.FileMode) (retErr error) {
 	defer func() { retErr = errors.Join(retErr, f.Close()) }()
 	return f.Chmod(mode)
 }
+
+// syncHandle commits an open file or directory to disk. It is a variable for
+// tests.
+var syncHandle = (*os.File).Sync
+
+// syncPath commits the file or directory at path to disk.
+func syncPath(path string) (retErr error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return err
+	}
+	defer func() { retErr = errors.Join(retErr, f.Close()) }()
+	return syncHandle(f)
+}
+
+// syncFileAt commits the session file name to disk.
+func syncFileAt(root *os.Root, name string) (retErr error) {
+	f, err := openFileAt(root, name, os.O_RDONLY, 0)
+	if err != nil {
+		return err
+	}
+	defer func() { retErr = errors.Join(retErr, f.Close()) }()
+	return syncHandle(f)
+}
+
+// existingDir returns path, or the closest directory above it that exists.
+func existingDir(path string) (string, error) {
+	path = filepath.Clean(path)
+	for {
+		_, err := os.Stat(path)
+		if err == nil {
+			return path, nil
+		}
+		if !errors.Is(err, fs.ErrNotExist) || filepath.Dir(path) == path {
+			return "", fmt.Errorf("failed to examine %s: %w", path, err)
+		}
+		path = filepath.Dir(path)
+	}
+}
+
+// syncDirsUpTo syncs every directory from the parent of dir up to top, so that
+// the names leading to dir are on disk. Directories that were there already are
+// synced too: another session may have only just made them.
+func syncDirsUpTo(top, dir string) error {
+	top, dir = filepath.Clean(top), filepath.Clean(dir)
+	for dir != top && filepath.Dir(dir) != dir {
+		dir = filepath.Dir(dir)
+		if err := syncPath(dir); err != nil {
+			return fmt.Errorf("failed to sync directory %s: %w", dir, err)
+		}
+	}
+	return nil
+}

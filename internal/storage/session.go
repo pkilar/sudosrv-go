@@ -386,14 +386,19 @@ func strftimeExpand(s string, t time.Time) string {
 // privileged command. Conformance: docs/logsrvd-reference/ IOLOG-049.
 //
 // Symlink safety does not depend on O_EXCL: see openFileAt.
-func writeSessionFileAt(root *os.Root, name string, data []byte, perm os.FileMode) (err error) {
+func writeSessionFileAt(root *os.Root, name string, data []byte, perm os.FileMode, durable bool) (err error) {
 	f, err := openSessionFileAt(root, name, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, perm)
 	if err != nil {
 		return err
 	}
 	defer func() { err = errors.Join(err, f.Close()) }()
-	_, err = f.Write(data)
-	return err
+	if _, err = f.Write(data); err != nil {
+		return err
+	}
+	if durable {
+		return syncHandle(f)
+	}
+	return nil
 }
 
 // openSessionFileAt opens a session file through root, restoring the owner
@@ -658,7 +663,7 @@ func NewEventSession(sessionUUID uuid.UUID, acceptMsg *pb.AcceptMessage, cfg *co
 	if err := removeStaleEvents(root); err != nil {
 		return nil, err
 	}
-	if err := writeSessionFileAt(root, fileUUID, []byte(sessionUUID.String()+"\n"), os.FileMode(cfg.EffectiveFileMode())); err != nil {
+	if err := writeSessionFileAt(root, fileUUID, []byte(sessionUUID.String()+"\n"), os.FileMode(cfg.EffectiveFileMode()), cfg.FsyncOnCommit); err != nil {
 		return nil, fmt.Errorf("failed to write event uuid file: %w", err)
 	}
 	if err := event.updateLogJSON(); err != nil {
@@ -779,6 +784,11 @@ func (s *EventSession) updateLogJSON() (err error) {
 	}
 	if err = s.root.Rename(fileLogJSONTmp, fileLogJSON); err != nil {
 		return fmt.Errorf("failed to rename event log.json tempfile into place: %w", err)
+	}
+	if s.config.FsyncOnCommit {
+		if err = syncRootDir(s.root); err != nil {
+			return fmt.Errorf("failed to sync the event session directory: %w", err)
+		}
 	}
 	return nil
 }
@@ -910,35 +920,68 @@ func usesUUIDHierarchy(cfg *config.LocalStorageConfig) bool {
 // next %{seq} or a new %{rand}. Any other templated path may name a directory
 // that already exists, and is re-used as C does (IOLOG-049).
 func makeSessionDir(sessionUUID uuid.UUID, cfg *config.LocalStorageConfig, acceptMsg *pb.AcceptMessage) (string, error) {
+	// Found before anything is created: what is made now has to be synced into
+	// the directory that was there.
+	var logTop string
+	if cfg.FsyncOnCommit {
+		var err error
+		if logTop, err = existingDir(cfg.LogDirectory); err != nil {
+			return "", err
+		}
+	}
+	path, top, err := createNewSessionDir(sessionUUID, cfg, acceptMsg)
+	if err != nil || !cfg.FsyncOnCommit {
+		return path, err
+	}
+	if top == "" {
+		top = logTop
+	}
+	if err := syncDirsUpTo(top, path); err != nil {
+		return "", err
+	}
+	return path, nil
+}
+
+// createNewSessionDir does the work of makeSessionDir. For a directory outside
+// log_directory it also returns, with fsync_on_commit, the closest directory
+// that was there beforehand.
+func createNewSessionDir(sessionUUID uuid.UUID, cfg *config.LocalStorageConfig, acceptMsg *pb.AcceptMessage) (created, top string, _ error) {
 	perm := os.FileMode(cfg.EffectiveDirMode())
 	for range newSessionDirAttempts {
 		path, err := buildSessionPath(sessionUUID, cfg, acceptMsg)
 		if err != nil {
-			return "", fmt.Errorf("failed to build session path: %w", err)
+			return "", "", fmt.Errorf("failed to build session path: %w", err)
 		}
 		base, err := sessionBase(cfg, path)
 		if err != nil {
-			return "", err
+			return "", "", err
+		}
+		if cfg.FsyncOnCommit && base != cfg.LogDirectory {
+			if top, err = existingDir(base); err != nil {
+				return "", "", err
+			}
 		}
 		switch {
 		case usesUUIDHierarchy(cfg):
-			return createUUIDSessionDir(base, path, perm)
+			created, err = createUUIDSessionDir(base, path, perm)
+			return created, top, err
 		case !cfg.UniqueSessionDirs() || isMkdtempPath(path):
-			return createSessionDir(base, path, perm)
+			created, err = createSessionDir(base, path, perm)
+			return created, top, err
 		}
 		if err := mkdirAllUnder(base, filepath.Dir(path), perm); err != nil {
-			return "", err
+			return "", "", err
 		}
 		err = mkdirUnder(base, path, perm)
 		if err == nil {
-			return path, nil
+			return path, top, nil
 		}
 		if !errors.Is(err, fs.ErrExist) {
-			return "", err
+			return "", "", err
 		}
 		slog.Warn("Session directory is taken, drawing another", "path", eventlog.EscapeInvalidUTF8(path))
 	}
-	return "", fmt.Errorf("no unused session directory after %d attempts; check the seq file in %s",
+	return "", "", fmt.Errorf("no unused session directory after %d attempts; check the seq file in %s",
 		newSessionDirAttempts, cfg.LogDirectory)
 }
 
@@ -1582,7 +1625,7 @@ func (s *Session) initialize(acceptMsg *pb.AcceptMessage) (retErr error) {
 	if err := removeStaleCuts(s.root); err != nil {
 		return err
 	}
-	if err := writeSessionFileAt(s.root, fileUUID, []byte(s.sessionUUID.String()+"\n"), os.FileMode(s.config.EffectiveFileMode())); err != nil {
+	if err := writeSessionFileAt(s.root, fileUUID, []byte(s.sessionUUID.String()+"\n"), os.FileMode(s.config.EffectiveFileMode()), s.config.FsyncOnCommit); err != nil {
 		return fmt.Errorf("failed to write uuid file: %w", err)
 	}
 	slog.Debug("Created UUID file", "log_id", s.logID, "path", filepath.Join(s.sessionDir, fileUUID))
@@ -1599,7 +1642,7 @@ func (s *Session) initialize(acceptMsg *pb.AcceptMessage) (retErr error) {
 		sanitizeLogSummaryField(infoMap["submitcwd"], false),
 		s.logSummaryCommand(infoMap["command"]),
 	)
-	if err := writeSessionFileAt(s.root, fileLog, []byte(summaryLine), os.FileMode(s.config.EffectiveFileMode())); err != nil {
+	if err := writeSessionFileAt(s.root, fileLog, []byte(summaryLine), os.FileMode(s.config.EffectiveFileMode()), s.config.FsyncOnCommit); err != nil {
 		return fmt.Errorf("failed to create 'log' summary file: %w", err)
 	}
 	slog.Debug("Created log summary file", "log_id", s.logID, "path", filepath.Join(s.sessionDir, fileLog))
@@ -1706,6 +1749,11 @@ func (s *Session) updateLogJSON() (err error) {
 	if err = s.root.Rename(fileLogJSONTmp, fileLogJSON); err != nil {
 		return fmt.Errorf("failed to rename log.json tempfile into place: %w", err)
 	}
+	if s.config.FsyncOnCommit {
+		if err = syncRootDir(s.root); err != nil {
+			return fmt.Errorf("failed to sync the session directory: %w", err)
+		}
+	}
 
 	slog.Debug("Updated log.json", "log_id", s.logID)
 	return nil
@@ -1789,11 +1837,44 @@ func (s *Session) writeIoEntry(streamName string, delay *pb.TimeSpec, data []byt
 	// Only send commit points at commitPointInterval, matching C sudo_logsrvd's ACK_FREQUENCY.
 	// The first I/O event always sends one (zero-value lastCommitTime guarantees this).
 	if time.Since(s.lastCommitTime) >= commitPointInterval {
+		if s.config.FsyncOnCommit {
+			if err := s.syncBeforeCommit(); err != nil {
+				return nil, err
+			}
+		}
 		s.lastCommitTime = time.Now()
 		return s.commitPointMsg(), nil
 	}
 
 	return nil, nil
+}
+
+// syncBeforeCommit makes everything a commit point is about to cover durable:
+// the streams, then the timing file that refers to them, then the names of
+// those made since the last time.
+func (s *Session) syncBeforeCommit() error {
+	if err := s.syncRecording(); err != nil {
+		return err
+	}
+	if err := syncRootDir(s.root); err != nil {
+		return fmt.Errorf("failed to sync the session directory: %w", err)
+	}
+	return nil
+}
+
+// syncRecording syncs the open stream files and the timing file.
+func (s *Session) syncRecording() error {
+	for name, f := range s.files {
+		if err := syncHandle(f); err != nil {
+			return fmt.Errorf("failed to sync stream file %s: %w", name, err)
+		}
+	}
+	if s.timingFile != nil {
+		if err := syncHandle(s.timingFile); err != nil {
+			return fmt.Errorf("failed to sync timing file: %w", err)
+		}
+	}
+	return nil
 }
 
 // commitPointMsg builds a ServerMessage carrying the session's cumulative
@@ -2450,6 +2531,19 @@ func NewRestartSession(ctx context.Context, restartMsg *pb.RestartMessage, cfg *
 		session.passwordFilter = filter
 	}
 
+	// An earlier run, perhaps without fsync_on_commit, made these. The streams
+	// and timing are synced before the first commit point.
+	if cfg.FsyncOnCommit {
+		for _, name := range []string{fileUUID, fileLog} {
+			if err := syncFileAt(root, name); err != nil && !errors.Is(err, fs.ErrNotExist) {
+				return nil, fmt.Errorf("cannot restart %s: failed to sync %s: %w", restartMsg.GetLogId(), name, err)
+			}
+		}
+		if err := syncDirsUpTo(cfg.LogDirectory, sessionDir); err != nil {
+			return nil, fmt.Errorf("cannot restart %s: %w", restartMsg.GetLogId(), err)
+		}
+	}
+
 	// Last, so that only a restart which is otherwise going ahead is recorded,
 	// and refused if it cannot be.
 	record := map[string]any{
@@ -2555,6 +2649,14 @@ func (s *Session) closeFiles() error {
 		slog.Debug("Closing gzip writer", "log_id", s.logID, "stream", name)
 		if err := gzWriter.Close(); err != nil {
 			errs = append(errs, fmt.Errorf("failed to close gzip writer for %s: %w", name, err))
+		}
+	}
+
+	// The final commit point covers the trailers just written. The directory
+	// is synced when the exit is recorded in log.json.
+	if s.config.FsyncOnCommit {
+		if err := s.syncRecording(); err != nil {
+			errs = append(errs, err)
 		}
 	}
 

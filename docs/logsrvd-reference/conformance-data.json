@@ -1061,8 +1061,8 @@
    "id": "IOLOG-038",
    "status": "MATCH",
    "severity": "none",
-   "go_source": "internal/storage/session.go:1189-1204,1215",
-   "notes": ""
+   "go_source": "internal/storage/session.go (writeIoEntry, syncBeforeCommit, closeFiles)",
+   "notes": "Matches by default: a commit point means the data was handed to the operating system. Opt-in deviation: local_storage.fsync_on_commit (default false) syncs timing, every open stream file, the session's other files and their directory entries before any commit point, and withholds it when a sync fails."
   },
   {
    "id": "IOLOG-039",

@@ -206,7 +206,7 @@ later change in this series closes the rest, or the row says what remains.
 | STOR-10 | T | A template without `%{seq}`/`%{rand}`/`XXXXXX` lets one client overwrite another's completed session (re-used directories are truncated per file, `IOLOG-049`) | A2 | Low | Fixed | `storage/session.go:892-951, 380-448` |
 | STOR-11 | T | A session directory that is itself a symlink is followed out of the log root (`MkdirAll` and `os.OpenRoot` resolve the leaf); `os.Root` follows symlinks that stay inside the session directory; the `seq` file is opened by path and follows symlinks; `flock` does not exclude C's `lockf` | A4 with write access to the log tree | Low | Partly fixed | `storage/session.go:157, 1019-1033` |
 | STOR-12 | T | Restart checks the current `compress` setting, not the files; numbers above 2^53 change when `log.json` is reloaded; a `log.json` containing `null` panics; `timing` is finalised 0440 regardless of `iolog_mode` | A7, tamper | Low | Fixed | `storage/session.go:1002, 1903, 2017, 2065` |
-| STOR-13 | R | No fsync of stream or timing data before a `commit_point`: a host crash can lose acknowledged data | A8 | Low | Accepted (C parity, `IOLOG-038`) | `storage/session.go` (`writeIoEntry`) |
+| STOR-13 | R | No fsync of stream or timing data before a `commit_point`: a host crash can lose acknowledged data | A8 | Low | Fixed | `storage/session.go` (`writeIoEntry`) |
 
 ### Relay (RLY)
 

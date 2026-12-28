@@ -135,7 +135,7 @@ func syncRootDir(root *os.Root) (retErr error) {
 		return err
 	}
 	defer func() { retErr = errors.Join(retErr, dir.Close()) }()
-	return dir.Sync()
+	return syncHandle(dir)
 }
 
 // open opens the sidecar for appending, creating it if it is not there.

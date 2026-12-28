@@ -123,6 +123,7 @@ local_storage:
   # Anything else, or a value above 0777, is refused. So is a mode that lets the
   # group write (sudo_logsrvd would accept it).
   # compress: false
+  # fsync_on_commit: false       # see "What a commit point guarantees"
   # password_filter: true
   # passprompt_regex:            # REPLACES the built-in prompt set when present
   #   - "[Pp]assword[: ]*"
@@ -872,6 +873,22 @@ replays the session. Search these files with a JSON tool, not for the raw text.
 A session recorded before
 this is rewritten only if it is restarted.
 
+### What a commit point guarantees
+
+A `commit_point` tells sudo that the recording up to that time is stored. By
+default, in local mode, that means it has been handed to the operating system,
+which is what `sudo_logsrvd` means by it: a crash of the daemon loses nothing
+acknowledged, a crash or power failure of the host can. A relay always syncs its
+journal before it acknowledges.
+
+With `local_storage.fsync_on_commit: true` the server syncs `timing` and every
+stream file before it sends a commit point, along with the session's other files
+and the directory entries that lead to them. If a sync fails, the message fails
+and nothing is acknowledged. The cost is several disk syncs when a session
+starts, one for each open file every 10 seconds of activity and when it ends,
+and more time for each of those commit points. It depends on the storage
+honouring `fsync`.
+
 ### Storage Failures
 
 Nothing is acknowledged unless it was stored. If a write, flush, sync, close or
@@ -888,6 +905,11 @@ is on disk, so it counts as complete and a restart is refused, although
 `timing` is still writable. The event log says so (see
 [Commands the server does not record](#commands-the-server-does-not-record)
 for the alerts).
+
+With `fsync_on_commit`, the last directory sync comes after the exit has been
+written to `log.json`. If only that fails, the client gets an error and no final
+commit point, `timing` stays writable, and a restart is refused because
+`log.json` records the exit.
 
 ### One Writer per Session, and Restarts
 

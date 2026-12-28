@@ -330,8 +330,13 @@ type LocalStorageConfig struct {
 	DirPermissions  uint32 `yaml:"-"` // deprecated; overrides the derived directory mode
 	FilePermissions uint32 `yaml:"-"` // deprecated; overrides the derived file mode
 	modeKeys        `yaml:",inline"`
-	Compress        bool `yaml:"compress"`        // Enable gzip compression for I/O log files
-	PasswordFilter  bool `yaml:"password_filter"` // Enable regex-based password filtering
+	Compress        bool `yaml:"compress"` // Enable gzip compression for I/O log files
+	// FsyncOnCommit syncs a session's files and directories to disk before any
+	// commit_point is sent, so that a host crash loses nothing acknowledged.
+	// Off, a commit_point means the data is with the operating system, as in
+	// sudo_logsrvd. Conformance: docs/logsrvd-reference/ IOLOG-038.
+	FsyncOnCommit  bool `yaml:"fsync_on_commit"`
+	PasswordFilter bool `yaml:"password_filter"` // Enable regex-based password filtering
 	// PassPromptRegex replaces the built-in password-prompt pattern set when
 	// non-empty -- it does not add to it, matching C, where the first
 	// passprompt_regex line discards the default and later lines append
@@ -994,6 +999,11 @@ local_storage:
   # Enable gzip compression for I/O log data files (stdin/stdout/stderr/ttyin/ttyout)
   # Disabled by default for compatibility with older tools
   compress: false
+
+  # Sync a session's files to disk before every commit point, so that a crash of
+  # this host loses nothing the client was told is stored. Costs disk syncs on
+  # every session; sudo_logsrvd has no such setting.
+  fsync_on_commit: false
 
   # Enable password filtering to prevent passwords from being logged in cleartext
   # Uses regex pattern matching to detect password prompts and mask input
