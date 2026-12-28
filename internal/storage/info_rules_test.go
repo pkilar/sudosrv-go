@@ -81,7 +81,6 @@ func TestAcceptedInfoStaysReadableBySudoreplay(t *testing.T) {
 		"largest lines":        numInfoMsg("lines", math.MaxInt32),
 		"largest columns":      numInfoMsg("columns", math.MaxInt32),
 		"largest runuid":       numInfoMsg("runuid", math.MaxUint32-1),
-		"empty runargv":        {Key: "runargv", Value: &pb.InfoMessage_Strlistval{Strlistval: &pb.InfoMessage_StringList{}}},
 		"empty runenv":         {Key: "runenv", Value: &pb.InfoMessage_Strlistval{Strlistval: &pb.InfoMessage_StringList{}}},
 		"odd key":              strInfoMsg(strings.ReplaceAll(odd, "\x00", ""), "v"),
 		"odd value":            strInfoMsg("logsh_session", odd),

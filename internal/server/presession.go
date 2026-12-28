@@ -4,10 +4,13 @@ package server
 
 import (
 	"crypto/tls"
+	"errors"
+	"io"
 	"log/slog"
 	"net"
 	pb "sudosrv/pkg/sudosrv_proto"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -41,14 +44,17 @@ func (l preSessionListener) Accept() (net.Conn, error) {
 
 // preSessionConn enforces the bound on one connection. It learns that the peer
 // has met it from the protocol processor reading the connection, which calls
-// ObserveClientMessage.
+// ObserveClientMessage. It also remembers that the peer's stream has ended,
+// which the handler above TLS cannot tell from a close_notify.
 //
 // On expiry it sets a read deadline in the past and refuses to move it. That
 // fails the read in progress and all later ones, including when the handler
 // sets an idle_timeout deadline of its own, and leaves the write side usable so
-// that the handler closes the connection as it normally does.
+// that the handler can still write to the connection before it closes it.
 type preSessionConn struct {
 	net.Conn
+
+	ended atomic.Bool // the peer has ended its TCP stream
 
 	mu      sync.Mutex
 	timer   *time.Timer // nil unless armed
@@ -58,6 +64,18 @@ type preSessionConn struct {
 	// is what comes back into force if the bound is lifted after expiring.
 	readDeadline time.Time
 }
+
+// Read notes the end of the peer's stream.
+func (c *preSessionConn) Read(p []byte) (int, error) {
+	n, err := c.Conn.Read(p)
+	if errors.Is(err, io.EOF) {
+		c.ended.Store(true)
+	}
+	return n, err
+}
+
+// StreamEnded reports whether the peer has ended its TCP stream.
+func (c *preSessionConn) StreamEnded() bool { return c.ended.Load() }
 
 // preSessionConnOf finds the preSessionConn of an accepted connection, or nil.
 func preSessionConnOf(conn net.Conn) *preSessionConn {

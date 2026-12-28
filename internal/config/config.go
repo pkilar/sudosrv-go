@@ -13,6 +13,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 	"time"
 
@@ -51,7 +52,9 @@ func TLSVersion(s string) (uint16, error) {
 }
 
 // CipherSuites resolves configured TLS 1.2 suite names to crypto/tls IDs. An
-// empty list returns nil, which leaves Go's default selection in force.
+// empty list returns every suite this server allows. It never returns nil for a
+// nil error: a tls.Config without a list gets Go's default selection, which
+// includes CBC suites.
 //
 // Unlike C, an unrecognized name is an ERROR rather than a warning-plus-
 // fallback. C warns and silently reverts to its default list when OpenSSL
@@ -60,21 +63,33 @@ func TLSVersion(s string) (uint16, error) {
 // config file and the change record both claim otherwise. Failing the load
 // makes the typo visible at the moment it is introduced.
 //
-// Insecure suites are not offered: only the forward-secret AEAD suites Go
-// reports in tls.CipherSuites() are selectable. tls.InsecureCipherSuites()
-// (CBC, RC4, 3DES, and the non-ECDHE RSA key exchanges) is deliberately not
-// consulted, so no configuration can talk this server down to them.
+// Only forward-secret AEAD suites are selectable. The CBC suites that
+// tls.CipherSuites() still reports are refused by name, and
+// tls.InsecureCipherSuites() (RC4, 3DES, the non-ECDHE RSA key exchanges) is
+// not consulted, so no configuration can talk this server down to any of them.
 func CipherSuites(names []string) ([]uint16, error) {
-	if len(names) == 0 {
-		return nil, nil
-	}
 	byName := make(map[string]uint16, len(tls.CipherSuites()))
+	var allowed []uint16
 	for _, cs := range tls.CipherSuites() {
+		if isCBCSuite(cs.Name) {
+			continue
+		}
 		byName[cs.Name] = cs.ID
+		if slices.Contains(cs.SupportedVersions, tls.VersionTLS12) {
+			allowed = append(allowed, cs.ID)
+		}
+	}
+	if len(names) == 0 {
+		return allowed, nil
 	}
 	suites := make([]uint16, 0, len(names))
 	for _, n := range names {
-		id, ok := byName[strings.ToUpper(strings.TrimSpace(n))]
+		name := strings.ToUpper(strings.TrimSpace(n))
+		id, ok := byName[name]
+		if !ok && isCBCSuite(name) {
+			return nil, fmt.Errorf("TLS 1.2 cipher suite %q uses CBC mode, which is no longer accepted: "+
+				"remove it and keep only GCM or CHACHA20_POLY1305 suites, or remove the setting", n)
+		}
 		if !ok {
 			return nil, fmt.Errorf("unknown or insecure TLS 1.2 cipher suite %q; "+
 				"use an IANA name from crypto/tls (for example TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256)", n)
@@ -84,10 +99,9 @@ func CipherSuites(names []string) ([]uint16, error) {
 	return suites, nil
 }
 
-// TLSCiphersKey renders the configured suite list as a single comparable
-// string, so reload can detect a change with ==.
-func (c *ServerConfig) TLSCiphersKey() string {
-	return strings.Join(c.TLSCiphersV12, ",")
+// isCBCSuite reports whether an IANA suite name is a CBC-mode suite.
+func isCBCSuite(name string) bool {
+	return strings.Contains(name, "_CBC_")
 }
 
 // Config holds the application's configuration.
@@ -148,11 +162,18 @@ type ServerConfig struct {
 	TLSKeyFile       string `yaml:"tls_key_file"`
 	TLSMinVersion    string `yaml:"tls_min_version"` // "1.2" or "1.3" (default "1.3") for the protocol TLS listener
 	// TLSCheckPeer requires every TLS client to present a certificate that
-	// verifies against TLSCACertFile (or the system trust store). Default false,
+	// verifies against TLSCACertFile, or against the system trust store when
+	// TLSCheckPeerSystemRoots says that is intended. Default false,
 	// matching C's tls_checkpeer (logsrvd/logsrvd_conf.c:1688) -- turning it on
 	// by default would reject every existing client at the handshake.
 	// Conformance: docs/logsrvd-reference/ TLS-015, CONF-035.
 	TLSCheckPeer bool `yaml:"tls_check_peer"`
+	// TLSCheckPeerSystemRoots lets TLSCheckPeer run without TLSCACertFile: a
+	// client certificate issued by any CA in the system trust store is then
+	// accepted, which includes any publicly issued one. Without it that
+	// combination is a configuration error. C uses the system store silently.
+	// It has no effect when TLSCACertFile is set. Default false.
+	TLSCheckPeerSystemRoots bool `yaml:"tls_check_peer_system_roots"`
 	// TLSCheckSubmitHost refuses an accept whose submithost is not a DNS name
 	// or IP address of the client's verified certificate. It needs
 	// TLSCheckPeer. C has no equivalent. Default false: sudo sends the short
@@ -162,14 +183,15 @@ type ServerConfig struct {
 	// TLSCACertFile is the CA bundle used to verify client certificates when
 	// TLSCheckPeer is set, and the pool the relay uses to verify an upstream.
 	// Empty means the system trust store, matching C's fallback to
-	// SSL_CTX_set_default_verify_paths (logsrvd/tls_init.c:294-319).
+	// SSL_CTX_set_default_verify_paths (logsrvd/tls_init.c:294-319); for
+	// client certificates that also needs TLSCheckPeerSystemRoots.
 	// Conformance: docs/logsrvd-reference/ TLS-007, CONF-031.
 	TLSCACertFile string `yaml:"tls_cacert_file"`
 	// TLSCiphersV12 selects the TLS 1.2 cipher suites, by IANA name
-	// (TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256, ...). Empty means Go's default
-	// selection, which is already restricted to forward-secret AEAD suites and
-	// is ordered by the runtime using per-platform AES-NI detection -- a better
-	// default than a hand-written list, so prefer leaving this unset.
+	// (TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256, ...). Empty means every
+	// forward-secret AEAD suite Go has; CBC suites are refused. The runtime
+	// orders them using per-platform AES-NI detection -- a better default than a
+	// hand-written list, so prefer leaving this unset.
 	//
 	// It is deliberately NOT an OpenSSL cipher string: C takes "HIGH:!aNULL"
 	// and hands it to SSL_CTX_set_cipher_list (logsrvd/tls_init.c:117-181),
@@ -190,6 +212,10 @@ type ServerConfig struct {
 	// IdleTimeout, which is a different knob with the opposite default. 0
 	// disables it, matching C's "A value of 0 will disable the timeout";
 	// Validate refuses a negative value.
+	//
+	// It also bounds the time a new peer has to start a session: a connection
+	// that has sent no Accept, Reject or Restart this long after being
+	// accepted is closed, and 0 removes that bound too. C has no such limit.
 	ServerTimeout             time.Duration `yaml:"server_timeout"`
 	MaxConnections            int           `yaml:"max_connections"`              // 0 disables the cap
 	ServerOperationalLogLevel string        `yaml:"server_operational_log_level"` // e.g., "debug", "info", "warn", "error"
@@ -213,8 +239,9 @@ type RelayConfig struct {
 	// upstream that C would have accepted is refused on every dial here. Go uses
 	// the system root store, so a private CA is handled by installing it there or
 	// by setting SSL_CERT_FILE — there is no relay CA-bundle key. Setting this to
-	// true reproduces C's posture and is warned about loudly at startup
-	// (cmd/sudosrv/main.go). Conformance: docs/logsrvd-reference/ TLS-027.
+	// true reproduces C's posture and is warned about loudly at startup and on
+	// reload (internal/relay/settings.go). Conformance:
+	// docs/logsrvd-reference/ TLS-027.
 	TLSSkipVerify bool   `yaml:"tls_skip_verify"`
 	TLSMinVersion string `yaml:"tls_min_version"` // "1.2" or "1.3" (default "1.3") for the upstream dial
 	// Relay TLS material. Each of these falls back to the [server] value when
@@ -260,21 +287,27 @@ type RelayConfig struct {
 // Authentication is required when the API is enabled: AuthTokenFile (preferred)
 // points at a file whose contents are the bearer token; AuthToken (discouraged
 // in production) provides the token inline. If both are set, AuthTokenFile
-// wins. Whitespace surrounding a file's contents is trimmed at load time.
+// wins. Whitespace surrounding a file's contents is trimmed at load time. See
+// LoadAPIToken for what a token and its file must satisfy.
 //
-// TLS is optional. When TLSCertFile and TLSKeyFile are set, the API listener
-// terminates TLS using those credentials; otherwise it serves plaintext HTTP
-// (intended for localhost-only deployments).
+// When TLSCertFile and TLSKeyFile are set, the API listener terminates TLS
+// using those credentials; otherwise it serves plaintext HTTP, which is refused
+// off loopback unless AllowPlaintextNonLoopback is set.
 type APIConfig struct {
 	ListenAddress string `yaml:"listen_address"`  // empty disables the API
 	AuthToken     string `yaml:"auth_token"`      // inline (discouraged)
 	AuthTokenFile string `yaml:"auth_token_file"` // path to file containing the token (preferred)
 	TLSCertFile   string `yaml:"tls_cert_file"`
 	TLSKeyFile    string `yaml:"tls_key_file"`
+	// AllowPlaintextNonLoopback accepts plaintext HTTP on an address other
+	// hosts can reach, where the bearer token can be read off the network.
+	// Default false.
+	AllowPlaintextNonLoopback bool `yaml:"allow_plaintext_non_loopback"`
 	// ExposeSensitiveFields adds to session responses what they leave out by
-	// default: the server's paths (session_dir, cache_file) and the
-	// environment variables in info. Every token holder sees them, for every
-	// host. The log_id is not among them.
+	// default: the UUID the session is stored under (storage_uuid), the
+	// server's paths (session_dir, cache_file) and the environment variables
+	// in info. Every token holder sees them, for every host. The log_id is not
+	// among them.
 	ExposeSensitiveFields bool `yaml:"expose_sensitive_fields"`
 }
 
@@ -299,8 +332,13 @@ type LocalStorageConfig struct {
 	DirPermissions  uint32 `yaml:"-"` // deprecated; overrides the derived directory mode
 	FilePermissions uint32 `yaml:"-"` // deprecated; overrides the derived file mode
 	modeKeys        `yaml:",inline"`
-	Compress        bool `yaml:"compress"`        // Enable gzip compression for I/O log files
-	PasswordFilter  bool `yaml:"password_filter"` // Enable regex-based password filtering
+	Compress        bool `yaml:"compress"` // Enable gzip compression for I/O log files
+	// FsyncOnCommit syncs a session's files and directories to disk before any
+	// commit_point is sent, so that a host crash loses nothing acknowledged.
+	// Off, a commit_point means the data is with the operating system, as in
+	// sudo_logsrvd. Conformance: docs/logsrvd-reference/ IOLOG-038.
+	FsyncOnCommit  bool `yaml:"fsync_on_commit"`
+	PasswordFilter bool `yaml:"password_filter"` // Enable regex-based password filtering
 	// PassPromptRegex replaces the built-in password-prompt pattern set when
 	// non-empty -- it does not add to it, matching C, where the first
 	// passprompt_regex line discards the default and later lines append
@@ -685,6 +723,15 @@ func Validate(cfg *Config) error {
 		return fmt.Errorf("server.tls_check_submithost requires tls_check_peer: " +
 			"without a verified client certificate every command would be refused")
 	}
+	// With no bundle the system trust store decides, and every certificate a
+	// public CA has issued to anyone verifies against it. C accepts that
+	// silently; here it has to be asked for.
+	// Conformance: docs/logsrvd-reference/ TLS-007, CONF-031.
+	if cfg.Server.TLSCheckPeer && cfg.Server.TLSCACertFile == "" && !cfg.Server.TLSCheckPeerSystemRoots {
+		return fmt.Errorf("server.tls_check_peer is set but server.tls_cacert_file is not, so any publicly " +
+			"issued certificate would be accepted: name the CA bundle that issues your client certificates, " +
+			"or set server.tls_check_peer_system_roots: true if the system trust store is really intended")
+	}
 	// The plaintext listener asks for no certificate at all, so next to
 	// tls_check_peer it is a way round it. From the network that is refused; on
 	// loopback it is how a local client without a certificate connects, and it
@@ -775,27 +822,34 @@ func Validate(cfg *Config) error {
 		if (cfg.API.TLSCertFile == "") != (cfg.API.TLSKeyFile == "") {
 			return fmt.Errorf("api.tls_cert_file and api.tls_key_file must both be set or both empty")
 		}
-		if err := validateAuthTokenFile(cfg.API.AuthTokenFile); err != nil {
+		if _, err := LoadAPIToken(cfg.API); err != nil {
 			return err
 		}
-		// Plaintext HTTP is acceptable only for loopback deployments: every
-		// request carries the static bearer token, so serving it on a routable
-		// interface without TLS exposes the credential to the network. Warn
-		// rather than refuse so existing trusted-network deployments keep
-		// working, but make the exposure unmissable in the startup log.
-		if cfg.API.TLSCertFile == "" && !isLoopbackListenAddress(cfg.API.ListenAddress) {
-			slog.Warn("INSECURE: api.listen_address is not loopback and api TLS is not configured — "+
-				"the bearer token will traverse the network in cleartext. "+
-				"Configure api.tls_cert_file/api.tls_key_file or bind to 127.0.0.1.",
-				"listen_address", cfg.API.ListenAddress)
-		}
 	}
-	for _, check := range []func(*Config) error{validateListenAddresses, validatePaths, validateDurations} {
+	for _, check := range []func(*Config) error{validateListenAddresses, validateAPIExposure, validatePaths, validateDurations} {
 		if err := check(cfg); err != nil {
 			return err
 		}
 	}
 	warnExposure(cfg)
+	return nil
+}
+
+// validateAPIExposure refuses a management API whose bearer token, sent with
+// every request, would cross a network in cleartext.
+func validateAPIExposure(cfg *Config) error {
+	if cfg.API.ListenAddress == "" || cfg.API.TLSCertFile != "" || isLoopbackListenAddress(cfg.API.ListenAddress) {
+		return nil
+	}
+	if !cfg.API.AllowPlaintextNonLoopback {
+		return fmt.Errorf("api.listen_address %q is not on loopback and API TLS is not configured, so "+
+			"the bearer token would cross the network in cleartext: set api.tls_cert_file and "+
+			"api.tls_key_file, bind to 127.0.0.1, or set api.allow_plaintext_non_loopback: true",
+			cfg.API.ListenAddress)
+	}
+	slog.Warn("INSECURE: the management API serves plaintext HTTP beyond loopback; "+
+		"the bearer token crosses the network in cleartext",
+		"listen_address", cfg.API.ListenAddress)
 	return nil
 }
 
@@ -813,31 +867,6 @@ func isLoopbackListenAddress(addr string) bool {
 	}
 	ip := net.ParseIP(host)
 	return ip != nil && ip.IsLoopback()
-}
-
-// validateAuthTokenFile enforces the security preconditions documented for the
-// preferred AuthTokenFile credential path: absolute path, file exists, and the
-// mode forbids group/other access. A world-readable token file accepted as
-// "preferred" would be a silent regression.
-func validateAuthTokenFile(path string) error {
-	if path == "" {
-		return nil
-	}
-	if !filepath.IsAbs(path) {
-		return fmt.Errorf("api.auth_token_file must be an absolute path, got %q", path)
-	}
-	info, err := os.Stat(path)
-	if err != nil {
-		return fmt.Errorf("api.auth_token_file: %w", err)
-	}
-	if !info.Mode().IsRegular() {
-		return fmt.Errorf("api.auth_token_file %s is not a regular file", path)
-	}
-	if info.Mode().Perm()&0o077 != 0 {
-		return fmt.Errorf("api.auth_token_file %s has mode 0%o; require 0600 or 0400 (no group/other access)",
-			path, info.Mode().Perm())
-	}
-	return nil
 }
 
 // ValidatePermissions rejects permission combinations that would expose sudo
@@ -972,6 +1001,11 @@ local_storage:
   # Enable gzip compression for I/O log data files (stdin/stdout/stderr/ttyin/ttyout)
   # Disabled by default for compatibility with older tools
   compress: false
+
+  # Sync a session's files to disk before every commit point, so that a crash of
+  # this host loses nothing the client was told is stored. Costs disk syncs on
+  # every session; sudo_logsrvd has no such setting.
+  fsync_on_commit: false
 
   # Enable password filtering to prevent passwords from being logged in cleartext
   # Uses regex pattern matching to detect password prompts and mask input

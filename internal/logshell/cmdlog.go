@@ -63,6 +63,30 @@ type CommandLog struct {
 	prefix string
 }
 
+// The values of command_log_setid. See Config.CommandLogSetID.
+const (
+	SetIDRelease = "release"
+	SetIDDeny    = "deny"
+)
+
+// SetIDNotice says which of the two is in force, for -validate, and is empty
+// without a command log.
+func (c *Config) SetIDNotice() string {
+	switch {
+	case !c.CommandLog.Enabled:
+		return ""
+	case c.CommandLogSetID != SetIDDeny:
+		return "command_log_setid is \"release\": set-id programs such as sudo and su keep their privilege, " +
+			"and what they run is not in the command log"
+	case !c.CommandLog.Required:
+		return "command_log_setid is \"deny\": set-id programs such as sudo and su run without privilege and " +
+			"fail for recorded users. command_log.required is false, so a session in which tracing cannot " +
+			"start has no command log and working set-id programs"
+	}
+	return "command_log_setid is \"deny\": set-id programs such as sudo and su run without privilege and " +
+		"fail for recorded users, so that the command log is never let go"
+}
+
 // CommandLogConfig is the command_log section.
 type CommandLogConfig struct {
 	// Enabled turns on exec tracing. Off by default: it is implemented with
@@ -118,7 +142,7 @@ func reportingWrites(w io.Writer, user io.Writer) func(string) {
 			once.Do(func() {
 				message := "command log write failed, commands may be missing from it: " + err.Error()
 				recordingAlert(message)
-				tellUser(user, "\r\nlogsh: "+message+"\r\n")
+				tellUser(user, "\r\nlogsh: "+Printable(message)+"\r\n")
 			})
 		}
 	}
@@ -155,7 +179,7 @@ func (c *CommandLog) Bind(meta SessionMeta, logID string) {
 	c.Start(logID, meta.Command)
 }
 
-func dialCommandSyslog(cfg CommandLogConfig) (*syslog.Writer, int, error) {
+func dialCommandSyslog(cfg CommandLogConfig) (io.WriteCloser, int, error) {
 	facility, err := eventlog.ParseFacility(cfg.SyslogFacility)
 	if err != nil {
 		return nil, 0, fmt.Errorf("command_log.syslog_facility: %w", err)
@@ -164,7 +188,7 @@ func dialCommandSyslog(cfg CommandLogConfig) (*syslog.Writer, int, error) {
 	if err != nil {
 		return nil, 0, fmt.Errorf("command_log.syslog_priority: %w", err)
 	}
-	w, err := syslog.New(facility|syslog.Priority(pri), CommandLogSyslogTag)
+	w, err := SystemLog(facility|syslog.Priority(pri), CommandLogSyslogTag)
 	if err != nil {
 		return nil, 0, fmt.Errorf("connect to syslog: %w", err)
 	}
@@ -194,23 +218,9 @@ func field(b *strings.Builder, key, val string) {
 var separatorEscaper = strings.NewReplacer("#", "#043", ";", "#073")
 
 // escapeValue writes val so that it can neither end its field, nor start a new
-// line, nor drive a terminal: "#ooo" for "#", ";", control characters and bytes
-// that are not UTF-8.
+// line, nor drive a terminal: Printable, with "#" and ";" written the same way.
 func escapeValue(val string) string {
-	val = eventlog.EscapeControl(separatorEscaper.Replace(val))
-	var b strings.Builder
-	for _, r := range val {
-		// The C1 controls and the Unicode line separators, which EscapeControl
-		// leaves alone, byte by byte.
-		if (r >= 0x80 && r <= 0x9f) || r == 0x2028 || r == 0x2029 {
-			for _, c := range []byte(string(r)) {
-				fmt.Fprintf(&b, "#%03o", c)
-			}
-			continue
-		}
-		b.WriteRune(r)
-	}
-	return b.String()
+	return Printable(separatorEscaper.Replace(val))
 }
 
 // shortTTY trims the /dev/ prefix the way sudo's logs do.
@@ -223,24 +233,43 @@ func (c *CommandLog) Exec(e ExecEvent) {
 	}
 	var b strings.Builder
 	b.WriteString(c.head())
+	if e.Summary != "" {
+		field(&b, "EVENT", "summary")
+		field(&b, "MSG", e.Summary)
+		c.write(b.String())
+		return
+	}
 	field(&b, "PID", strconv.Itoa(e.PID))
 	// EXE is the resolved binary and CMD is what argv actually said. They differ
 	// whenever something is invoked through a symlink or a busybox-style
 	// multi-call name -- which is precisely the case worth being able to see.
-	if e.Exe != "" && (len(e.Argv) == 0 || e.Exe != e.Argv[0]) {
+	//
+	// Not on a record that only says the process is not followed: EXE would
+	// read as the program having run, and FOLLOW names the file.
+	seen := e.Unfollowed == "" || e.Instead != "" || e.Unprivileged != ""
+	if seen && e.Exe != "" && (len(e.Argv) == 0 || e.Exe != e.Argv[0]) {
 		field(&b, "EXE", e.Exe)
 	}
 	if e.Unfollowed != "" {
-		field(&b, "FOLLOW", "no, "+e.Unfollowed+": run without the tracer, what it does is not logged")
+		field(&b, "FOLLOW", e.Unfollowed)
 	}
 	if e.Failed != "" {
 		field(&b, "EXEC", "failed, "+e.Failed+": it did not run, and tracing resumed")
+	}
+	if e.Instead != "" {
+		field(&b, "EXEC", "seen after letting go for the "+e.Instead+": this runs without its privilege, and whether that program ran before is not recorded")
+	}
+	if e.Unsure != "" {
+		field(&b, "UNSURE", e.Unsure)
+	}
+	if e.Missed != "" {
+		field(&b, "MISSED", e.Missed)
 	}
 	if e.Cut != "" {
 		field(&b, "CUT", e.Cut)
 	}
 	if e.Unprivileged != "" {
-		field(&b, "PRIVILEGE", "lost, "+e.Unprivileged+" program: executed while traced")
+		field(&b, "PRIVILEGE", "lost, "+e.Unprivileged)
 	}
 	field(&b, "CMD", strings.Join(e.Argv, " "))
 	c.write(b.String())

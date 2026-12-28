@@ -4,6 +4,7 @@ package logshell
 import (
 	"errors"
 	"fmt"
+	"io"
 	"log/syslog"
 	"maps"
 	"slices"
@@ -262,8 +263,8 @@ func (r expiryReport) logFailures() {
 // /dev/null in the detached supervisor -- and a client that has stopped reading
 // would block that write, and the teardown with it.
 func expiryAuditf(p syslog.Priority, format string, args ...any) {
-	if w, err := syslog.New(p|syslog.LOG_AUTHPRIV, SyslogTag); err == nil {
-		_, _ = fmt.Fprintf(w, format, args...)
+	if w, err := SystemLog(p|syslog.LOG_AUTHPRIV, SyslogTag); err == nil {
+		_, _ = io.WriteString(w, Printable(fmt.Sprintf(format, args...)))
 		_ = w.Close()
 	}
 }

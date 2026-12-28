@@ -25,6 +25,11 @@ const MaxMessageSize = 2 * 1024 * 1024
 type Processor interface {
 	ReadClientMessage() (*pb.ClientMessage, error)
 	ReadClientMessageContext(context.Context) (*pb.ClientMessage, error)
+	// AwaitMessage blocks until the first byte of the next message has been
+	// read, which the next read starts with. A failure loses nothing, so after
+	// a read deadline has passed it can be called again, which a read of a
+	// whole message cannot.
+	AwaitMessage() error
 	WriteServerMessage(*pb.ServerMessage) error
 	WriteServerMessageContext(context.Context, *pb.ServerMessage) error
 	ReadServerMessage() (*pb.ServerMessage, error)
@@ -60,6 +65,9 @@ type processor struct {
 	writeMux sync.Mutex
 	closer   io.Closer             // Optional closer for the underlying connection
 	observer ClientMessageObserver // Optional, found on the reader
+	// first is the first byte of the next message, held while awaited is set.
+	first   [1]byte
+	awaited bool
 }
 
 type readDeadlineSetter interface {
@@ -229,11 +237,31 @@ func readPayload(reader io.Reader, n int) ([]byte, error) {
 	}
 }
 
+// AwaitMessage implements Processor.
+func (p *processor) AwaitMessage() error {
+	if p.awaited {
+		return nil
+	}
+	if _, err := io.ReadFull(p.reader, p.first[:]); err != nil {
+		return fmt.Errorf("failed to read message length: %w", err)
+	}
+	p.awaited = true
+	return nil
+}
+
 // readMessage is a generic helper to read a length-prefixed message.
 func (p *processor) readMessage(ctx context.Context, reader io.Reader) ([]byte, error) {
 	lenBuf := make([]byte, 4)
 	if err := withReadContext(ctx, reader, func() error {
-		_, err := io.ReadFull(reader, lenBuf)
+		held := 0
+		if p.awaited {
+			lenBuf[0], held, p.awaited = p.first[0], 1, false
+		}
+		_, err := io.ReadFull(reader, lenBuf[held:])
+		// A stream that ends after the byte held did not end between messages.
+		if err == io.EOF && held > 0 {
+			err = io.ErrUnexpectedEOF
+		}
 		return err
 	}); err != nil {
 		return nil, fmt.Errorf("failed to read message length: %w", err)

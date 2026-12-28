@@ -36,7 +36,8 @@ Architecture: any
 # (depends-on-essential-package-without-using-version) rather than diligence.
 # awk is not essential, and is named by its real providers because a dependency
 # on the virtual package alone is not satisfiable by apt.
-Depends: ${shlibs:Depends}, ${misc:Depends}, mawk | gawk | original-awk
+# passwd has usermod, which changes login shells under the password file lock.
+Depends: ${shlibs:Depends}, ${misc:Depends}, mawk | gawk | original-awk, passwd
 Recommends: sudosrv
 Description: recording login shell for sudo I/O log servers
  logsh is a multi-call login shell that records a user's terminal session to a

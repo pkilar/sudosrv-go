@@ -396,7 +396,7 @@ func RunUnrecorded(spec RunSpec) (Outcome, error) {
 	build := func() *exec.Cmd {
 		cmd := exec.Command(spec.ShellPath) // #nosec G204 -- resolved shell/forced command
 		cmd.Args = append([]string{ChildArgv0(spec.ShellPath, spec.Invocation.LoginShell)}, spec.Invocation.Args...)
-		cmd.Env = spec.childEnv(PrepareEnv(os.Environ(), spec.EnvShell))
+		cmd.Env = spec.childEnv(PrepareEnv(UserEnvironment(), spec.EnvShell))
 		cmd.Stdin, cmd.Stdout, cmd.Stderr = spec.Std.In, spec.Std.Out, spec.Std.Err
 		if inner != nil {
 			cmd.Stdin, cmd.Stdout, cmd.Stderr = slave, slave, slave

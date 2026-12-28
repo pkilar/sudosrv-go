@@ -9,6 +9,8 @@ import (
 	"os"
 	"path/filepath"
 	"syscall"
+
+	"sudosrv/internal/storage"
 )
 
 // errRejectNotStored marks a reject record that could not be made durable. Its
@@ -53,7 +55,7 @@ func (h *Handler) storeRejectRecord(data []byte) (path string, retErr error) {
 
 	// Everything inside the new directory is resolved against its descriptor,
 	// so a symlink cannot redirect the write.
-	root, err := os.OpenRoot(dir)
+	root, err := storage.OpenRecordDir(cfg.LogDirectory, dir)
 	if err != nil {
 		return "", fmt.Errorf("could not open record directory %s: %w", dir, err)
 	}
@@ -84,6 +86,14 @@ func (h *Handler) storeRejectRecord(data []byte) (path string, retErr error) {
 	}
 	if err := errors.Join(err, f.Close()); err != nil {
 		return "", fmt.Errorf("could not write %s: %w", path, err)
+	}
+	// The directory may not be the one made above: another can have been moved
+	// into its place before it was opened. Its record must not be replaced.
+	if _, err := root.Lstat(recordName); !errors.Is(err, fs.ErrNotExist) {
+		if err == nil {
+			err = fs.ErrExist
+		}
+		return "", fmt.Errorf("could not move record into place at %s: %w", path, err)
 	}
 	if err := root.Rename(recordTempName, recordName); err != nil {
 		return "", fmt.Errorf("could not move record into place at %s: %w", path, err)
@@ -120,14 +130,15 @@ func (h *Handler) newRejectDir() (string, error) {
 	return "", fmt.Errorf("no unused record directory after %d attempts: %w", recordDirAttempts, err)
 }
 
-// removeIfEmpty removes dir unless something is in it, which is then not this
-// server's to delete or a record worth keeping.
+// removeIfEmpty removes the directory dir unless something is in it, which is
+// then not this server's to delete or a record worth keeping. Nor is anything
+// else that has taken its place.
 func removeIfEmpty(dir string) error {
-	err := os.Remove(dir)
-	if err == nil || errors.Is(err, syscall.ENOTEMPTY) {
+	err := syscall.Rmdir(dir)
+	if err == nil || errors.Is(err, syscall.ENOTEMPTY) || errors.Is(err, syscall.ENOTDIR) {
 		return nil
 	}
-	return fmt.Errorf("could not remove record directory: %w", err)
+	return fmt.Errorf("could not remove record directory %s: %w", dir, err)
 }
 
 func (h *Handler) syncDir(dir string) error {

@@ -30,13 +30,11 @@ shells:
 # shell with no recording and no log entry, which is what makes it safe to
 # install logsh fleet-wide before deciding whose sessions to record.
 #
-# An entry matches either the account name or its numeric uid. Use the uid form
-# for LDAP/SSSD accounts: logsh is a static binary, so os/user cannot consult NSS
-# and would never match such an account by name.
-#
 # An entry matches the account's name or numeric uid. A name also matches every
 # other account with the same uid, so listing root records a second uid-0
-# account too.
+# account too. Use the uid form for LDAP/SSSD accounts: logsh is a static
+# binary, so os/user cannot consult NSS and would never match such an account by
+# name.
 #
 # There is no group or wildcard syntax: an entry such as "%wheel" or "ALL", or
 # anything else that is neither an account name nor a plain decimal uid, is
@@ -128,6 +126,8 @@ server:
   # Verifies the server certificate, like sudo's log_server_cabundle. Unset uses
   # the system trust store. It must be readable by the logging-in user, since
   # that is who logsh runs as -- `logsh -selftest` warns if it is not.
+  # SSL_CERT_FILE and SSL_CERT_DIR are ignored either way: they are the recorded
+  # user's to set. Name a private CA here.
   # ca_bundle: /etc/logsh/ca.pem
 
   # sudo's log_server_verify. Defaults to true; setting it false sends session
@@ -143,6 +143,12 @@ server:
   # session records normally and is delivered afterwards.
   #
   # When empty (or unwritable), logsh streams straight to the server instead.
+  # A directory that another account could change the journals in -- one owned by
+  # neither root nor the recorded user, or writable by a group or everybody
+  # without the sticky bit -- is not used, nor is one below a directory that
+  # another account could replace it in. The session then streams to the server
+  # and an alert says why; only with no server either is it a recording failure
+  # (see fail_closed).
   # Leave it empty with the loopback topology above: the local relay already
   # spools, as root, and adding a second spool here only duplicates the job.
   #
@@ -152,15 +158,16 @@ server:
   # filenames are visible.
   #
   # Undelivered journals are parked as *.journal.undelivered and NEVER pruned:
-  # each is the only copy of a session that never reached the server. Run
-  # "logsh -deliver-spool" as root on a timer (the deployment guide has the
-  # units), and never point logrotate at this directory. A journal that
-  # recording could not finish is parked as *.journal.incomplete: delivery
+  # each is the only copy of a session that never reached the server. The
+  # package's logsh-deliver.timer sends them; enable it where the package has not
+  # (systemctl enable --now logsh-deliver.timer), and never point logrotate at
+  # this directory. A journal that recording could not finish is parked as *.journal.incomplete: delivery
   # leaves those, and someone has to look at them.
   journal_directory: ""
 
   # What "logsh -deliver-spool" spends on one journal, and how long a run goes
-  # on starting new ones. A journal cut off part way is parked
+  # on starting new ones (it still tries one that an earlier run ran out of time
+  # on, if it has tried none). A journal cut off part way is parked
   # *.journal.indeterminate for a person, so leave room for the largest.
   # delivery_journal_timeout: 10m
   # delivery_run_timeout: 1h
@@ -229,10 +236,11 @@ nested_sessions: record
 # commands run from scripts, from subshells and from inside editors, at these
 # costs:
 #
-#   * sudo, su and other setuid programs are released from the tracer as they
-#     start, so that they keep working. What they run is not logged.
-#   * For users other than root, shells are stopped at every system call to do
-#     that: shell loops that read line by line get much slower.
+#   * sudo, su and other set-id programs cannot keep their privilege while
+#     traced: see command_log_setid below. A set-id program owned by another
+#     account (at on Debian) runs WITHOUT its privilege whatever that says.
+#   * For users other than root, with command_log_setid: release, shells are
+#     stopped at every system call: loops that read line by line get much slower.
 #   * strace and gdb DO NOT WORK inside a recorded session. A process can have
 #     only one tracer. For an admin shell that is a genuine loss.
 #   * Every exec stops the process briefly. Unmeasurable interactively;
@@ -252,6 +260,18 @@ command_log:
   # setting logsh has no influence over can veto ptrace, and locking every
   # account out of a host over an audit add-on is a poor trade.
   required: false
+
+# What the command log does about set-id programs (sudo, su, passwd, ...). It
+# has no effect while command_log is off, or for an account that is root.
+#
+#   release  (default) The tracer lets go of a process just before it executes
+#            one, so that it works. What it and its children run is NOT in the
+#            command log; the log says where it let go, not that the program ran.
+#   deny     The tracer never lets go. Set-id programs run WITHOUT privilege, so
+#            sudo, su, passwd and the like FAIL for recorded users, and each has
+#            its record. Set command_log.required: true with it, or a session in
+#            which tracing cannot start has no log and working set-id programs.
+command_log_setid: release
 
 # Refuse a session that cannot be recorded.
 #
@@ -304,7 +324,8 @@ break_glass_marker: /etc/logsh/bypass
 # TrustedUserCAKeys (it can be the same file). Forced-command mode only. The
 # file and its directory must be root-owned and not writable by anyone else.
 #
-# A certificate also has to be valid when the session starts.
+# A certificate also has to be valid when the session starts. Revocation is not
+# checked here: sshd's RevokedKeys refuses a revoked certificate at login.
 #
 # Unset, no certificate names anybody: the session is recorded with
 # logsh_auth_method publickey-cert-unverified and the certificate's claims under
@@ -390,8 +411,8 @@ force_command:
     #   record: false
 
     # Optional. rrsync reads $SSH_ORIGINAL_COMMAND itself, so a fixed argv is
-    # all it needs. Note this CONFINES rsync to one subtree, which is a policy
-    # decision rather than a logging one -- leave it out unless you want that.
+    # all it needs. It limits the rsync transfers this route catches to one
+    # subtree and confines nobody: every other command still runs in the shell.
     # What it moves is recorded byte for byte unless you add `record: false`.
     # rsync:
     #   exec: [/usr/bin/rrsync, -no-del, /srv]

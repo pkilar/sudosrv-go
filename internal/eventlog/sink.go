@@ -22,14 +22,16 @@ import (
 // timeout bounds how long write goes on while its destination takes nothing. It
 // is not a limit on the whole write: a destination that is slow, but takes one
 // piece after another, is waited for, however long the record and however many
-// events are ahead of this one. A reconfiguration waits for the writes in
-// flight, so it is held up for that long too.
+// events are ahead of this one. The limit on the whole comes with abandon, which
+// a reconfiguration calls when its time to drain the sink has run out: the
+// writes under way and waiting are then to return as soon as they can.
 //
-// write returns whatever did not go as intended instead of logging it, so that
-// nothing is logged while the lock a reconfiguration needs is held. An error
-// means the event was not delivered, unless it is a *deliveredError.
+// write returns whatever did not go as intended instead of logging it, for the
+// Logger to report. An error means the event was not delivered, unless it is a
+// *deliveredError. close is called once no write is under way.
 type sink interface {
 	write(priority int, submitUser, line string, when time.Time, breakable bool, timeout time.Duration) error
+	abandon()
 	close() error
 }
 
@@ -143,6 +145,8 @@ type syslogSink struct {
 	maxLen   int
 	addrs    []syslogAddr
 
+	abandonment
+
 	// turn is held, by sending to it, while one event is written, so that the
 	// parts of a split record stay together. conn is used only by its holder.
 	turn chan struct{}
@@ -159,7 +163,7 @@ func newSyslogSink(facility syslog.Priority, maxLen int) *syslogSink {
 		maxLen = DefaultSyslogMaxLen
 	}
 	return &syslogSink{facility: facility, maxLen: maxLen, addrs: localSyslog(),
-		turn: make(chan struct{}, 1), gaveUp: make(chan struct{})}
+		abandonment: newAbandonment(), turn: make(chan struct{}, 1), gaveUp: make(chan struct{})}
 }
 
 // errStoppedTaking is what an event gets that was waiting its turn when the
@@ -180,6 +184,12 @@ func (s *syslogSink) takeTurn() error {
 	case s.turn <- struct{}{}:
 	case <-gaveUp:
 		return errStoppedTaking
+	case <-s.abandoned:
+		return fmt.Errorf("syslog: %w", errAbandoned)
+	}
+	if s.isAbandoned() {
+		<-s.turn
+		return fmt.Errorf("syslog: %w", errAbandoned)
 	}
 	select {
 	case <-gaveUp: // both were ready
@@ -223,19 +233,29 @@ func (s *syslogSink) transmit(pri int, message string, timeout time.Duration) er
 	// "sudo" is the tag C uses (openlog("sudo", 0, facility)), and SIEM rules
 	// written for sudo_logsrvd match on it. Do not change it to "sudosrv".
 	return writeWhileTaken(s.conn, fmt.Appendf(nil, "<%d>%s sudo[%d]: %s",
-		int(s.facility)|pri, time.Now().Format(time.Stamp), os.Getpid(), message), timeout)
+		int(s.facility)|pri, time.Now().Format(time.Stamp), os.Getpid(), message), timeout, s.abandoned)
 }
+
+// writeCheckInterval is the longest a write stays uninterrupted, and so how
+// soon one is seen to have been abandoned.
+const writeCheckInterval = 100 * time.Millisecond
 
 // writeWhileTaken writes all of message, going on for as long as the peer takes
 // some of it within every timeout. On a datagram socket the message goes whole,
 // as one datagram, or not at all. A stream takes it in pieces, and a large one
-// may need longer than the timeout.
-func writeWhileTaken(conn net.Conn, message []byte, timeout time.Duration) error {
+// may need longer than the timeout. Nothing more is written once abandoned is
+// closed.
+func writeWhileTaken(conn net.Conn, message []byte, timeout time.Duration, abandoned <-chan struct{}) error {
 	// Write does not say when it got bytes across, so it is interrupted often
 	// enough to see. A peer that stops is given up to a fifth longer.
-	step := timeout / 10
+	step := min(timeout/10, writeCheckInterval)
 	taken := time.Now()
 	for {
+		select {
+		case <-abandoned:
+			return errAbandoned
+		default:
+		}
 		if err := conn.SetWriteDeadline(time.Now().Add(step)); err != nil {
 			return fmt.Errorf("setting the write deadline: %w", err)
 		}
@@ -316,17 +336,36 @@ func (s *syslogSink) deliver(pri int, submitUser, line string, breakable bool, t
 		if !errors.Is(err, syscall.EMSGSIZE) {
 			return fmt.Errorf("syslog: event not delivered: %w", err)
 		}
-		notWhole = err
+		notWhole = fmt.Errorf("a record of %d bytes was sent split, not whole: %w", len(line), err)
 	}
-	parts := splitSyslogLine(submitUser, line, s.maxLen)
-	for i, part := range parts {
-		if err := s.send(pri, part, timeout); err != nil {
-			return fmt.Errorf("syslog: event not delivered, %d of %d messages sent: %w", i, len(parts), err)
+	prefix, limit := syslogPrefix(submitUser), s.maxLen
+	rest := line
+	for sent := 0; rest != ""; {
+		part, taken := nextSyslogPart(prefix, rest, limit)
+		err := s.send(pri, part, timeout)
+		// A datagram socket takes no message beyond its size, whatever maxlen
+		// says: try the rest in smaller ones, while there is room for any of
+		// the record beside its prefix.
+		if errors.Is(err, syscall.EMSGSIZE) {
+			if smaller := min(limit, len(part)) / 2; smaller > len(prefix) {
+				limit = smaller
+				notWhole = fmt.Errorf("syslog.maxlen %d is more than the syslog socket takes, "+
+					"and messages of at most %d bytes were sent: %w", s.maxLen, limit, err)
+				continue
+			}
 		}
+		if err != nil {
+			return fmt.Errorf("syslog: event not delivered, %d messages sent, %d of %d bytes left: %w",
+				sent, len(rest), len(line), err)
+		}
+		rest = rest[taken:]
+		if sent == 0 {
+			prefix += continuationMarker
+		}
+		sent++
 	}
 	if notWhole != nil {
-		return &deliveredError{fmt.Errorf("syslog: a record of %d bytes was sent split, not whole: %w",
-			len(line), notWhole)}
+		return &deliveredError{fmt.Errorf("syslog: %w", notWhole)}
 	}
 	return nil
 }
@@ -368,20 +407,27 @@ func syslogPrefix(submitUser string) string {
 func splitSyslogLine(submitUser, line string, maxLen int) []string {
 	prefix := syslogPrefix(submitUser)
 	var out []string
-	for len(line) > 0 {
-		cut := len(line)
-		if budget := maxLen - len(prefix); len(line) > budget {
-			if fits := cutPoint(line, budget); fits > 0 {
-				cut = fits
-			}
-		}
-		out = append(out, prefix+line[:cut])
-		line = line[cut:]
+	for line != "" {
+		part, taken := nextSyslogPart(prefix, line, maxLen)
+		out = append(out, part)
+		line = line[taken:]
 		if len(out) == 1 {
 			prefix += continuationMarker
 		}
 	}
 	return out
+}
+
+// nextSyslogPart returns the next message of a record of which line is left,
+// and how many bytes of line it takes.
+func nextSyslogPart(prefix, line string, maxLen int) (part string, taken int) {
+	taken = len(line)
+	if budget := maxLen - len(prefix); len(line) > budget {
+		if fits := cutPoint(line, budget); fits > 0 {
+			taken = fits
+		}
+	}
+	return prefix + line[:taken], taken
 }
 
 // cutPoint returns how many bytes of line the next message takes when it has
@@ -427,9 +473,17 @@ type fileSink struct {
 	path       string
 	timeFormat string
 
-	mu     sync.Mutex
+	abandonment
+
+	// turn is held, by sending to it, while one event is written, and guards
+	// the fields below.
+	turn   chan struct{}
 	f      *os.File
 	locked time.Time // when the file lock was last had
+	// readable says that f can be read to see how the file ends, and torn
+	// that the last write here left a line unfinished.
+	readable bool
+	torn     bool
 }
 
 // errNotRegularFile refuses an event logfile that writes to which could block
@@ -445,8 +499,16 @@ func newFileSink(path, timeFormat string, mode os.FileMode) (*fileSink, error) {
 	// records into a file of an attacker's choosing.
 	// O_NONBLOCK: opening a FIFO nobody reads would otherwise block, before it
 	// could be seen to be one. It changes nothing for a regular file.
-	const flags = os.O_WRONLY | os.O_APPEND | os.O_CREATE | syscall.O_NOFOLLOW | syscall.O_NONBLOCK
-	f, err := os.OpenFile(path, flags, mode)
+	const flags = os.O_APPEND | os.O_CREATE | syscall.O_NOFOLLOW | syscall.O_NONBLOCK
+	// Read access, which C does not ask for, is for seeing whether the file
+	// ends part way through a line. A file that may only be written is used
+	// all the same.
+	readable := true
+	f, err := os.OpenFile(path, os.O_RDWR|flags, mode)
+	if errors.Is(err, os.ErrPermission) {
+		readable = false
+		f, err = os.OpenFile(path, os.O_WRONLY|flags, mode)
+	}
 	if errors.Is(err, syscall.ENXIO) { // the FIFO nobody reads, or a socket
 		return nil, fmt.Errorf("%w: %w", errNotRegularFile, err)
 	}
@@ -462,15 +524,36 @@ func newFileSink(path, timeFormat string, mode os.FileMode) (*fileSink, error) {
 		_ = f.Close()
 		return nil, err
 	}
-	return &fileSink{path: path, timeFormat: timeFormat, f: f}, nil
+	return &fileSink{path: path, timeFormat: timeFormat, f: f, readable: readable,
+		abandonment: newAbandonment(), turn: make(chan struct{}, 1)}, nil
+}
+
+// midLine reports whether the file ends part way through a line: a write that
+// did not finish, by this process or an earlier one, or by another writer.
+func (s *fileSink) midLine() bool {
+	if !s.readable {
+		return s.torn
+	}
+	info, err := s.f.Stat()
+	if err != nil {
+		return s.torn
+	}
+	if info.Size() == 0 {
+		return false
+	}
+	var last [1]byte
+	if _, err := s.f.ReadAt(last[:], info.Size()-1); err != nil {
+		return s.torn
+	}
+	return last[0] != '\n'
 }
 
 // flockRetryInterval is how often a lock held by another process is retried.
 const flockRetryInterval = 10 * time.Millisecond
 
-// lockBy takes the exclusive flock on fd, giving up at deadline. It always tries
-// at least once.
-func lockBy(fd int, deadline time.Time) error {
+// lockBy takes the exclusive flock on fd, giving up at deadline or once
+// abandoned is closed. It always tries at least once.
+func lockBy(fd int, deadline time.Time, abandoned <-chan struct{}) error {
 	for {
 		err := syscall.Flock(fd, syscall.LOCK_EX|syscall.LOCK_NB)
 		if !errors.Is(err, syscall.EWOULDBLOCK) && !errors.Is(err, syscall.EINTR) {
@@ -479,14 +562,25 @@ func lockBy(fd int, deadline time.Time) error {
 		if !time.Now().Before(deadline) {
 			return err
 		}
-		time.Sleep(flockRetryInterval)
+		select {
+		case <-abandoned:
+			return err
+		case <-time.After(flockRetryInterval):
+		}
 	}
 }
 
 func (s *fileSink) write(_ int, submitUser, line string, when time.Time, _ bool, timeout time.Duration) error {
 	arrived := time.Now()
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	select {
+	case s.turn <- struct{}{}:
+	case <-s.abandoned:
+		return fmt.Errorf("logfile %s: %w", s.path, errAbandoned)
+	}
+	defer func() { <-s.turn }()
+	if s.isAbandoned() {
+		return fmt.Errorf("logfile %s: %w", s.path, errAbandoned)
+	}
 	if s.f == nil {
 		return fmt.Errorf("logfile %s: event not written: %w", s.path, os.ErrClosed)
 	}
@@ -504,14 +598,26 @@ func (s *fileSink) write(_ int, submitUser, line string, when time.Time, _ bool,
 	if s.locked.After(since) {
 		since = s.locked
 	}
-	lockErr := lockBy(int(s.f.Fd()), since.Add(timeout))
+	lockErr := lockBy(int(s.f.Fd()), since.Add(timeout), s.abandoned)
 	if lockErr == nil {
 		s.locked = time.Now()
 		// Closing the file releases the lock should this fail.
 		defer func() { _ = syscall.Flock(int(s.f.Fd()), syscall.LOCK_UN) }()
 	}
 
-	if _, err := s.f.WriteString(record); err != nil {
+	// What is left of a record that was only partly written stays as it is;
+	// this one must not be read as its end.
+	if s.midLine() {
+		record = "\n" + record
+	}
+	n, err := s.f.WriteString(record)
+	if n > 0 {
+		s.torn = record[n-1] != '\n'
+	}
+	if err != nil {
+		if n > 0 {
+			return fmt.Errorf("logfile %s: event only partly written, %d of %d bytes: %w", s.path, n, len(record), err)
+		}
 		return fmt.Errorf("logfile %s: event not written: %w", s.path, err)
 	}
 	if lockErr != nil {
@@ -521,8 +627,8 @@ func (s *fileSink) write(_ int, submitUser, line string, when time.Time, _ bool,
 }
 
 func (s *fileSink) close() error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	s.turn <- struct{}{}
+	defer func() { <-s.turn }()
 	if s.f == nil {
 		return nil
 	}

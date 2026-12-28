@@ -66,7 +66,7 @@ func TestShutdown_EventsFromDrainingHandlersAreRecorded(t *testing.T) {
 // the management API are closed by then.
 func TestShutdown_StopsAcceptingBeforeCancellingHandlers(t *testing.T) {
 	srv, addr, _ := startEventLogServer(t,
-		"api:\n  listen_address: \"127.0.0.1:0\"\n  auth_token: \"token\"\n")
+		"api:\n  listen_address: \"127.0.0.1:0\"\n  auth_token: \""+testToken+"\"\n")
 	apiURL := "http://" + srv.apiServer.Addr().String() + "/api/v1/sessions"
 	var protocolOpen, apiOpen bool
 	srv.waitGroup.Go(func() {

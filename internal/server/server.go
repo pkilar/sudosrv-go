@@ -10,8 +10,6 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
-	"os"
-	"os/signal"
 	"runtime/debug"
 	"sudosrv/internal/api"
 	"sudosrv/internal/config"
@@ -22,7 +20,6 @@ import (
 	"sudosrv/internal/sessions"
 	"sync"
 	"sync/atomic"
-	"syscall"
 	"time"
 )
 
@@ -31,7 +28,9 @@ type Server struct {
 	config     atomic.Pointer[config.Config]
 	configPath string
 	logLevel   *slog.LevelVar
-	waitGroup  sync.WaitGroup
+	// logLevelPinned keeps reload away from logLevel; see PinLogLevel.
+	logLevelPinned bool
+	waitGroup      sync.WaitGroup
 	// listeners is owned by Start and by reload. Both run before or inside
 	// Wait's signal loop, never concurrently, and accept loops hold their own
 	// net.Listener rather than reading this slice.
@@ -50,6 +49,9 @@ type Server struct {
 	// apiServer is the optional management HTTP server. nil when the API is
 	// disabled in config.
 	apiServer *api.Server
+	// apiCert is the management API's TLS key pair, nil when it has none. A
+	// reload replaces it; see keyPairReloader for renewals in place.
+	apiCert atomic.Pointer[keyPairReloader]
 }
 
 // NewServer creates a new server instance.
@@ -70,6 +72,13 @@ func NewServer(cfg *config.Config, configPath string, logLevel *slog.LevelVar) (
 		s.connSem = make(chan struct{}, maxConns)
 	}
 	return s, nil
+}
+
+// PinLogLevel makes the current log level outlast reloads. It is for a level
+// given on the command line, which overrides the configured one for as long as
+// the process runs. Call it before Wait.
+func (s *Server) PinLogLevel() {
+	s.logLevelPinned = true
 }
 
 // listenTCP binds a protocol listener whose accepted connections carry
@@ -153,6 +162,17 @@ func (s *Server) Start() error {
 		if err != nil {
 			s.closeListeners()
 			return fmt.Errorf("failed to create management API: %w", err)
+		}
+		if cfg.API.TLSCertFile != "" {
+			cert, err := newKeyPairReloader(cfg.API.TLSCertFile, cfg.API.TLSKeyFile)
+			if err != nil {
+				s.closeListeners()
+				return fmt.Errorf("management API: failed to load TLS key pair: %w", err)
+			}
+			s.apiCert.Store(cert)
+			apiSrv.SetCertificateSource(func(h *tls.ClientHelloInfo) (*tls.Certificate, error) {
+				return s.apiCert.Load().GetCertificate(h)
+			})
 		}
 		if err := apiSrv.Listen(); err != nil {
 			s.closeListeners()
@@ -367,38 +387,16 @@ func recoverConnection(conn net.Conn) {
 	if err := conn.SetDeadline(time.Now().Add(time.Second)); err != nil {
 		slog.Debug("Failed to set close deadline after panic", "error", err, "remote_addr", conn.RemoteAddr())
 	}
-	if err := conn.Close(); err != nil && !errors.Is(err, net.ErrClosed) {
+	// Severed, not closed: a panic has answered nothing, and the end of the TLS
+	// session would say otherwise.
+	if err := connection.Sever(conn); err != nil && !errors.Is(err, net.ErrClosed) {
 		slog.Warn("Failed to close connection after panic", "error", err, "remote_addr", conn.RemoteAddr())
 	}
 }
 
-// Wait blocks until the server is shut down.
-// SIGHUP triggers a config reload; SIGINT/SIGTERM trigger graceful shutdown.
-//
-// shutdownTimeout caps the time spent waiting for goroutines after shutdown is
-// signalled. A wedged handler (slow client, stuck syscall) cannot then block
-// the process from exiting; the timeout fires and we return with a warning so
-// the surrounding process supervisor can take over. Zero disables the cap and
-// blocks indefinitely.
-func (s *Server) Wait(shutdownTimeout time.Duration) {
-	sigChan := make(chan os.Signal, 1)
-	signal.Notify(sigChan, syscall.SIGINT, syscall.SIGTERM, syscall.SIGHUP)
-	defer signal.Stop(sigChan)
-
-	for sig := range sigChan {
-		if sig == syscall.SIGHUP {
-			slog.Info("SIGHUP received, reloading configuration...")
-			s.reload()
-			continue
-		}
-
-		// SIGINT or SIGTERM — initiate graceful shutdown
-		slog.Info("Shutdown signal received, closing listeners...", "signal", sig)
-		break
-	}
-
-	s.gracefulShutdown(shutdownTimeout)
-}
+// APIShutdownTimeout is the longest a shutdown waits for the management API's
+// requests to end.
+const APIShutdownTimeout = 5 * time.Second
 
 // gracefulShutdown stops the server. The order matters: nothing new is taken
 // on, then what is running is told to stop and waited for, and only then is the
@@ -418,7 +416,7 @@ func (s *Server) gracefulShutdown(shutdownTimeout time.Duration) {
 	// Give it at most half of the overall shutdown budget so the protocol
 	// listeners and their handlers still get their fair share.
 	if s.apiServer != nil {
-		apiTimeout := 5 * time.Second
+		apiTimeout := APIShutdownTimeout
 		if shutdownTimeout > 0 && shutdownTimeout/2 < apiTimeout {
 			apiTimeout = shutdownTimeout / 2
 		}
@@ -435,7 +433,8 @@ func (s *Server) gracefulShutdown(shutdownTimeout time.Duration) {
 	s.waitForGoroutines(shutdownTimeout)
 
 	// Last. Whatever outlived the timeout has its later events reported in the
-	// operational log instead.
+	// operational log instead, and what is still on its way has
+	// eventlog.DrainTimeout to get there before it is reported too.
 	if err := eventlog.Global.Shutdown(); err != nil {
 		slog.Error("Event log close error", "error", err)
 	}
@@ -496,6 +495,9 @@ func (s *Server) buildReload() (*config.Config, *reloadPlan, error) {
 	if err := config.Validate(cfg); err != nil {
 		return nil, nil, fmt.Errorf("validation failed: %w", err)
 	}
+	if err := CheckTLS12CipherNames(cfg); err != nil {
+		return nil, nil, fmt.Errorf("validation failed: %w", err)
+	}
 	if reason := restartRequiredReloadChange(s.config.Load(), cfg); reason != "" {
 		return nil, nil, fmt.Errorf("change requires restart: %s", reason)
 	}
@@ -545,7 +547,9 @@ type reloadPlan struct {
 	tlsProvider *tlsConfigProvider
 	tlsConfig   *tls.Config
 	eventLog    *eventlog.Pending
-	listeners   *listenerPlan
+	// apiCert is nil when the running API has no TLS.
+	apiCert   *keyPairReloader
+	listeners *listenerPlan
 }
 
 // prepareReload builds what cfg asks for. On error it has released whatever it
@@ -577,6 +581,16 @@ func (s *Server) prepareReload(cfg *config.Config) (*reloadPlan, error) {
 			plan.tlsProvider = &tlsConfigProvider{}
 			plan.tlsProvider.use(tlsConfig)
 		}
+	}
+
+	// The API's paths cannot change at runtime, but the files behind them
+	// are read again, as the protocol listener's are.
+	if s.apiCert.Load() != nil {
+		cert, err := newKeyPairReloader(cfg.API.TLSCertFile, cfg.API.TLSKeyFile)
+		if err != nil {
+			return nil, fmt.Errorf("management API TLS key pair could not be loaded: %w", err)
+		}
+		plan.apiCert = cert
 	}
 
 	// Conformance: docs/logsrvd-reference/ ARCH-019, CONF-019.
@@ -611,11 +625,24 @@ func (s *Server) commitReload(cfg *config.Config, plan *reloadPlan) {
 		logClientAuth(cfg)
 	}
 	s.tlsProvider = plan.tlsProvider
+	if plan.apiCert != nil {
+		s.apiCert.Store(plan.apiCert)
+	}
+
+	if cfg.Server.Mode == "relay" {
+		applyRelayReload(&s.config.Load().Relay, &cfg.Relay)
+		relay.LogSettingWarnings(&cfg.Relay)
+	}
 
 	// New connections use the new config from here on.
 	s.config.Store(cfg)
 
-	if s.logLevel != nil && s.logLevel.Level() != plan.logLevel {
+	switch {
+	case s.logLevel == nil || s.logLevel.Level() == plan.logLevel:
+	case s.logLevelPinned:
+		slog.Info("Config reload: the log level given on the command line stays in force",
+			"log_level", s.logLevel.Level().String(), "configured", plan.logLevel.String())
+	default:
 		oldLevel := s.logLevel.Level()
 		s.logLevel.Set(plan.logLevel)
 		slog.Info("Config reload: log level changed", "old", oldLevel.String(), "new", plan.logLevel.String())
@@ -676,6 +703,7 @@ func (s *Server) metricsAttrs() []any {
 		"message_errors", metrics.Global.GetMessageErrors(),
 		"connection_panics", metrics.Global.GetConnectionPanics(),
 		"background_panics", metrics.Global.GetBackgroundPanics(),
+		"eventlog_write_failures", eventlog.Global.WriteFailures(),
 	}
 	if s.config.Load().Server.Mode == "relay" {
 		journals := relay.CurrentJournalCounts()
@@ -684,6 +712,7 @@ func (s *Server) metricsAttrs() []any {
 			"relay_journals_rejected", journals.Rejected,
 			"relay_journals_incomplete", journals.Incomplete,
 			"relay_journals_failed", journals.Failed,
+			"relay_journals_cut", journals.Cut,
 		)
 	}
 	return attrs

@@ -113,6 +113,7 @@ func TestMetricsLineCountsRelayJournals(t *testing.T) {
 			"22222222-2222-4222-8222-222222222222.log" + relay.RejectedSuffix:   "relay_journals_rejected",
 			"33333333-3333-4333-8333-333333333333.log" + relay.IncompleteSuffix: "relay_journals_incomplete",
 			"44444444-4444-4444-8444-444444444444.log" + relay.FailedSuffix:     "relay_journals_failed",
+			"55555555-5555-4555-8555-555555555555.log.cut1":                     "relay_journals_cut",
 		}
 		want := map[string]int64{"relay_journals_waiting": 0}
 		for name, key := range parked {

@@ -218,7 +218,13 @@ func buildTLSConfig(cfg Config) (*tls.Config, error) {
 	if err != nil {
 		return nil, fmt.Errorf("invalid tls_min_version: %w", err)
 	}
-	tlsConfig := &tls.Config{InsecureSkipVerify: cfg.TLSSkipVerify, MinVersion: minVer}
+	// The forward-secret AEAD suites the server side accepts. Without a list,
+	// crypto/tls also offers CBC suites for TLS 1.2.
+	suites, err := config.CipherSuites(nil)
+	if err != nil {
+		return nil, fmt.Errorf("TLS 1.2 cipher suites: %w", err)
+	}
+	tlsConfig := &tls.Config{InsecureSkipVerify: cfg.TLSSkipVerify, MinVersion: minVer, CipherSuites: suites}
 
 	// Present a client certificate when one is configured, so a server running
 	// with tls_checkpeer accepts us. Without this, such a server rejects every
@@ -273,10 +279,9 @@ func buildTLSConfig(cfg Config) (*tls.Config, error) {
 // minElapsed arrives.
 //
 // Waiting for ANY commit point is not enough, and the difference is a real
-// durability hole. The server emits one on the first I/O event of a session and
-// every ACK_FREQUENCY thereafter (internal/storage writeIoEntry), so by the time
-// a client sends its ExitMessage there is very likely an interim commit point
-// already queued on the socket. A reader that returns on the first one it sees
+// durability hole. The server sends them on a timer while a session runs
+// (ACK_FREQUENCY), so by the time a client sends its ExitMessage there may well
+// be an interim commit point already queued on the socket. A reader that returns on the first one it sees
 // returns BEFORE the exit has been processed -- so the caller concludes the
 // session is durable, exits, and lets sshd tear the connection down while the
 // server has not yet written the exit record.
@@ -285,13 +290,22 @@ func buildTLSConfig(cfg Config) (*tls.Config, error) {
 // final one is identified the way C's client identifies it: committed >=
 // elapsed, where elapsed is the sum of the delays the client itself sent.
 //
-// The wait is not bounded as a whole, only by progress: it fails, with an error
-// that is context.DeadlineExceeded, once OperationTimeout has passed without a
-// commit point later than every one before it and, on Linux, without the server
-// acknowledging more data. A server that repeats a commit point, or goes back
-// to an earlier one, is getting nowhere.
+// The wait fails, with an error that is context.DeadlineExceeded, once
+// OperationTimeout has passed without a commit point later than every one before
+// it and, on Linux, without the server acknowledging more data. A server that
+// repeats a commit point, or goes back to an earlier one, is getting nowhere.
+//
+// Progress does not extend the wait past closeWaitCeiling, or OperationTimeout
+// if that is longer. A server that goes on sending later commit points, none of them covering minElapsed,
+// would otherwise be waited for without end. An honest one has at most what the
+// socket buffers hold still to store when the wait begins, and then a commit
+// point to send, which one of this project does within two commit intervals.
 func ReadCommitAtLeast(ctx context.Context, proc protocol.Processor, cfg Config, minElapsed time.Duration) error {
-	wait := watchProgress(ctx, proc, cfg.OperationTimeout())
+	ceiling := max(closeCeiling(ctx), cfg.OperationTimeout())
+	bounded, cancel := context.WithTimeoutCause(ctx, ceiling,
+		fmt.Errorf("no commit point covering the session after %v: %w", ceiling, context.DeadlineExceeded))
+	defer cancel()
+	wait := watchProgress(bounded, proc, cfg.OperationTimeout())
 	defer wait.stop()
 
 	latest := time.Duration(math.MinInt64)

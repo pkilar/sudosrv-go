@@ -17,7 +17,7 @@ func TestCheckSubmitHostNeedsCheckPeer(t *testing.T) {
 		enabled, fail bool
 	}{
 		"off by default":           {keys: ""},
-		"with client certificates": {keys: "  tls_check_peer: true\n  tls_check_submithost: true\n", enabled: true},
+		"with client certificates": {keys: "  tls_check_peer: true\n  tls_cacert_file: /etc/x.ca\n  tls_check_submithost: true\n", enabled: true},
 		"without them":             {keys: "  tls_check_submithost: true\n", enabled: true, fail: true},
 	}
 	for name, tc := range cases {

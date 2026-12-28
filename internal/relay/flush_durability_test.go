@@ -314,10 +314,9 @@ func TestFlushEventOnlySessionNeedsNoAcknowledgement(t *testing.T) {
 //
 // flushFile said it would "read past any periodic commit points the upstream
 // emitted during the replay until the session is acknowledged", but
-// readUpstreamAck returned on the FIRST commit point it saw. An upstream emits
-// one on the first I/O event of a session and every ACK_FREQUENCY thereafter
-// (internal/storage writeIoEntry), so by the end of a replay one is very likely
-// already queued -- and accepting it meant treating a fraction of a session as
+// readUpstreamAck returned on the FIRST commit point it saw. An upstream sends
+// them on a timer while a session runs (ACK_FREQUENCY), so by the end of a long
+// replay one may well be already queued -- and accepting it meant treating a fraction of a session as
 // acknowledged and then unlinking the only copy of the rest.
 //
 // The upstream here sends an interim commit point covering nothing, then goes

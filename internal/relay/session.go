@@ -62,8 +62,6 @@ const (
 	// or sync failed here. What it holds may not all be on disk, so it is
 	// neither resumed nor delivered, only kept.
 	FailedSuffix = ".failed"
-	// commitPointInterval matches C sudo_logsrvd's ACK_FREQUENCY (10 seconds).
-	commitPointInterval = 10 * time.Second
 )
 
 // ErrUpstreamRejected reports that the upstream answered a replay with an error
@@ -133,7 +131,7 @@ type Session struct {
 	finished      chan struct{}
 	cacheFileName string
 	// mu serializes everything that touches the journal: appends, syncs and the
-	// close. It protects the fields down to lastCommitTime.
+	// close. It protects the fields down to cumulativeDelay.
 	mu        sync.Mutex
 	journal   *journal
 	closed    bool // Close was called
@@ -147,7 +145,6 @@ type Session struct {
 	writeDone       chan struct{}
 	writeDoneOnce   sync.Once
 	cumulativeDelay time.Duration // Single elapsed clock summed across all I/O, winsize, and suspend delays (mirrors C closure->elapsed_time)
-	lastCommitTime  time.Time     // When last commit point was sent to client
 	ctx             context.Context
 	end             context.CancelFunc // releases ctx; see cancel
 	// parent is the context the session was created with. It outlives the
@@ -663,25 +660,36 @@ func (s *Session) HandleClientMessage(msg *pb.ClientMessage) (*pb.ServerMessage,
 
 	// Unconditional FINAL commit on Exit (matches C handle_exit). Exit carries no
 	// delay; without this the stock client stalls in CLOSING until
-	// log_server_timeout (default 30s).
+	// log_server_timeout (default 30s). With no I/O log there is none: C is
+	// finished, and the client reads no more (PROTO-020).
 	if isExitMessage(msg) {
 		if err := s.seal(); err != nil {
 			return nil, err
 		}
-		return commitPointMsg(s.cumulativeDelay), nil
-	}
-
-	// Throttled periodic commit on I/O events (matches C's ACK_FREQUENCY).
-	// winsize/suspend advance the clock but do not themselves emit a commit.
-	if streamName, _ := extractIoDelay(msg); streamName != "" && time.Since(s.lastCommitTime) >= commitPointInterval {
-		if err := s.journal.sync(); err != nil {
-			return nil, s.journalFailed(err)
+		if s.eventOnly {
+			return nil, nil
 		}
-		s.lastCommitTime = time.Now()
 		return commitPointMsg(s.cumulativeDelay), nil
 	}
 
+	// A record is acknowledged later, on the handler's timer, which calls
+	// Commit: a commit point sent now would cover a session whose exit may be
+	// right behind it.
 	return nil, nil
+}
+
+// Commit makes every record in the journal durable, as a commit_point that
+// covers it requires.
+func (s *Session) Commit() error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed || s.completed {
+		return fmt.Errorf("relay session %s takes no more commits", s.logID)
+	}
+	if err := s.journal.sync(); err != nil {
+		return s.journalFailed(err)
+	}
+	return nil
 }
 
 // journalFailed reports a journal failure, which ends the session: what was
@@ -694,15 +702,19 @@ func (s *Session) journalFailed(err error) error {
 
 // seal marks the exchange complete and makes its journal durable. The record is
 // in the journal, so it gets forwarded even if this fails; an error only means
-// that nothing may be acknowledged. The caller holds s.mu, or has the session to
-// itself.
+// that nothing may be acknowledged, and wraps ErrNotSealed or ErrNotDurable.
+// The caller holds s.mu, or has the session to itself.
 func (s *Session) seal() error {
 	s.completed = true
 	noteWaiting(s.cacheFileName)
 	err := s.journal.close()
 	s.endWrite()
 	if err != nil {
-		return s.journalFailed(err)
+		state := ErrNotDurable
+		if s.journal.synced {
+			state = ErrNotSealed
+		}
+		return fmt.Errorf("%w: %w", state, s.journalFailed(err))
 	}
 	return nil
 }
@@ -805,6 +817,10 @@ func ScanOrphans(cfg *config.RelayConfig) ([]string, error) {
 		return nil, fmt.Errorf("relay cache directory %s is not readable: %w",
 			cfg.RelayCacheDirectory, err)
 	}
+	// Without this, the restores below fail and no journal is ever sent.
+	if err := CheckNoReplaceRename(cfg.RelayCacheDirectory); err != nil {
+		return nil, err
+	}
 
 	// Restore any mid-flush files from a prior crash by renaming them back to *.log.
 	flushingPattern := filepath.Join(cfg.RelayCacheDirectory, "*.log"+FlushingSuffix)
@@ -813,8 +829,8 @@ func ScanOrphans(cfg *config.RelayConfig) ([]string, error) {
 		return nil, fmt.Errorf("failed to scan for in-flight relay files: %w", err)
 	}
 	for _, f := range flushingFiles {
-		restored := f[:len(f)-len(FlushingSuffix)]
-		if err := restoreFlushing(f, restored); err != nil {
+		restored, err := restoreFlushing(f, f[:len(f)-len(FlushingSuffix)])
+		if err != nil {
 			if errors.Is(err, errJournalInUse) {
 				slog.Info("Leaving mid-flush cache file to its owner", "path", f)
 				continue
@@ -836,6 +852,11 @@ func ScanOrphans(cfg *config.RelayConfig) ([]string, error) {
 	if err != nil {
 		return nil, fmt.Errorf("failed to scan relay cache directory: %w", err)
 	}
+	// After the restores, which can bring back a name of a parked journal.
+	files, err = dropParkedNames(cfg.RelayCacheDirectory, files)
+	if err != nil {
+		return nil, err
+	}
 	if err := scanInventory(cfg.RelayCacheDirectory); err != nil {
 		return nil, fmt.Errorf("failed to count relay journals: %w", err)
 	}
@@ -843,14 +864,20 @@ func ScanOrphans(cfg *config.RelayConfig) ([]string, error) {
 }
 
 // restoreFlushing renames an abandoned mid-flush journal back to its *.log name,
-// unless it has an owner.
-func restoreFlushing(flushing, restored string) error {
+// unless it has an owner, and returns the name it gave it. Where another file
+// has the *.log name, both are kept, this one under a numbered name.
+func restoreFlushing(flushing, restored string) (string, error) {
 	claim, err := claimJournal(flushing, 0)
 	if err != nil {
-		return err
+		return "", err
 	}
 	defer claim.release()
-	return os.Rename(flushing, restored)
+	name, err := renameKeeping(flushing, restored)
+	if err == nil && name != restored {
+		slog.Warn("Another file already has the name of this mid-flush journal; both are kept and delivered",
+			"path", restored, "renamed_to", name)
+	}
+	return name, err
 }
 
 // RecoverOrphans scans and then flushes in one step. Callers that must not race
@@ -922,8 +949,10 @@ func claimRecovered(ctx context.Context, filePath string, cfg *config.RelayConfi
 		slog.Error("Could not claim orphaned file for flushing", "path", filePath, "error", err)
 		return nil, fmt.Errorf("could not claim orphaned file %s: %w", filePath, err)
 	}
+	unfinished := unfinishedIO(filePath)
 	claim.unlock()
-	return &delivery{ctx: ctx, watch: ctx, config: cfg, path: filePath, claim: claim, recovered: true}, nil
+	return &delivery{ctx: ctx, watch: ctx, config: cfg, path: filePath, claim: claim,
+		recovered: true, unfinished: unfinished}, nil
 }
 
 // FlushOrphanedFile makes one attempt to send a single orphaned file upstream,
@@ -941,7 +970,7 @@ func FlushOrphanedFile(ctx context.Context, filePath string, cfg *config.RelayCo
 
 // retireCacheFile is called after flushFile finishes sending a cache file's
 // contents upstream. It removes the file. If Remove fails, the file is
-// renamed to DeliveredSuffix so orphan recovery cannot re-flush it on next
+// renamed to DeliveredSuffix, numbered if that name is taken, so orphan recovery cannot re-flush it on next
 // startup — re-flushing already-delivered messages would duplicate audit
 // records upstream, which is worse than leaking a stale on-disk file.
 func retireCacheFile(filePath string) {
@@ -951,8 +980,8 @@ func retireCacheFile(filePath string) {
 		forgetWaiting(filePath)
 		return
 	}
-	delivered := filePath + DeliveredSuffix
-	if renameErr := os.Rename(filePath, delivered); renameErr != nil {
+	delivered, renameErr := renameKeeping(filePath, filePath+DeliveredSuffix)
+	if renameErr != nil {
 		slog.Error(
 			"Failed to retire flushed cache file; orphan recovery may re-flush and duplicate upstream records",
 			"path", filePath,
@@ -973,7 +1002,8 @@ func retireCacheFile(filePath string) {
 // deadLetter parks a journal that must not be retried but must not be lost
 // either, under the given suffix. Any FlushingSuffix is stripped first so the
 // result matches neither of orphan recovery's globs (*.log, *.log.flushing) and
-// the file is therefore never picked up again.
+// the file is therefore never picked up again. A journal already parked under
+// that name is left as it is, and this one gets a numbered name.
 //
 // Removing these files is deliberately left to the operator: each one is the
 // only copy of a privileged session that never reached the upstream, so the
@@ -983,13 +1013,13 @@ func retireCacheFile(filePath string) {
 // spool of pending sessions would rename them out from under orphan recovery.
 func deadLetter(filePath, suffix, reason string) {
 	base := strings.TrimSuffix(filePath, FlushingSuffix)
-	target := base + suffix
-	if err := os.Rename(filePath, target); err != nil {
+	target, err := renameKeeping(filePath, base+suffix)
+	if err != nil {
 		slog.Error("Could not park undeliverable relay journal; it may be retried on the next start",
 			"path", filePath, "reason", reason, "error", err)
 		return
 	}
-	noteParked(base, suffix)
+	noteParked(strings.TrimSuffix(target, suffix), suffix)
 	slog.Warn("Relay journal parked and will NOT be retried; the session did not reach the upstream",
 		"path", target, "reason", reason)
 }
@@ -1005,15 +1035,19 @@ func deadLetter(filePath, suffix, reason string) {
 // the upstream's final commit point (logsrvd/logsrvd.c:296-305).
 //
 // What counts as acknowledgement depends on the session type, and the protocol
-// is asymmetric here:
+// is asymmetric here. Every retired journal has seen the upstream close the
+// connection (AwaitClose); what comes before that differs:
 //
 //   - I/O session (first Accept has expect_iobufs=true): the upstream returns a
 //     log_id for the accept (logsrvd/logsrvd_local.c:209-223, gated on
 //     new_session && log_io) and a final commit_point once the ExitMessage is
 //     stored (logsrvd/logsrvd.c handle_exit → state EXITED → commit_ev). The
-//     commit point is the durability signal, and we wait for it. A journal with
-//     no ExitMessage has no final one: the upstream confirms what there is of
-//     it (unfinished.go) before the journal is set aside.
+//     commit point is the durability signal, and we wait for it. It carries the
+//     session's elapsed time, which an interim one sent before the exit was
+//     stored can carry too, so the close that follows is waited for as well.
+//     A journal with no ExitMessage has no final commit point: the upstream
+//     confirms what there is of it (unfinished.go) before the journal is set
+//     aside.
 //   - Event-only session (expect_iobufs=false): the upstream acknowledges
 //     nothing — handle_exit goes straight to FINISHED with the comment "No
 //     commit point to send to client, we are finished." There is no reply to
@@ -1147,6 +1181,13 @@ func flushRecords(ctx context.Context, proc protocol.Processor, journal io.ReadS
 		// upstream emitted during the replay until the session is acknowledged.
 		if err := readUpstreamCommit(ctx, proc, cfg, elapsed); err != nil {
 			return fmt.Errorf("upstream did not acknowledge the session; keeping cache file: %w", err)
+		}
+		// The ExitMessage adds no time, so a commit point that covers the
+		// session can have been sent before the upstream stored the exit, and
+		// cannot show that it did. The upstream closes once it has stored the
+		// exit and sends an error if it could not.
+		if err := logsrvclient.AwaitClose(ctx, proc, clientConfig(cfg)); err != nil {
+			return fmt.Errorf("upstream did not take the end of the session; keeping cache file: %w", err)
 		}
 
 	case expectAck:

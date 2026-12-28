@@ -233,6 +233,15 @@ func requireNothingFromRefused(t *testing.T, mode, dir string, open opening) {
 	}
 }
 
+// isIOMessage reports whether msg belongs to a session's I/O log.
+func isIOMessage(msg *pb.ClientMessage) bool {
+	switch msg.Type.(type) {
+	case *pb.ClientMessage_TtyoutBuf, *pb.ClientMessage_WinsizeEvent, *pb.ClientMessage_SuspendEvent:
+		return true
+	}
+	return false
+}
+
 func TestInvalidMessagesAreRefusedAlikeAndNeverStored(t *testing.T) {
 	for name, tc := range invalidMessages() {
 		for _, mode := range []string{"local", "relay"} {
@@ -250,8 +259,15 @@ func TestInvalidMessagesAreRefusedAlikeAndNeverStored(t *testing.T) {
 				lh.send(t, tc.msg)
 
 				reply := lh.reply(t)
-				if got := reply.GetError(); got != "Internal Server Error" {
-					t.Errorf("reply = %v, want an Internal Server Error", reply)
+				want := "Internal Server Error"
+				switch {
+				case tc.msg.Type == nil:
+					want = wireUnrecognized
+				case tc.open == eventOpen && isIOMessage(tc.msg):
+					want = wireProtocol
+				}
+				if got := reply.GetError(); got != want {
+					t.Errorf("reply = %v, want the error %q", reply, want)
 				}
 				lh.expectClosed(t)
 				lh.expectReturned(t)
@@ -545,8 +561,7 @@ func TestClientCannotGetAJournalRejectedUpstream(t *testing.T) {
 			lh := startHandler(t, cfg, nil)
 			lh.send(t, openingAccept(ioOpen))
 			lh.reply(t)
-			lh.send(t, ttyoutOf(&pb.TimeSpec{TvSec: 1}, "BEFORE"))
-			if lh.reply(t).GetCommitPoint() == nil {
+			if commitAfter(t, lh, ttyoutOf(&pb.TimeSpec{TvSec: 1}, "BEFORE")).GetCommitPoint() == nil {
 				t.Fatal("no commit point for the output")
 			}
 			lh.send(t, msg)

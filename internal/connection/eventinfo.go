@@ -13,6 +13,7 @@ import (
 type eventInfo struct {
 	strings map[string]string
 	lists   map[string][]string
+	numbers map[string][]int64
 	// incomplete is set when a resumed session's accept could not be read in
 	// full.
 	incomplete bool
@@ -21,8 +22,8 @@ type eventInfo struct {
 // newEventInfo reads an info list as C's evlog_new does: an entry of the wrong
 // type for its key is ignored rather than allowed to displace a good one.
 func newEventInfo(msgs []*pb.InfoMessage) *eventInfo {
-	info := &eventInfo{strings: make(map[string]string), lists: make(map[string][]string)}
-	for _, msg := range msgs {
+	info := &eventInfo{strings: make(map[string]string), lists: make(map[string][]string), numbers: make(map[string][]int64)}
+	for _, msg := range protocol.RecordedInfo(msgs) {
 		switch v := msg.GetValue().(type) {
 		case *pb.InfoMessage_Strval:
 			if v.Strval != "" {
@@ -30,6 +31,10 @@ func newEventInfo(msgs []*pb.InfoMessage) *eventInfo {
 			}
 		case *pb.InfoMessage_Strlistval:
 			info.lists[msg.GetKey()] = protocol.StringList(v.Strlistval)
+		case *pb.InfoMessage_Numlistval:
+			if protocol.TakesNumberList(msg.GetKey()) {
+				info.numbers[msg.GetKey()] = protocol.NumberList(v.Numlistval)
+			}
 		}
 	}
 	return info
@@ -51,5 +56,9 @@ func (i *eventInfo) event(t eventlog.EventType) *eventlog.Event {
 	e.RunArgv = i.lists["runargv"]
 	e.RunEnv = i.lists["runenv"]
 	e.SubmitEnv = i.lists["submitenv"]
+	// C records these with accepts and rejects only.
+	if t == eventlog.Accept || t == eventlog.Reject {
+		e.NumberLists = i.numbers
+	}
 	return e
 }

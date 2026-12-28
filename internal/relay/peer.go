@@ -157,7 +157,7 @@ func createPeerFile(path string, content []byte) (retErr error) {
 	if err := errors.Join(err, tmp.Close()); err != nil {
 		return fmt.Errorf("record the client of the session: %w", err)
 	}
-	if err := os.Rename(tmp.Name(), path); err != nil {
+	if err := renameNoReplace(tmp.Name(), path); err != nil {
 		return fmt.Errorf("record the client of the session: %w", err)
 	}
 	renamed = true

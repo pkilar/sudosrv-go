@@ -4,6 +4,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
 	"runtime"
 	"slices"
 	"strconv"
@@ -98,8 +99,16 @@ func TestFailedPrivilegedExecResumesTracing(t *testing.T) {
 			if len(failed) != tc.fails || failed[0].Exe != resolved(t, su) {
 				t.Errorf("want %d records of a failed exec of %s, got %+v", tc.fails, su, failed)
 			}
-			if got := run.unfollowed(); len(got) != 0 {
-				t.Errorf("recorded as running unfollowed: %+v", got)
+			// One record for each time it was let go, none of them saying
+			// that su ran.
+			got := run.unfollowed()
+			if len(got) != tc.fails {
+				t.Errorf("want %d records of letting go, got %+v", tc.fails, got)
+			}
+			for _, e := range got {
+				if !strings.Contains(e.Unfollowed, "Whether that ran is not recorded") {
+					t.Errorf("record of letting go = %q", e.Unfollowed)
+				}
 			}
 			if strings.Contains(run.output, "Stopped") {
 				t.Errorf("a shell saw the tracer stop a job: %s", run.output)
@@ -154,24 +163,40 @@ func TestReleasedJobIsNotSeenStopped(t *testing.T) {
 	}
 }
 
-// Yama lets an unprivileged tracer attach to its descendants only, so a process
-// that has lost its parent cannot be taken back. The record says what is not
-// known, and does not claim that the program ran.
-func TestFailedPrivilegedExecThatCannotBeTracedAgain(t *testing.T) {
-	su, bash := lookSetuidSu(t), bashPath(t)
-	if scope, err := os.ReadFile("/proc/sys/kernel/yama/ptrace_scope"); err != nil || strings.TrimSpace(string(scope)) != "1" {
-		t.Skipf("needs kernel.yama.ptrace_scope 1: %q, %v", scope, err)
+// refuseReseize makes the kernel appear to refuse to attach again, after the
+// first allowed times.
+func refuseReseize(t *testing.T, allowed int) {
+	t.Helper()
+	prev := reseize
+	reseize = func(tid int) error {
+		if allowed > 0 {
+			allowed--
+			return prev(tid)
+		}
+		return syscall.EPERM
 	}
+	t.Cleanup(func() { reseize = prev })
+}
+
+// A process whose parent has gone stays the recorder's to trace, so it is taken
+// back like any other. Where the kernel refuses, the record says that what became
+// of the exec is not known, also when the tracer stops meanwhile.
+func TestFailedPrivilegedExecOfAnOrphan(t *testing.T) {
+	su, bash := lookSetuidSu(t), bashPath(t)
 	orphan := scriptFile(t, "sleep 0.2; "+failingExec(su)+"sleep 3")
 	for name, tc := range map[string]struct {
-		wait string
-		want string
+		wait    string
+		refused bool
+		want    string
 	}{
-		"while the session goes on": {"sleep 3", "whether it ran is not known"},
-		// Nothing may be left unreported when the tracer stops.
-		"as the session ends": {"sleep 0.4", "setuid program"},
+		"taken back":                                {"sleep 3", false, "setuid program"},
+		"refused while the session goes on":         {"sleep 3", true, "cannot be traced again"},
+		"the session ends before it is looked into": {"sleep 0.4", true, ""},
 	} {
 		t.Run(name, func(t *testing.T) {
+			if tc.refused {
+				refuseReseize(t, 0)
+			}
 			// The inner shell exits at once, which orphans its job.
 			run := runTraced(t, exec.Command(bash, "-c",
 				bash+" -c '"+bash+" "+orphan+" >/dev/null 2>&1 &'; "+tc.wait))
@@ -181,14 +206,31 @@ func TestFailedPrivilegedExecThatCannotBeTracedAgain(t *testing.T) {
 					about = append(about, e)
 				}
 			}
-			if len(about) != 1 || !strings.Contains(about[0].Unfollowed+about[0].Failed, tc.want) {
+			// The record of letting go, and what was learnt afterwards.
+			if len(about) == 0 || !strings.Contains(about[0].Unfollowed, "Whether that ran is not recorded") {
 				t.Fatalf("records of su = %+v", about)
 			}
-			if strings.Contains(about[0].Unfollowed, "replaced the session's shell") {
+			last := about[len(about)-1]
+			if tc.want != "" && (len(about) != 2 || !strings.Contains(last.Unfollowed+last.Failed, tc.want)) {
+				t.Fatalf("records of su = %+v", about)
+			}
+			if tc.want != "" && (last.Failed == "") != tc.refused {
+				t.Errorf("records of su = %+v", about)
+			}
+			if strings.Contains(about[0].Unfollowed, "session's own shell") {
 				t.Errorf("the session's shell was not replaced: %q", about[0].Unfollowed)
 			}
 		})
 	}
+}
+
+func imageNow(t *testing.T, pid int) image {
+	t.Helper()
+	img, err := imageOf(pid, strconv.IntSize/8)
+	if err != nil {
+		t.Skipf("cannot read the image of a child: %v", err)
+	}
+	return img
 }
 
 // startSleeper is a process that stays in one system call.
@@ -218,27 +260,41 @@ func startSleeper(t *testing.T) (*exec.Cmd, uint64) {
 func TestWhatBecameOfAReleasedExec(t *testing.T) {
 	cmd, sleeping := startSleeper(t)
 	pid := cmd.Process.Pid
-	exe, err := os.Readlink("/proc/" + strconv.Itoa(pid) + "/exe")
-	if err != nil {
-		t.Fatal(err)
-	}
+	before := imageNow(t, pid)
 	// seen is a release of the sleeper that has found nothing changed.
 	seen := func() releasedExec {
-		return releasedExec{tid: pid, pid: pid, exe: exe, creds: credentials(pid), target: "/elsewhere",
-			abi: execABI{execve: sleeping + 1000, execveat: sleeping + 1001}, deadline: time.Now().Add(time.Hour)}
+		return releasedExec{tid: pid, pid: pid, before: before, target: "/elsewhere",
+			abi: execABI{execve: sleeping + 1000, execveat: sleeping + 1001, word: strconv.IntSize / 8}, deadline: time.Now().Add(time.Hour)}
 	}
 	for name, tc := range map[string]struct {
 		change func(*releasedExec)
 		want   execResult
 	}{
-		"in another call":     {func(*releasedExec) {}, execFailed},
-		"other credentials":   {func(r *releasedExec) { r.creds = "0" }, execRan},
-		"the target runs":     {func(r *releasedExec) { r.target, r.exe = exe, "/before" }, execRan},
-		"target ran before":   {func(r *releasedExec) { r.target = exe }, execFailed},
-		"no such process":     {func(r *releasedExec) { r.pid, r.tid = 1<<30, 1<<30 }, execRan},
-		"the thread has gone": {func(r *releasedExec) { r.tid = 1 << 30 }, execRan},
+		"in another call": {func(*releasedExec) {}, execFailed},
+		"the privilege the file grants": {func(r *releasedExec) {
+			r.grant = grant{setuid: true, uid: uint32(os.Getuid())}
+		}, execRan},
+		"the group the file grants": {func(r *releasedExec) {
+			r.grant = grant{setgid: true, gid: uint32(os.Getgid())}
+		}, execRan},
+		"capabilities it did not have": {func(r *releasedExec) {
+			r.grant = grant{caps: true, capsBefore: "another set"}
+		}, execRan},
+		"not the user the file grants": {func(r *releasedExec) {
+			r.grant = grant{setuid: true, uid: uint32(os.Getuid()) + 1, setgid: true, gid: uint32(os.Getgid()) + 1}
+		}, execFailed},
+		"another file runs":       {func(r *releasedExec) { r.before.ino++ }, execOther},
+		"the same file run again": {func(r *releasedExec) { r.before.random[0] ^= 1 }, execOther},
+		"nothing to compare with": {func(r *releasedExec) { r.before.readable = false }, execUnknown},
+		"no such process":         {func(r *releasedExec) { r.pid, r.tid = 1<<30, 1<<30 }, execUnknown},
+		// A thread that execs takes over the process id.
+		"the thread has gone": {func(r *releasedExec) { r.tid = 1 << 30 }, execFailed},
 		"still in execve":     {func(r *releasedExec) { r.abi.execve = sleeping }, execPending},
 		"still in execveat":   {func(r *releasedExec) { r.abi.execveat = sleeping }, execPending},
+		"a new image, still in execve": {func(r *releasedExec) {
+			r.before.ino++
+			r.abi.execve = sleeping
+		}, execPending},
 		"in execve too long": {func(r *releasedExec) {
 			r.abi.execve, r.deadline = sleeping, time.Now().Add(-time.Second)
 		}, execUnknown},
@@ -264,6 +320,20 @@ func TestWhatBecameOfAReleasedExec(t *testing.T) {
 	if got := r.result(); got != execFailed {
 		t.Errorf("stopped on the way out of execve: result = %d, want %d", got, execFailed)
 	}
+
+	// Stopped, held and in execve is where it was let go to stop. Children's
+	// work it did not have then says it has run since.
+	r.held, r.reaped = true, reapedWork(pid)
+	if nr, ok := currentSyscall(pid); ok {
+		r.abi.execve = nr
+		if !r.heldThrough() {
+			t.Error("a process still stopped in execve is not held through")
+		}
+		r.reaped = "another"
+		if r.heldThrough() {
+			t.Error("held through, though it waited for a child since")
+		}
+	}
 }
 
 // An exec still unsettled when the tracer stops is never recorded as traced
@@ -271,10 +341,7 @@ func TestWhatBecameOfAReleasedExec(t *testing.T) {
 func TestExecAbandonedByTheTracer(t *testing.T) {
 	cmd, sleeping := startSleeper(t)
 	pid := cmd.Process.Pid
-	exe, err := os.Readlink("/proc/" + strconv.Itoa(pid) + "/exe")
-	if err != nil {
-		t.Fatal(err)
-	}
+	before := imageNow(t, pid)
 	stateIs := func(want string) {
 		t.Helper()
 		for deadline := time.Now().Add(5 * time.Second); !strings.HasPrefix(procStatus(pid, "State"), want); {
@@ -285,8 +352,8 @@ func TestExecAbandonedByTheTracer(t *testing.T) {
 		}
 	}
 	release := func() *releasedExec {
-		return &releasedExec{tid: pid, pid: pid, exe: exe, creds: credentials(pid), target: "/elsewhere",
-			privilege: "setuid", abi: execABI{execve: sleeping, execveat: sleeping}, held: true,
+		return &releasedExec{tid: pid, pid: pid, before: before, target: "/elsewhere",
+			privilege: "setuid", abi: execABI{execve: sleeping, execveat: sleeping, word: strconv.IntSize / 8}, held: true,
 			deadline: time.Now().Add(100 * time.Millisecond)}
 	}
 
@@ -294,8 +361,8 @@ func TestExecAbandonedByTheTracer(t *testing.T) {
 		t.Fatal(err)
 	}
 	stateIs("T")
-	got := release().abandoned(false)
-	if got.Failed != "" || !strings.Contains(got.Unfollowed, "not traced again") {
+	got := release().abandoned()
+	if got.Failed != "" || !strings.Contains(got.Unfollowed, "before it could trace this process again") {
 		t.Errorf("failed exec: %+v", got)
 	}
 	stateIs("S")
@@ -304,18 +371,19 @@ func TestExecAbandonedByTheTracer(t *testing.T) {
 	// fresh process: the stop changed the call the first one is in.
 	cmd, sleeping = startSleeper(t)
 	pid = cmd.Process.Pid
+	before = imageNow(t, pid)
 	started := time.Now()
-	got = release().abandoned(true)
+	got = release().abandoned()
 	if waited := time.Since(started); waited < 100*time.Millisecond || waited > releaseDeadline {
 		t.Errorf("waited %v", waited)
 	}
-	if !strings.Contains(got.Unfollowed, "whether it ran is not known") {
+	if !strings.Contains(got.Unfollowed, "before it could trace this process again") {
 		t.Errorf("unresolved exec: %+v", got)
 	}
 
 	ran := release()
-	ran.creds = "0"
-	if got := ran.abandoned(false); got.Unfollowed != "setuid program" {
+	ran.grant = grant{setuid: true, uid: uint32(os.Getuid())}
+	if got := ran.abandoned(); got.Failed != "" || got.Instead != "" || got.Unfollowed == "" {
 		t.Errorf("exec that ran: %+v", got)
 	}
 }
@@ -335,24 +403,33 @@ func TestSharesParentsGroup(t *testing.T) {
 	}
 }
 
+// The record of letting go does not say that the program ran, and only a record
+// of what was seen says more.
 func TestReleasedExecRecords(t *testing.T) {
-	r := &releasedExec{privilege: "setuid", ev: ExecEvent{PID: 7, Argv: []string{"su"}}}
+	r := &releasedExec{privilege: "setuid", target: "/usr/bin/su", ev: ExecEvent{PID: 7, Argv: []string{"su"}}}
+	const ran = "let go before an exec of the setuid program /usr/bin/su. Whether that ran is not recorded, and " +
+		"what this process and its children run from here on is not in this log unless a later line shows it"
+	const shell = ". This is the session's own shell, so the command log ends here unless a later line shows otherwise"
 	for name, tc := range map[string]struct {
-		result             execResult
-		top                bool
-		unfollowed, failed string
+		got  ExecEvent
+		want ExecEvent
 	}{
-		"ran":                  {execRan, false, "setuid program", ""},
-		"replaced the shell":   {execRan, true, "setuid program; it replaced the session's shell, so the command log ends here", ""},
-		"failed":               {execFailed, false, "", "setuid program"},
-		"the shell's failed":   {execFailed, true, "", "setuid program"},
-		"unknown":              {execUnknown, false, "setuid program; whether it ran is not known and the process is not traced again; the command log of this process ends here", ""},
-		"unknown of the shell": {execUnknown, true, "setuid program; whether it ran is not known and the process is not traced again; the command log ends here", ""},
+		"let go":            {r.letGo(false), ExecEvent{Unfollowed: ran}},
+		"the session's own": {r.letGo(true), ExecEvent{Unfollowed: ran + shell}},
+		"failed":            {r.failed(), ExecEvent{Failed: "setuid program"}},
+		"cannot be traced": {r.untraceable(), ExecEvent{Unfollowed: "it did not get the privilege of the setuid " +
+			"program /usr/bin/su and cannot be traced again: what this process and its children run is not in this log"}},
+		"another thread's": {r.kept(), ExecEvent{Unprivileged: "setuid program /usr/bin/su: not let go, " +
+			"because another thread of this process is, so this exec is traced"}},
 	} {
-		got := r.event(tc.result, tc.top)
-		if got.Unfollowed != tc.unfollowed || got.Failed != tc.failed || got.PID != 7 {
-			t.Errorf("%s: %+v", name, got)
+		tc.want.PID, tc.want.Argv = 7, []string{"su"}
+		if !reflect.DeepEqual(tc.got, tc.want) {
+			t.Errorf("%s: %+v, want %+v", name, tc.got, tc.want)
 		}
+	}
+	r.doubt = true
+	if got := r.letGo(false); got.Unsure != unsure {
+		t.Errorf("a path that could be changed: %+v", got)
 	}
 }
 

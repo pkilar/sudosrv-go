@@ -113,11 +113,11 @@ func (s *mockServer) serve() {
 			s.ttyout.Write(m.TtyoutBuf.GetData())
 			s.io = append(s.io, ioRecord{"ttyout", messageDelay(msg), len(m.TtyoutBuf.GetData())})
 			s.mu.Unlock()
-			// The real server emits a commit point on the FIRST I/O event and
-			// every ACK_FREQUENCY after (internal/storage writeIoEntry), so one
-			// is very likely already queued when the client sends its exit. The
-			// mock reproduces that: without it, nothing here would notice a
-			// client that returns on the first commit point it sees.
+			// The real server emits commit points on a timer while the session
+			// runs (ACK_FREQUENCY), so one may already be queued when the client
+			// sends its exit. The mock reproduces that: without it, nothing here
+			// would notice a client that returns on the first commit point it
+			// sees.
 			if !sentInterim {
 				sentInterim = true
 				_ = proc.WriteServerMessage(&pb.ServerMessage{

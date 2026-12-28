@@ -5,6 +5,7 @@ package logshell
 
 import (
 	"os"
+	"syscall"
 	"testing"
 
 	"go.uber.org/goleak"
@@ -20,6 +21,12 @@ import (
 // a test that failed to close its end of the pty would accumulate one per run,
 // and goleak is what says so.
 func TestMain(m *testing.M) {
+	// Before anything else, so that neither the tests nor the helper processes
+	// they re-execute write to the machine's system log.
+	SystemLog = testSystemLog.open
+	// The spools tests journal into are their temporary directories, which a
+	// permissive umask would leave untrusted.
+	syscall.Umask(0o022)
 	// A test that hands survivors of a session to the detached expiry supervisor
 	// re-executes THIS binary (/proc/self/exe) with the supervisor's arguments.
 	// Run the supervisor, not the whole test suite again.

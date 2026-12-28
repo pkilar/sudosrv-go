@@ -153,34 +153,39 @@ func TestRelayMessageIsInJournalWhenHandled(t *testing.T) {
 	}
 }
 
+// What a commit_point covers is on disk: the records once Commit returns, for
+// the ones sent while the session runs, and the whole journal before the exit is
+// answered.
 func TestRelayCommitPointFollowsFsync(t *testing.T) {
 	s := newJournalSession(t)
 	f := &faultyFile{}
 	injectFaults(s, f)
 
-	commit := func(msg *pb.ClientMessage) {
-		t.Helper()
-		resp, err := s.HandleClientMessage(msg)
-		if err != nil {
-			t.Fatalf("HandleClientMessage: %v", err)
+	for _, data := range []string{"first", "second"} {
+		if resp, err := s.HandleClientMessage(secTtyout(data)); err != nil || resp != nil {
+			t.Fatalf("output: resp=%v err=%v", resp, err)
 		}
-		if resp.GetCommitPoint() == nil {
-			t.Fatalf("no commit point for %T", msg.Type)
+		if !f.unsynced {
+			t.Fatal("the record was synced with no commit point to cover it")
+		}
+		if err := s.Commit(); err != nil {
+			t.Fatalf("Commit: %v", err)
 		}
 		if f.unsynced {
-			t.Errorf("commit point for %T returned with unsynced records", msg.Type)
+			t.Errorf("Commit returned with %q unsynced", data)
 		}
 	}
 
-	commit(secTtyout("first")) // the first I/O is acknowledged at once
-	if resp, err := s.HandleClientMessage(secTtyout("throttled")); err != nil || resp != nil {
-		t.Fatalf("throttled message: resp=%v err=%v", resp, err)
+	resp, err := s.HandleClientMessage(exitMsg())
+	if err != nil || resp.GetCommitPoint() == nil {
+		t.Fatalf("exit: resp=%v err=%v", resp, err)
 	}
-	s.mu.Lock()
-	s.lastCommitTime = s.lastCommitTime.Add(-commitPointInterval)
-	s.mu.Unlock()
-	commit(secTtyout("periodic"))
-	commit(exitMsg())
+	if f.unsynced {
+		t.Error("commit point for the exit returned with unsynced records")
+	}
+	if err := s.Commit(); err == nil {
+		t.Error("Commit after the exit succeeded")
+	}
 }
 
 func TestRelayNoCommitPointAfterJournalFailure(t *testing.T) {
@@ -228,6 +233,9 @@ func TestRelayNoCommitPointAfterJournalFailure(t *testing.T) {
 				}
 
 				resp, err := s.HandleClientMessage(trigger.msg)
+				if err == nil && trigger.msg.GetExitMsg() == nil {
+					err = s.Commit()
+				}
 				if resp != nil || !errors.Is(err, fault.want) {
 					t.Fatalf("failing call: resp=%v err=%v, want no response and %v", resp, err, fault.want)
 				}
@@ -240,6 +248,9 @@ func TestRelayNoCommitPointAfterJournalFailure(t *testing.T) {
 				var size int64
 				if !fault.closeFile {
 					size = fileSize(t, journalOnDisk(s))
+				}
+				if err := s.Commit(); err == nil {
+					t.Error("Commit after the failure succeeded")
 				}
 				later := append(everyKind(), ioAccept())
 				for _, msg := range later {
@@ -321,7 +332,11 @@ func TestRelayNoCommitPointWhenDirectoryCannotBeSynced(t *testing.T) {
 		if err := os.RemoveAll(filepath.Dir(s.cacheFileName)); err != nil {
 			t.Fatalf("remove cache directory: %v", err)
 		}
-		if resp, err := s.HandleClientMessage(msg); resp != nil || !errors.Is(err, fs.ErrNotExist) {
+		resp, err := s.HandleClientMessage(msg)
+		if err == nil && msg.GetExitMsg() == nil {
+			err = s.Commit()
+		}
+		if resp != nil || !errors.Is(err, fs.ErrNotExist) {
 			t.Errorf("%T: resp=%v err=%v, want no response and %v", msg.Type, resp, err, fs.ErrNotExist)
 		}
 	}

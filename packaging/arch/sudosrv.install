@@ -10,12 +10,36 @@
 #
 # What is left is the part no hook can decide: whether a running daemon should
 # be restarted, and stopping it before removal.
+#
+# One exception: the configuration may hold api.auth_token, so it is shipped
+# 0640, and the daemon needs the service group on it before it can read it. The
+# account hook runs only after this script, so the account is created here first.
+#
+# A file pacman just extracted is root:root 0640 and gets the group. An edited
+# file that pacman kept still has its own owner and mode, and is left alone.
+_restrict_config() {
+    systemd-sysusers sudosrv.conf
+    for f in /etc/sudosrv/config.yaml /etc/sudosrv/config.yaml.pacnew; do
+        [ -f "$f" ] && [ ! -L "$f" ] || continue
+        case $(stat -c '%U:%G:%a' "$f") in
+        root:root:640)
+            chgrp sudosrv "$f"
+            ;;
+        *[4567])
+            echo ":: $f is world-readable. If it holds a secret, run:"
+            echo "::   chgrp sudosrv $f && chmod 0640 $f"
+            ;;
+        esac
+    done
+}
 
 post_install() {
+    _restrict_config
     echo ":: Enable and start the service with: systemctl enable --now sudosrv.service"
 }
 
 post_upgrade() {
+    _restrict_config
     if systemctl is-active --quiet sudosrv.service; then
         echo ":: Restarting sudosrv.service..."
         systemctl restart sudosrv.service

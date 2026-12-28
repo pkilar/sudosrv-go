@@ -33,6 +33,9 @@ addFilter("spelling-error")
 addFilter("non-standard-uid")
 addFilter("non-standard-gid")
 
+# The configuration may hold api.auth_token, so it is 0640 root:sudosrv.
+addFilter("non-readable /etc/sudosrv/config.yaml")
+
 # 0700 on /var/log/sudosrv and /var/spool/sudosrv-cache is deliberate, and is
 # justified at the %files entry in sudosrv.spec: these hold complete terminal
 # transcripts of privileged sessions, and the directory names alone disclose who

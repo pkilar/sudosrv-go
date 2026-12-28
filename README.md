@@ -2,17 +2,19 @@
 
 [![CI][ci-badge]][ci] [![golangci-lint][golangci-lint-badge]][golangci-lint] [![Go Reference][pkg.go.dev-badge]][pkg.go.dev] [![License: Apache 2.0][license-badge]][license]
 
-A high-performance, standalone I/O log server for sudo, written in Go. It is a fully compatible alternative to sudo's native `sudo_logsrvd`, capable of receiving and processing I/O logs from any sudo client (version 1.9.0+).
+A standalone I/O log server for sudo, written in Go. It is an alternative to sudo's native `sudo_logsrvd` that speaks the same protocol, so it receives logs from sudo clients (version 1.9.0+). It does not have every `sudo_logsrvd` option and differs on purpose in places; [CONFORMANCE.md](docs/logsrvd-reference/CONFORMANCE.md) lists how.
 
-The server captures complete transcripts of user sessions run via sudo, including all terminal input and output, providing a tool for security auditing, forensic analysis, and troubleshooting.
+Upgrading from an earlier release? Read [the upgrade notes](docs/upgrade-notes.md) first: some configurations that used to work are now refused.
+
+The server stores what the sudo client sends about a command: who ran what, and, when I/O logging is on, its terminal input and output (password input is masked by default). It is meant for security auditing, forensic analysis, and troubleshooting.
 
 ## Features
 
 - **Protocol Compatibility**: Implements the `sudo_logsrv.proto` protocol buffer specification used by sudo for remote logging. Strings are accepted as arbitrary bytes, as sudo sends them (a command argument or working directory need not be UTF-8): file names on disk and relayed messages keep the bytes, and text records name each invalid byte (see [Strings That Are Not UTF-8](#strings-that-are-not-utf-8)).
 - **Dual-Mode Operation**:
-  - **Local Storage Mode**: Saves I/O logs to the local filesystem in a format **100% compatible with `sudoreplay`**.
+  - **Local Storage Mode**: Saves I/O logs to the local filesystem in the format `sudoreplay` reads.
   - **Relay Mode**: Forwards logs to an upstream `sudo_logsrvd` or compatible server with **store-and-forward caching** and exponential backoff reconnection to handle network interruptions without data loss.
-- **Full Escape Sequence Support**: Implements all standard sudoers escape sequences for log path customization (`%{user}`, `%{seq}`, `%{epoch}`, `%{command}`, etc.).
+- **Escape Sequences**: Log paths can be built from the sudoers `%{...}` escapes and the common `strftime` conversions (`%{user}`, `%{seq}`, `%{epoch}`, `%{command}`, etc.).
 - **Password Filtering**: Automatically masks password input in captured sessions (enabled by default).
 - **Secure Communication**: Supports TLS for encrypting log streams in transit. Dual TCP/TLS listeners can run simultaneously.
 - **Packaging**: Debian (`.deb`), RPM, and Arch Linux packages with systemd service units included.
@@ -68,7 +70,8 @@ make run CONFIG=/etc/sudosrv/config.yaml
 
 ```
 -config=<path>       Path to configuration file (default: config.yaml)
--log-level=<level>   Log level: debug, info, warn, error
+-log-level=<level>   Log level: debug, info, warn, error (overrides the configured
+                     level, across reloads too)
 -version             Print version and exit
 -help                Print usage and exit
 -dry-run             Validate configuration and exit without starting
@@ -102,7 +105,8 @@ server:
   # tls_cert_file: "/etc/sudosrv/server.crt"
   # tls_key_file: "/etc/sudosrv/server.key"
   # tls_check_peer: false         # require + verify client certificates (mutual TLS)
-  # tls_cacert_file: "/etc/sudosrv/ca.pem"# CA bundle for them; empty = system trust store
+  # tls_cacert_file: "/etc/sudosrv/ca.pem"# CA bundle for them; required with tls_check_peer
+  # tls_check_peer_system_roots: false # trust every system CA instead of a bundle
   # idle_timeout: 30m             # off by default; see note below
   # server_timeout: 30s           # write deadline, and time to the first Accept (default 30s)
   server_operational_log_level: "info"
@@ -121,6 +125,7 @@ local_storage:
   # Anything else, or a value above 0777, is refused. So is a mode that lets the
   # group write (sudo_logsrvd would accept it).
   # compress: false
+  # fsync_on_commit: false       # see "What a commit point guarantees"
   # password_filter: true
   # passprompt_regex:            # REPLACES the built-in prompt set when present
   #   - "[Pp]assword[: ]*"
@@ -137,15 +142,58 @@ local_storage:
 # continued)"; removing each message's prefix and joining them gives the line
 # (short of the space at a break if the syslog daemon trims trailing spaces).
 # A json record is sent as one message, so raise your syslog daemon's maximum
-# message size to keep large ones whole.
-# Reloading the configuration loses no event: it waits for the ones being
-# written. A syslog daemon that is slow but still reading loses none either:
-# events wait their turn, and a reload or a shutdown waits for them. One that
-# has taken nothing for 10 seconds counts as stopped: the event being sent and
-# those waiting behind it are given up.
+# message size (rsyslog's default is 8 KiB) to keep large ones whole. Its keys
+# come in a fixed order, what identifies the command (event, timestamp, tsid,
+# users, host, command) first and runargv, runenv and submitenv last, so that a
+# daemon that cuts a record cuts the client's lists. A message the syslog
+# socket itself will not take, json or sudo format, is split until it does.
+# A syslog daemon that is slow but still reading loses no event: they wait their
+# turn. One that has taken nothing for 10 seconds counts as stopped: the event
+# being sent and those waiting behind it are given up.
+# A reload and a shutdown are bounded however the destination behaves. Events
+# logged from then on go to the new one at once (during a shutdown they are
+# reported instead),
+# and the old one has 10 seconds for those already on their way to it; what it
+# has not taken by then is given up, however busy it is. A reload can therefore
+# put a new event ahead of an older one of another session; the events of one
+# session keep their order. A write that cannot be interrupted, as to a logfile
+# on a hung mount, is reported after one second more and may still arrive.
 # An event the destination does not take is written, with its record, at ERROR
-# in the daemon's own log. That log then holds what the event log would have,
-# for json including the environments, so restrict who reads it too.
+# in the daemon's own log, and counted in eventlog_write_failures on the
+# periodic metrics line. A record, or a submitting user's name, of more than
+# 64 KiB is cut there, followed by "[cut: N bytes in all]". What a cut takes is
+# the end of what stands last: the command and its arguments in a sudo record,
+# the argument and environment lists in a json one. Every other field stands
+# ahead of them and is kept, unless a client has made one of those that long.
+# While a destination is being replaced or closed, that reporting is bounded:
+# - 4 MiB of records are repeated in full; each event after that gets a short
+#   line with its time, submit user and host, tsid and command (256 bytes of
+#   each), and record_bytes and record_sha256, the length and SHA-256 of the
+#   record the full report would have carried (the "record" value, uncut), to
+#   match a copy kept elsewhere;
+# - it ends at most 5 seconds after those 11 (10 to drain, 1 for such a write),
+#   and one last line says how many events were not reported at all. So a reload
+#   or a shutdown takes at most 16 seconds for the event log, however slow the
+#   destination and the daemon's log are; a slow daemon log can cost records.
+# Delivery is reported at least once, not exactly once: an event can be both
+# partly or wholly at the destination and in the daemon's log. That is so for a
+# split syslog record of which only the first messages went (the report says how
+# many), and for a write that did not return.
+# THE DAEMON'S OWN LOG CAN THEREFORE HOLD WHAT THE EVENT LOG WOULD HAVE:
+# commands with their arguments and, with log_format json, the environments,
+# with any secrets in them. Its permissions matter as much as the event log's.
+# The event log is not synced to disk (nor is sudo_logsrvd's): a crash of the
+# host can lose the last events written.
+# A record that could only be partly written to the logfile, as on a full disk,
+# is reported like any other failure, and the next one starts on a line of its
+# own. To see how the file ends, it is opened for reading as well where its
+# permissions allow.
+# The sudo format writes control characters, C1 (U+0080 to U+009F) and DEL
+# included, as #ooo, and a semicolon in a value that would read as the " ; "
+# between fields as #073. COMMAND is last and keeps its semicolons.
+# The json format, and the daemon's own log, write DEL, the C1 controls, U+2028
+# and U+2029 as JSON escapes, so that each record is one line to every reader;
+# the values parse back unchanged.
 # The logfile must be a regular file (not a FIFO or a device). One that another
 # process keeps locked is written after 10 seconds without the lock.
 # On shutdown the event log is closed last, once the connections have finished.
@@ -166,7 +214,7 @@ local_storage:
 #   connect_timeout: 15s           # bounds the dial only
 #   response_timeout: 30s          # how long the upstream may take to answer
 #   relay_cache_directory: "/var/log/gosudo-relay-cache"
-#   reconnect_attempts: -1         # -1 = infinite
+#   reconnect_attempts: -1         # -1 = infinite, 0 = only once, at the next start
 #   require_upstream: false        # true = refuse commands when upstream is down
 #   tls_cert_file: "/etc/sudosrv/relay.crt"# client cert presented upstream (inherits server's)
 #   tls_key_file: "/etc/sudosrv/relay.key"# (inherits server's)
@@ -177,7 +225,7 @@ local_storage:
 # empty) to disable. See "Management API" below for endpoint details.
 # api:
 #   listen_address: "127.0.0.1:30345"
-#   auth_token_file: "/etc/sudosrv/api.token"
+#   auth_token_file: "/etc/sudosrv/api.token" # see "Token" below
 #   # tls_cert_file: "api.crt"
 #   # tls_key_file:  "api.key"
 ```
@@ -264,8 +312,19 @@ Nor does a run outside the systemd unit's sandbox show what the sandbox makes re
 `tls_check_peer: true` makes a client certificate **mandatory** on the TLS listener: a
 peer that presents none is rejected during the handshake, not merely recorded as
 unverified. `tls_cacert_file` names the CA bundle those certificates are verified
-against; leaving it empty uses the platform trust store, which is almost never what you
-want here — name the CA that issues your sudo hosts' certificates.
+against: name the CA that issues your sudo hosts' certificates.
+
+**Upgrade note: the bundle is now required.** `tls_check_peer: true` without
+`tls_cacert_file` is a configuration error. It used to verify against the platform
+trust store, where any certificate a public CA has issued to anyone passes. If that is
+really what you want, say so with `tls_check_peer_system_roots: true`; the setting has
+no effect when a bundle is named. `sudo_logsrvd` uses the system store without being
+asked.
+
+**TLS 1.2 cipher suites.** Only forward-secret AEAD suites (GCM, CHACHA20-POLY1305) are
+negotiated, whether or not `tls_ciphers_v12` is set; a list that names a CBC suite is
+refused, and so is one that names a TLS 1.3 suite, since TLS 1.3 suites are not
+configurable. This matters only with `tls_min_version: "1.2"`.
 
 It is **off by default**, matching `sudo_logsrvd`, whose `tls_checkpeer` also defaults to
 false. Turning it on rejects every client that is not already provisioned with a
@@ -346,6 +405,9 @@ local cache grew.
 
 ### Reloading the configuration (SIGHUP)
 
+A SIGHUP that arrives while the daemon is still starting is acted on once it has started.
+A level given with `-log-level` is not replaced by the configured one.
+
 Every SIGHUP reads the configuration file again and, when a TLS listener is configured,
 the TLS certificate, key and CA bundle as well, whether or not their paths changed. So
 rotating the CA bundle is: replace the file, then reload. A CA removed from the bundle
@@ -357,9 +419,18 @@ A reload is all or nothing. If anything in it fails (the file does not load or v
 a TLS file cannot be read or parsed, the event log cannot be opened, a new listen
 address cannot be bound, the log level is unknown), the reload is rejected, the error is
 logged and the whole previous configuration stays in force: listeners, TLS settings,
-event log and log level. The one thing a rejected reload still does is reopen the event
+event log and log level. A change to `server.mode`, `server.max_connections`,
+`api.listen_address`, the API token settings or the API certificate paths needs
+a restart, and rejects the reload in the same way. The one thing a rejected reload still does is reopen the event
 logfile in force, so that logrotate's reload keeps working while the file holds a
 mistake. A logfile that only the rejected configuration names is not created.
+
+In relay mode, `relay_cache_directory` cannot change at runtime: the reload logs a
+`WARN` naming it and keeps the directory in use. A restart applies it, and does
+not move the journals left in the old one. Other `relay` settings, such as
+`upstream_host`, apply to sessions that start after the reload. Journals already
+waiting for delivery, those found at startup included, keep the settings they had
+until a restart, and a `WARN` names the keys that changed.
 Replace a CA bundle atomically (write a new file, then rename it
 into place): a bundle cut short after its first certificate still parses.
 
@@ -454,7 +525,10 @@ The journal is what the server's acknowledgements rest on:
 Journals are delivered at most eight at a time, so an outage, or the backlog
 that follows it, does not open a connection per session. A finished session
 queues its journal, which is sent at once while fewer than eight deliveries are
-under way. One that fails is queued again after an exponential backoff with
+under way. No more than four of the eight are of unfinished sessions (below),
+each of which keeps its place while it waits for commit points, so a burst of
+abandoned sessions does not hold back finished ones; the rest of the burst waits
+its turn. One that fails is queued again after an exponential backoff with
 jitter, from about a second up to `max_reconnect_interval`, for as long as
 `reconnect_attempts` allows. An upstream that is slow to answer therefore delays
 the journals behind it; `journals_waiting` shows how many there are. Orphan
@@ -489,7 +563,17 @@ journals below, check them for records that did not reach the upstream, and
 delete them yourself. The startup line counts the copies as `cut`.
 
 A journal is deleted only once it has been read to its end and delivered. One
-that cannot get that far is renamed and kept, and nothing retries or removes it:
+that cannot get that far is renamed and kept, and nothing retries or removes it.
+No rename in the cache directory replaces a file. Where a name is taken, the
+journal gets a numbered one (`<uuid>.2.log`, `<uuid>.2.log.rejected`), which is
+delivered, counted or left alone as the name without the number would be. So the
+cache directory needs a filesystem that has hard links or `RENAME_NOREPLACE`:
+at startup, and with `-validate` and `-dry-run`, relay mode tries the rename
+there once and refuses a directory that has neither. (The report-only modes skip
+a directory that does not exist yet or that they may not write to.) Where only
+hard links work, a journal is renamed by linking it and removing the old name.
+If a crash in between leaves a parked journal with its `*.log` name as well,
+the next start removes that name with a `WARN` and does not send it.
 
 - `*.log.incomplete`: an I/O session with no `ExitMessage` whose records the
   upstream has confirmed (see below), or a journal with a
@@ -510,21 +594,26 @@ for as long as the upstream is getting somewhere: a commit point later than any
 before it, or (on Linux) more data acknowledged, starts `response_timeout` over.
 A repeated or earlier commit point does not. A delivery that makes no progress
 for that long fails, gives up its place among the eight and is retried behind the
-journals that have not been tried. `logsh` waits for its server by the same rule.
+journals that have not been tried. However it progresses, no wait for one commit
+point lasts more than 5 minutes (or `response_timeout`, if that is longer), so
+that an upstream that sends ever later commit points, none of them covering the
+session, cannot keep its place for good. `logsh` waits for its server by the
+same rules.
 
 **Sending an unfinished I/O session.** Nothing sends a parked journal again, so
 before an I/O session with no `ExitMessage` is parked the upstream has to show
 that it has all of it. The relay sends the records, holds the last I/O record
 until the upstream has sent no new commit point for 11 seconds, then waits for a
 commit point that covers that record and for a clean close, as for an event-only
-session (below). The pause is there because a server of this project sends a
-commit point only as it stores a record at least 10 seconds after the previous
-one. A session with two or more I/O records therefore takes about 11 seconds to
-deliver to such a server and about 30 to `sudo_logsrvd`, occupying one of the
-eight deliveries that can run at once.
+session (below). The pause is there for earlier releases of this server, which
+send a commit point only as they store a record at least 10 seconds after the
+previous one. A session with two or more I/O records takes about 30 seconds to
+deliver, to this server or to `sudo_logsrvd`, and one with a single record about
+20 to this server and 10 to `sudo_logsrvd`, occupying one of the eight
+deliveries that can run at once.
 
 If the upstream refuses the session the journal is parked as `*.log.rejected`.
-If it makes no progress towards that commit point for `response_timeout` plus 10
+If it makes no progress towards that commit point for `response_timeout` plus 20
 seconds, does not close the connection, or resets it, the journal stays
 `*.log` and is sent again from the start under the usual retry rules. Each
 attempt is a new session to the upstream, so it can then hold more than one copy
@@ -532,12 +621,21 @@ of it, under different log IDs, some of them partial; the relay logs a `WARN`
 with the number of times the journal has been sent. (`sudo_logsrvd` as a relay
 never forwards a journal without an `ExitMessage`.)
 
+**Deleting a finished journal.** The final commit point of an I/O session covers
+its elapsed time, which its `ExitMessage` adds nothing to: a commit point sent
+before the upstream stored the exit looks the same. So after it the relay also
+waits for the upstream to close the connection, by the rules below. An error
+there parks the journal as `*.log.rejected`; anything else but a clean close
+keeps it for another attempt.
+
 The upstream acknowledges nothing for an event-only session (one with I/O
 logging off), a reject or an alert. After sending one the relay ends its side of
 the connection and waits for the upstream to close it. The upstream gets
 `response_timeout`, plus 100ms for each record sent, since it stores them one at
 a time, and on Linux `response_timeout` again for as long as it goes on
-acknowledging data. Each time a journal is sent and not confirmed, a `WARN`
+acknowledging data. The whole wait ends after 5 minutes (or `response_timeout`,
+if that is longer), so that an upstream that never closes cannot hold one of the
+eight deliveries for longer; the journal is kept and sent again. Each time a journal is sent and not confirmed, a `WARN`
 says how many times that has happened since the daemon started: a number that
 keeps growing means the upstream is being sent the same records over and over.
 The journal is deleted only if the close is clean and the upstream's TCP stack
@@ -549,6 +647,22 @@ journal for another attempt, so the upstream can receive such a session twice. A
 TLS terminator in front of the upstream that drops connections without
 `close_notify` makes every such journal stay and be resent.
 
+With `reconnect_attempts: -1`, the default, an upstream or a TLS-terminating
+proxy that never closes cleanly receives a new copy of such a session on every
+attempt, without end. If `times_sent` in the `WARN` keeps growing while the
+upstream holds the session, fix the proxy so that it passes the upstream's
+`close_notify` through, or point `upstream_host` at the server itself.
+
+**When this server closes cleanly.** A relay or `logsh` sending to this server
+takes its `close_notify` for the statement that the exchange is stored, and
+anyone on the network path can end their stream after any record without holding
+a key. The server therefore sends `close_notify` only after it has stored the
+`ExitMessage`, a reject or an alert outside a session; after an error message
+that says why it is closing, the shutdown one included; or when the client ended
+the TLS session first. Every other connection, such as one whose stream simply
+stopped, timed out or could not be read, is closed without it, and the sender
+keeps its journal.
+
 One limit remains, because the protocol has no acknowledgement for these
 sessions: an upstream that receives a record and then fails or dies before
 storing it, yet closes the connection normally, cannot be detected. Nor does the
@@ -558,11 +672,26 @@ proxy only.
 
 A server of this project that shuts down (a relay is another one's upstream)
 tells every client whose exchange is unfinished `server shutting down` before it
-closes the connection, and a relay treats that as a reason to try again.
-`sudo_logsrvd` sends nothing then, and sudo treats the message as it does a lost
-connection. A relay built before this message existed takes it for a refusal and
-parks the journal as `*.log.rejected`, so upgrade relays no later than the
-servers they forward to.
+closes the connection, and a relay treats that as a reason to try again. Sudo
+treats the message as it does a lost connection. A relay built before this
+message existed takes it for a refusal and parks the journal as
+`*.log.rejected`, and an upgraded relay can forward bytes that are not UTF-8, which
+a server of an earlier release cannot decode. So upgrade a relay and the servers
+it forwards to together; where that cannot be done, upgrade the relay first.
+
+Ahead of that message, a session with an I/O log gets one last `commit_point`,
+after the session is closed (nothing is sent if that fails). Unlike that of
+`sudo_logsrvd`, it never covers the last stored record: it is the end of the
+last record before the stored time, and it is sent only if that is ahead of the
+previous commit point. A commit point covers session time, which an exit does
+not add to, so one for everything stored would tell a client that has already
+sent its exit that the whole session is here, when the exit is not. Such a
+client is told of less than it sent and takes the session as interrupted. One
+that resumes it sends the last record again: a local session is cut at the
+`resume_point` and holds the record once, while a relay appends to its journal,
+which then holds it twice. No point is sent if the server has read the command's
+exit and not stored it. Those sent while a session runs keep further behind: see
+"What a commit point guarantees".
 
 Before it exits, the server closes every session that is still open, so that a
 compressed recording is complete and a relay's journal is on disk, and a relay
@@ -581,7 +710,9 @@ with the number of journals still waiting to be delivered. A parked journal you
 remove leaves the counts; one you add or rename by hand is seen at the next
 start. The periodic "Server metrics" line of a relay carries the same counts
 as `relay_journals_waiting`, `relay_journals_rejected`,
-`relay_journals_incomplete` and `relay_journals_failed`.
+`relay_journals_incomplete`, `relay_journals_failed` and `relay_journals_cut`
+(the `.cut<n>` copies a restart left, described above; the API calls it
+`journals_cut`).
 
 A panic while a journal is being forwarded does not stop the server. It is
 logged at `ERROR` with its stack, that journal stays in the cache directory, and
@@ -635,6 +766,13 @@ In local mode, a session whose exit was stored but whose `timing` file could not
 then be made read-only gets both its `exit` record and an alert whose reason
 starts `session record not sealed: `. The client still gets an error.
 
+In relay mode an exit, or a reject or alert outside a session (each a journal of
+its own), can reach the journal and then fail to be sealed. The relay forwards
+it all the same, so it gets its usual record in the event log, and one alert
+with it that does not say `not stored`: after a failed close the alert's reason
+starts `session record not sealed: `, and after a failed fsync `session record
+may not be durable: `. The client gets an error.
+
 ### Messages the server refuses
 
 Both modes apply the same checks before anything is stored, journalled or
@@ -672,11 +810,40 @@ stock C accepts any upstream that completes a handshake.
 
 Being stricter than C is intentional — a relay forwards complete transcripts of
 privileged sessions, and an unverified peer is an unauthenticated one. Go's
-system root store is used, so a private CA is trusted by installing it in the
-system trust store or by pointing `SSL_CERT_FILE` at the bundle. If the upstream
-uses a self-signed certificate that cannot be trusted that way,
+certificate must chain to the CA bundle named by `relay.tls_cacert_file`, or by
+`server.tls_cacert_file`, which it inherits when unset; with a bundle named,
+nothing else is trusted. So a server that names the CA of its *client*
+certificates there needs `relay.tls_cacert_file` as well, if another CA issued
+the upstream's certificate. With neither set, the system trust store is used
+(where a private CA can be installed). If the upstream
+uses a certificate that cannot be trusted either way,
 `tls_skip_verify: true` reproduces C's posture; it is the only escape hatch and
-the daemon logs a loud warning at startup when it is set.
+the daemon logs a loud warning when it is set, at startup and on a SIGHUP that
+reads it.
+
+For TLS 1.2 (`tls_min_version: "1.2"`) the relay, like `logsh`, offers only the
+forward-secret AEAD suites (AES-GCM and ChaCha20-Poly1305) that the server side
+accepts, and no CBC suite. A `sudo_logsrvd` built against OpenSSL 1.1.1 or later
+offers them.
+
+With `use_tls` off and an `upstream_host` that is not `localhost` or a loopback
+address, the daemon warns at startup and on reload: transcripts, passwords
+included, cross the network unencrypted, and whoever answers can acknowledge
+them. A plaintext connection also has no authentic close, so the rule that a
+clean close means stored holds over TLS only: a plaintext upstream link is
+trusted by definition, and anyone on it can make the relay delete a session the
+upstream never received.
+
+**The relay trusts its upstream.** A journal is deleted on the upstream's word:
+its commit points, or a clean close, say a session is stored, and nothing in the
+protocol lets the relay check that. An upstream that lies, is compromised, or is not the server
+you meant to name can therefore make the relay delete the only copy of a
+session. `sudo_logsrvd` as a relay trusts its upstream in the same way. Verified
+TLS is what establishes which server is being trusted.
+
+With `reconnect_attempts: 0` nothing is sent upstream while the daemon runs. A
+finished session stays in the cache until orphan recovery at the next start
+tries it once. The daemon warns of this at startup and on reload.
 
 ### Supported Escape Sequences
 
@@ -703,11 +870,33 @@ newline, as `sudo_logsrvd` writes it. A file that holds anything else, an empty
 one included, is not read as zero: sessions that need a number are refused until
 you write the last number used into it, or remove it to count from the start.
 The 4-byte binary file of early releases is converted. The server does not
-follow a symlink named `seq`. A new `seq` is written under a temporary name
+follow a symlink named `seq`, and locks the file the way `sudo_logsrvd` does
+(`lockf`), so the two can share a log directory. A new `seq` is written under a temporary name
 (`.seq-*`) and hard-linked into place, so it is never seen empty; a `.seq-*`
 file left by a crash can be deleted. On a filesystem without hard links it is
 created in place, and another server process using it at that instant may
 refuse one session.
+
+### Symbolic Links in the Log Tree
+
+The server follows the symlinks you set up to reach the log tree, and none that
+would lead a session somewhere else:
+
+- `log_directory` itself may be a symlink, or lie behind one. For an
+  `iolog_dir` outside `log_directory`, the same holds for the part written out
+  before its first `%` escape.
+- Below that, a symlink that points elsewhere inside the same tree is followed,
+  if it is relative. An absolute one, or one that leads out of the tree, is
+  refused and the command with it. To keep part of the tree on another volume,
+  mount it there (a bind mount works) instead of linking to it.
+- The session directory itself and every file in it (`timing`, `log`,
+  `log.json`, `uuid`, `events.jsonl` and the streams) must not be a symlink.
+  A file must be a regular file: a FIFO, socket or device in its place is
+  refused. `log.json` and `events.jsonl` left in a re-used directory are
+  replaced, not opened.
+- A reject record's directory follows the same rules, and a record already in
+  it is never replaced. The client is told `error logging reject event` when
+  one is refused.
 
 ### Default Session Layout
 
@@ -750,7 +939,7 @@ releases keep those keys as they are, including after a restart, and
 
 The lists a client sends about a command are written to `log.json` and
 `events.jsonl` as JSON arrays, the number lists `rungids` and `submitgids`
-included. The `json` event log does not carry the number lists.
+included, and so are they in the `json` event log's accept and reject records.
 
 ### Messages That Are Refused
 
@@ -758,7 +947,8 @@ In both modes, an accept, reject or alert is answered with an error, and nothing
 of it is stored or relayed, when:
 
 - an info key appears twice, contains a NUL byte, or is longer than 255 bytes,
-  or there are more than 1024 entries;
+  or there are more than 1024 entries. The count is of what the client sent:
+  no `runcwd` is derived for a list that is already full;
 - the client sends a key the server writes itself: `alert_time`, `dumped_core`,
   `event_type`, `exit_value`, `expect_iobufs`, `iolog_file`, `iolog_offset`,
   `iolog_path`, `peeraddr`, `reason`, `received_at`, `run_time`,
@@ -768,8 +958,8 @@ of it is stored or relayed, when:
 - `command`, `runuser`, `submituser` or `submithost` is missing, is not a
   string or is empty;
 - `submit_time` or `alert_time` is negative or not normalised;
-- an accept that starts an I/O session has no `runargv` list. Released
-  `sudo_logsrvd` 1.9.17p2 crashes on one.
+- an accept that starts an I/O session has no `runargv` list of at least one
+  string. Released `sudo_logsrvd` 1.9.17p2 crashes on one.
 
 ### Info Entries That Are Not Recorded
 
@@ -822,6 +1012,38 @@ replays the session. Search these files with a JSON tool, not for the raw text.
 A session recorded before
 this is rewritten only if it is restarted.
 
+### What a commit point guarantees
+
+A `commit_point` tells sudo that the recording up to that time is stored. By
+default, in local mode, that means it has been handed to the operating system,
+which is what `sudo_logsrvd` means by it: a crash of the daemon loses nothing
+acknowledged, a crash or power failure of the host can. A relay always syncs its
+journal before it acknowledges.
+
+**When commit points are sent.** For a session with an I/O log a timer starts
+with the first record, and every 10 seconds it sends the position the session had
+reached at the tick before. A record is therefore acknowledged 10 to 20 seconds
+after it was stored, never sooner, and an idle session gets its last commit point
+too. The exit is answered at once, with a commit point that covers everything.
+The delay matters because a commit point counts session time, to which an exit
+adds nothing: sudo takes one that covers all it has sent, arriving after it has
+sent the exit, as the end of the session, and keeps no copy. An exit sent right
+behind its last record is read and stored long before a commit point can cover
+that record. `sudo_logsrvd` runs the same timer without the extra interval, so
+its commit point can cover what it stored a moment before. One limit is shared
+with it: an exit that reaches the server more than 10 seconds behind its last
+record, or a command that ends just as the commit point covering its last record
+is on its way, can still be overtaken. A relay follows the same timer for its
+clients.
+
+With `local_storage.fsync_on_commit: true` the server syncs `timing` and every
+stream file before it sends a commit point, along with the session's other files
+and the directory entries that lead to them. If a sync fails, nothing more is
+acknowledged and the connection ends with an error. The cost is several disk syncs when a session
+starts, one for each open file every 10 seconds of activity and when it ends,
+and more time for each of those commit points. It depends on the storage
+honouring `fsync`.
+
 ### Storage Failures
 
 Nothing is acknowledged unless it was stored. If a write, flush, sync, close or
@@ -838,6 +1060,11 @@ is on disk, so it counts as complete and a restart is refused, although
 `timing` is still writable. The event log says so (see
 [Commands the server does not record](#commands-the-server-does-not-record)
 for the alerts).
+
+With `fsync_on_commit`, the last directory sync comes after the exit has been
+written to `log.json`. If only that fails, the client gets an error and no final
+commit point, `timing` stays writable, and a restart is refused because
+`log.json` records the exit.
 
 ### One Writer per Session, and Restarts
 
@@ -867,7 +1094,9 @@ session
 - was recorded compressed, even if `compress` has been turned off since.
   `log.json` says so in `server_compressed`; for a session recorded before
   that member was written, a stream file that begins with a gzip header is
-  taken to be compressed;
+  taken to be compressed. Turning `compress` on does not affect a session
+  recorded without it: that one is resumed, and stays uncompressed;
+- has a `log.json` that is not a single JSON object;
 - has a stream file shorter than `timing` says it was at the resume point: data
   has been lost, and resuming would bury the damage under new output;
 - was opened with a verified client certificate, and the client asking presents
@@ -884,13 +1113,20 @@ no I/O cuts nothing. `sudo_logsrvd` overwrites in place instead.
 With `password_filter` on, a restart first replays the stored terminal session
 from the last line that was entered up to the resume point, so a password that is
 re-sent after its prompt is masked as it was the first time. It reads only that
-part of the terminal streams, however long the recording is, and searches at
-most about 4 MiB of it: if
-more terminal traffic than that followed the last entered line, the server does
-not look for a prompt in it and masks input until the next newline, with a
-warning in the server log. It does the same if the stored streams are shorter
-than `timing` says. `sudo_logsrvd` starts a restarted session with nothing
-armed.
+part of the terminal streams, and reads `timing` a line at a time, so a restart
+takes no more memory for a long recording than for a short one. It searches at
+most about 4 MiB of terminal traffic: if more than that followed the last
+entered line, the server does not look for a prompt in it. It masks input until
+the next newline, with a warning in the server log. It still recognises a prompt
+split across the resume point: not knowing how much of the stored output was
+part of it, it allows for every amount up to 128 bytes, and may mask a line that
+the uninterrupted session would not have. If the stored streams are shorter than `timing` says, it masks
+input until the next newline too. `sudo_logsrvd` starts a restarted session
+with nothing armed.
+
+A session is marked complete as `sudo_logsrvd` marks it: `timing` gets the
+`iolog_mode` permissions without the write bits, `0400` with the default mode
+and `0440` with `0640`.
 
 A refused restart changes nothing on disk. The `log_id` is not a secret, and
 anyone who holds it can still resume an interrupted session that was opened
@@ -909,14 +1145,79 @@ state of the relay cache, for operational visibility. The API is **disabled by d
 api:
   listen_address: "127.0.0.1:30345"        # empty disables the API
   auth_token_file: "/etc/sudosrv/api.token" # preferred over inline auth_token
-  # auth_token: "raw-token"                 # alternative; inline (discouraged)
+  # auth_token: "<at least 32 characters>"   # alternative; inline (discouraged)
   # tls_cert_file: "/etc/sudosrv/api.crt"# optional TLS for the listener
   # tls_key_file:  "/etc/sudosrv/api.key"
-  # expose_sensitive_fields: false          # paths and environment, see below
+  # allow_plaintext_non_loopback: false     # see "Transport" below
+  # expose_sensitive_fields: false          # paths, environment, storage UUID; see below
 ```
 
 The bearer token is loaded once at startup; rotating it requires a restart.
-Bind to localhost unless TLS and a strong token are in place.
+
+### Token
+
+Generate one with, for example,
+`(umask 077; openssl rand -hex 32 > /etc/sudosrv/api.token)`. The server refuses to
+start unless:
+
+- the token, inline or in the file, is at least 32 characters long;
+- `auth_token_file` is an absolute path to a regular file, not a symbolic link (directories
+  on the way may be links);
+- the file is owned by root or by the user the server runs as, and group and others have
+  no access to it.
+
+A secret mount that presents the file as a symbolic link has to be copied into place, or
+the link's target named. Run `-validate` as the service user: run as root, it refuses a
+token file that the service user owns.
+
+### Transport
+
+Without `tls_cert_file`/`tls_key_file` the API serves plaintext HTTP, and that is refused
+unless `listen_address` is on loopback, since every request carries the token.
+`allow_plaintext_non_loopback: true` accepts the exposure, with a warning at startup.
+With TLS the floor is TLS 1.3. A certificate renewed in place is served from the next
+handshake, and SIGHUP reads the files again; changing their paths needs a restart.
+
+A request without a valid token, whatever its path or method, is answered 401, logged at
+WARN with the peer's address (at most ten a minute), and its connection is closed with the
+answer, whether or not it has sent the body it announced. Failed TLS handshakes are logged
+at the same bounded rate.
+
+#### Connections
+
+Connections that have presented the token and those that have not are counted apart.
+
+- **With the token:** at most 64. One more has its request answered 503 and is closed;
+  none that holds a place loses it. A connection idle for 60 seconds is closed.
+  **A holder of the token is trusted with the API's availability:** 64 connections kept
+  busy, one request a minute each, lock every other client out.
+- **Without it yet:** at most 1024, which includes every client's connection until its
+  first request has been read, and it has 5 seconds to send that (with TLS, 5 seconds
+  for the handshake and 5 more for the request). When all 1024 are
+  taken, one chosen at random is closed for each new one. They cost up to that many file
+  descriptors (the packaged unit allows 65536) and, at worst, about 70 MiB of memory
+  (about 20 MiB when they send nothing).
+
+The token is the only thing between anyone who can reach the listener, which on the
+default loopback address is every local user, and the session list. **A peer without it
+cannot read anything, but by opening connections fast enough it can make your requests
+fail.** Nothing happens below about 200 new connections a second (100 with TLS), which
+cannot fill the 1024 places. Once they are full, a request that arrives D seconds after its connection, while R
+new connections a second arrive, succeeds with probability of about e^(-R×D/1024); try
+again if it does not. Measured on one host, with peers that send nothing, as the share of
+requests served (plaintext / TLS):
+
+| New connections a second | request 20 ms after connecting | request 150 ms after connecting |
+|---|---|---|
+| 300 | 99% / 99% | 100% / 97% |
+| 1,000 | 96% / 97% | 87% / 87% |
+| 5,000 | 92% / 92% | 46% / 48% |
+| 10,000 | 80% / 83% | 28% / 22% |
+| 12,000 to 15,000 | 78% / 76% | 21% / 32% |
+
+A request sent with its connection, as from the same host, succeeded at least 98% of the
+time at every rate. Restrict access to the port, with a firewall rule matching the user
+for loopback, where this matters.
 
 ### Endpoints
 
@@ -925,8 +1226,8 @@ Every endpoint requires an `Authorization: Bearer <token>` header.
 | Method | Path | Description |
 |--------|------|-------------|
 | GET | `/api/v1/sessions` | Summary list of active sessions, newest first. |
-| GET | `/api/v1/sessions/{id}` | Metadata for one session, looked up by `session_id`, its UUID. |
-| GET | `/api/v1/relay` | Relay cache journals no session is writing: `journals_waiting` (still to be delivered), and `journals_rejected`, `journals_incomplete` and `journals_failed` (parked, see [relay mode](#a-note-on-relay-mode-store-and-forward-only)). All zero in local mode. |
+| GET | `/api/v1/sessions/{id}` | Metadata for one session, looked up by `session_id`. |
+| GET | `/api/v1/relay` | Relay cache journals no session is writing: `journals_waiting` (still to be delivered), and `journals_rejected`, `journals_incomplete` and `journals_failed` (parked), and `journals_cut` (copies of what restarts cut from journals), see [relay mode](#a-note-on-relay-mode-store-and-forward-only). All zero in local mode. |
 
 ### Example
 
@@ -938,8 +1239,16 @@ curl -H "Authorization: Bearer $TOKEN" http://127.0.0.1:30345/api/v1/sessions
 
 # Inspect one session
 curl -H "Authorization: Bearer $TOKEN" \
-     http://127.0.0.1:30345/api/v1/sessions/fb8f1722-2cdc-45e6-967f-22e39b2b465b
+     http://127.0.0.1:30345/api/v1/sessions/3f9c1a7e5b0d4c2a9e8f6b1d7a4c0e52
 ```
+
+`session_id` is the API's own name for a session: 32 random hex digits, given
+when the session is registered. It is not the UUID the session is stored under
+and nothing about the session can be computed from it. It changes when the daemon
+restarts, and a resumed session gets a new one, so it does not find a session on
+disk. For that, turn on `expose_sensitive_fields` (below), or look up the
+`api_session_id` in the daemon log: its `Session registered` line carries the
+`log_id`.
 
 The detail response includes the client's `info` values, the command's
 arguments among them, and a `live` block with running counters
@@ -947,17 +1256,19 @@ arguments among them, and a `live` block with running counters
 `phase` (`writing`/`flushing`).
 
 By default it leaves out the environment (`runenv`, `submitenv`,
-`runenv_override` and any other `info` key containing `env`) and the server's
-own paths (`live.session_dir` and `live.cache_file`).
-`api.expose_sensitive_fields: true` adds them for every token holder and every
-host; like the rest of `api` it is read at startup.
+`runenv_override` and any other `info` key containing `env`), the server's own
+paths (`live.session_dir` and `live.cache_file`) and the UUID the session is
+stored under. `api.expose_sensitive_fields: true` adds them, the last as
+`storage_uuid` here and in the list, for every token holder and every host; like
+the rest of `api` it is read at startup.
 
 No response carries the `log_id`, which is what resumes a session, and earlier
-releases' `server_log_id` field and lookup are gone. This does not make the
-`log_id` a secret from a token holder: in relay mode, and in local mode without
-`iolog_dir`/`iolog_file`, it can be worked out from `session_id`. Require
-client certificates ([Who sent a session](#who-sent-a-session)) to stop someone
-else resuming a session.
+releases' `server_log_id` field and lookup are gone. By default nothing in a
+response leads to it either. With `expose_sensitive_fields` it does: in relay
+mode, and in local mode without `iolog_dir`/`iolog_file`, the `log_id` can be
+worked out from `storage_uuid`. Require client certificates
+([Who sent a session](#who-sent-a-session)) to stop someone else resuming a
+session.
 
 Errors are returned as `{"error": "..."}` with `401` for missing or invalid
 tokens and `404` for unknown session IDs.
@@ -983,7 +1294,38 @@ Packages are built natively: the container supplies the distribution and your
 machine supplies the architecture. Building aarch64 packages requires an
 aarch64 machine. See [docs/building-packages.md](docs/building-packages.md).
 
-All packages include a systemd service unit, logrotate configuration, and sane defaults.
+There are two packages. `sudosrv` has the server, its systemd unit, a logrotate
+configuration and a configuration that listens on loopback only. `logsh` has the
+recording login shell and the units that deliver its spooled journals. Release
+targets and packages are built with `-trimpath`.
+
+### What the packaged server is allowed to do
+
+- `/etc/sudosrv/config.yaml` is installed `0640 root:sudosrv`, since it may hold
+  `api.auth_token`, and logrotate creates the event log `0640 sudosrv:sudosrv`.
+  An upgrade does not change the mode of a file you have edited; the package
+  says so if such a file is world-readable.
+- The service runs as `sudosrv` with no capabilities, `UMask=0027`, a read-only
+  file system apart from `/var/log/sudosrv` and `/var/spool/sudosrv-cache`, only
+  IPv4, IPv6 and UNIX sockets, and a system call filter.
+
+A configuration that needs more gets a drop-in (`systemctl edit
+sudosrv.service`) with these lines under `[Service]`:
+
+| Configuration | Drop-in lines |
+|---|---|
+| Listen on a port below 1024 | `CapabilityBoundingSet=CAP_NET_BIND_SERVICE` and `AmbientCapabilities=CAP_NET_BIND_SERVICE` |
+| A listen address with a zone (`fe80::...%eth0`) | `RestrictAddressFamilies=AF_NETLINK` |
+| Logs, the relay cache or the event logfile elsewhere | `ReadWritePaths=/that/directory` |
+
+See [packaging/README.md](packaging/README.md#the-service-sandbox).
+
+## logsh, the Recording Login Shell
+
+`logsh` records interactive logins and sends them to a log server, this one or
+`sudo_logsrvd`. It has its own configuration, `/etc/logsh/logsh.yaml`, and
+man page, `logsh(8)`. See [the deployment guide](docs/logsh-deployment.md) and
+[recording through `ForceCommand`](docs/logsh-forcecommand.md).
 
 ## Client Configuration (sudoers)
 
@@ -1003,8 +1345,15 @@ Defaults log_server_cabundle=/etc/sudo/ca.pem
 ## Project Structure
 
 ```
-cmd/sudosrv/         Entry point — flag parsing, config, signal handling
+cmd/sudosrv/         Server entry point — flag parsing, config, signal handling
+cmd/logsh/           Recording login shell
+cmd/wiredump/        Debugging tool that prints what a relay or logsh journal holds
 internal/
+  api/               Read-only management API
+  eventlog/          sudo's event log (syslog or logfile)
+  logshell/          Recording, spooling and delivery for logsh
+  logsrvclient/      Client side of the protocol, used by the relay and logsh
+  sessions/          Registry of the sessions in progress
   config/            YAML configuration with defaults
   connection/        Protocol state machine & rate limiting
   protocol/          Length-prefixed protobuf message marshaling

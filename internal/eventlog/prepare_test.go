@@ -74,28 +74,6 @@ func TestPrepareDoesNotMoveEventsUntilCommit(t *testing.T) {
 	expectCommands(t, newPath, []string{"/bin/after-commit"}, "/bin/before-commit")
 }
 
-func TestDiscardedPreparationKeepsTheInstalledSink(t *testing.T) {
-	l, pending, oldPath, newPath := newPreparedLogger(t)
-
-	pending.Discard()
-	pending.Commit() // too late to take effect
-	logCommand(l, "/bin/after-discard")
-
-	expectCommands(t, oldPath, []string{"/bin/after-discard"})
-	expectCommands(t, newPath, nil, "/bin/after-discard")
-}
-
-func TestDiscardAfterCommitLeavesTheNewSinkOpen(t *testing.T) {
-	l, pending, _, newPath := newPreparedLogger(t)
-
-	pending.Commit()
-	pending.Discard()
-	pending.Commit()
-	logCommand(l, "/bin/still-logged")
-
-	expectCommands(t, newPath, []string{"/bin/still-logged"})
-}
-
 func TestFailedPrepareKeepsTheInstalledSink(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "events.log")
@@ -114,8 +92,7 @@ func TestFailedPrepareKeepsTheInstalledSink(t *testing.T) {
 		"invalid type":       {Type: "carrier-pigeon"},
 		"invalid priority":   {Type: TypeSyslog, AcceptPriority: "loud"},
 	} {
-		if pending, err := l.Prepare(s); err == nil {
-			pending.Discard()
+		if _, err := l.Prepare(s); err == nil {
 			t.Errorf("%s: Prepare succeeded", name)
 		}
 	}

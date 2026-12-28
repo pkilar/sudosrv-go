@@ -342,6 +342,10 @@ func TestJournalFileIsPrivateAndRandomlyNamed(t *testing.T) {
 	t.Cleanup(func() { syscall.Umask(old) })
 
 	dir := t.TempDir()
+	// A shared spool, which has to be sticky to be journalled into.
+	if err := os.Chmod(dir, os.ModeSticky|0o777); err != nil {
+		t.Fatal(err)
+	}
 	hostile := acceptFor(t)
 	for _, key := range []string{"submituser", "runuser", "command", "ttyname", "submithost"} {
 		hostile.GetAcceptMsg().InfoMsgs = append(hostile.GetAcceptMsg().InfoMsgs,
@@ -398,14 +402,37 @@ func TestJournalCreationRefusesAPlantedPath(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	// At the name a journal takes once it is made: it takes another, and what
+	// was planted stays as it is.
 	cryptotest.SetGlobalRandom(t, 1)
 	second, err := newJournalSink(dir, cfg)
+	if err != nil {
+		t.Fatalf("a taken name stopped the journal: %v", err)
+	}
+	defer func() { _ = second.Close() }()
+	if second.path == first.path {
+		t.Fatalf("a planted path was taken by a new journal: %s", second.path)
+	}
+	if got, err := os.Readlink(first.path); err != nil || got != victim {
+		t.Errorf("what was planted was touched: %q, %v", got, err)
+	}
+
+	// At the name it is made under, which nothing shows in advance: refused,
+	// and not followed.
+	if err := os.Symlink(victim, first.path+journalNew); err != nil {
+		t.Fatal(err)
+	}
+	cryptotest.SetGlobalRandom(t, 1)
+	third, err := newJournalSink(dir, cfg)
 	if err == nil {
-		_ = second.file.Close()
-		t.Fatalf("a planted path was opened as a new journal: %s", second.path)
+		_ = third.Close()
+		t.Fatalf("a planted path was opened as a new journal: %s", third.path)
 	}
 	if !errors.Is(err, fs.ErrExist) || !strings.Contains(err.Error(), first.path) {
-		t.Errorf("error = %v, want fs.ErrExist for %s", err, first.path)
+		t.Errorf("error = %v, want fs.ErrExist for %s", err, first.path+journalNew)
+	}
+	if got, err := os.ReadFile(victim); err != nil || string(got) != "keep me" {
+		t.Errorf("the victim changed: %q, %v", got, err)
 	}
 }
 

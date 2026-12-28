@@ -10,6 +10,7 @@ import (
 	"os"
 	"sudosrv/internal/config"
 	"sudosrv/internal/eventlog"
+	"sudosrv/internal/relay"
 	"sudosrv/internal/server"
 	"time"
 )
@@ -65,11 +66,22 @@ type CommandLineFlags struct {
 	LogLevel   *string
 	DryRun     *bool
 	Validate   *bool
+
+	// signals is what main catches SIGHUP with. Nil, for a caller other than
+	// main, has runApplication catch it itself.
+	signals *server.Signals
 }
 
 func main() {
+	// Before anything else, flags and configuration included: the default
+	// action of SIGHUP kills the process, and logrotate and "systemctl reload"
+	// send it without asking whether startup has finished. A reload asked for
+	// now runs once the server is up.
+	signals := catchReload()
+
 	// Parse command-line flags with enhanced options
 	flags := parseCommandLineFlags()
+	flags.signals = signals
 
 	// Handle version and help flags early
 	if *flags.Version {
@@ -86,6 +98,13 @@ func main() {
 	if err := runApplication(flags); err != nil {
 		handleApplicationError(err)
 	}
+}
+
+// catchReload returns signals that already catch SIGHUP.
+func catchReload() *server.Signals {
+	signals := server.NewSignals()
+	signals.CatchReload()
+	return signals
 }
 
 // parseCommandLineFlags sets up and parses all command-line flags
@@ -117,6 +136,17 @@ func parseCommandLineFlags() *CommandLineFlags {
 
 // runApplication contains the main application logic with proper error handling
 func runApplication(flags *CommandLineFlags) error {
+	// The report-only modes leave SIGHUP its default action.
+	signals := flags.signals
+	switch reportOnly := *flags.Validate || *flags.DryRun; {
+	case signals == nil && reportOnly:
+		signals = server.NewSignals()
+	case signals == nil:
+		signals = catchReload()
+	case reportOnly:
+		signals.Release()
+	}
+
 	// Load and validate configuration
 	cfg, err := loadAndValidateConfig(*flags.ConfigFile)
 	if err != nil {
@@ -161,7 +191,7 @@ func runApplication(flags *CommandLineFlags) error {
 	}
 
 	// Create and start the server with proper lifecycle management
-	return runServerWithGracefulShutdown(cfg, *flags.ConfigFile, logLevel)
+	return runServerWithGracefulShutdown(cfg, flags, logLevel, signals)
 }
 
 // loadAndValidateConfig loads configuration with enhanced error handling
@@ -190,6 +220,9 @@ func validateConfiguration(cfg *config.Config) error {
 	if err := config.Validate(cfg); err != nil {
 		return err
 	}
+	if err := server.CheckTLS12CipherNames(cfg); err != nil {
+		return err
+	}
 	return eventlog.Validate(eventlog.SettingsFrom(cfg))
 }
 
@@ -211,27 +244,14 @@ func setupStructuredLogging(cfg *config.Config, logLevelOverride string) (*slog.
 	logLevel := new(slog.LevelVar)
 	logLevel.Set(parsedLevel)
 
-	// Configure handler options with enhanced formatting
-	handlerOpts := &slog.HandlerOptions{
-		Level:     logLevel,
-		AddSource: parsedLevel <= slog.LevelDebug, // Add source info for debug level
-		ReplaceAttr: func(_ []string, a slog.Attr) slog.Attr {
-			if a.Key == slog.TimeKey {
-				if t, ok := a.Value.Any().(time.Time); ok {
-					a.Value = slog.StringValue(t.Format(time.RFC3339))
-				}
-			}
-			return a
-		},
-	}
-
 	// Create and set the logger
-	logger := slog.New(slog.NewJSONHandler(os.Stdout, handlerOpts))
+	addSource := parsedLevel <= slog.LevelDebug // Add source info for debug level
+	logger := slog.New(newLogHandler(os.Stdout, logLevel, addSource))
 	slog.SetDefault(logger)
 
 	slog.Info("Structured logging initialized",
 		"level", parsedLevel.String(),
-		"source_enabled", handlerOpts.AddSource)
+		"source_enabled", addSource)
 
 	return logLevel, nil
 }
@@ -246,11 +266,7 @@ func initializeRelayMode(cfg *config.Config) error {
 
 	slog.Info("Initializing relay mode", "cache_directory", cfg.Relay.RelayCacheDirectory)
 
-	if cfg.Relay.UseTLS && cfg.Relay.TLSSkipVerify {
-		slog.Warn("INSECURE: relay.tls_skip_verify is enabled — upstream TLS certificate validation is DISABLED. "+
-			"This exposes sudo session transcripts to man-in-the-middle attacks and MUST only be used for testing.",
-			"upstream_host", cfg.Relay.UpstreamHost)
-	}
+	relay.LogSettingWarnings(&cfg.Relay)
 
 	// 0700 matches relay.NewSession: cache files carry raw sudo I/O (keystrokes,
 	// sometimes passwords — the storage password filter does not apply to the
@@ -268,12 +284,19 @@ func initializeRelayMode(cfg *config.Config) error {
 }
 
 // runServerWithGracefulShutdown manages server lifecycle with proper shutdown handling
-func runServerWithGracefulShutdown(cfg *config.Config, configPath string, logLevel *slog.LevelVar) error {
+func runServerWithGracefulShutdown(cfg *config.Config, flags *CommandLineFlags, logLevel *slog.LevelVar, signals *server.Signals) error {
 	// Create server instance
-	srv, err := server.NewServer(cfg, configPath, logLevel)
+	srv, err := server.NewServer(cfg, *flags.ConfigFile, logLevel)
 	if err != nil {
 		return &serverError{err: fmt.Errorf("failed to create server: %w", err)}
 	}
+	if *flags.LogLevel != "" {
+		srv.PinLogLevel()
+	}
+
+	// From the first listener on, a termination signal has to shut down
+	// cleanly. One that arrives during Start is acted on by Wait.
+	signals.CatchStop()
 
 	// Start server
 	if err := srv.Start(); err != nil {
@@ -285,7 +308,7 @@ func runServerWithGracefulShutdown(cfg *config.Config, configPath string, logLev
 	// Wait for shutdown signal and handle graceful shutdown.
 	// shutdownTimeout bounds how long we wait for goroutines after SIGTERM/SIGINT
 	// before logging and returning so the process can actually exit.
-	srv.Wait(shutdownTimeout)
+	srv.Wait(signals, shutdownTimeout)
 
 	slog.Info("Server shutdown completed")
 	return nil

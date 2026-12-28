@@ -122,6 +122,7 @@ func deliverAbandoned(ctx context.Context, cfg *config.RelayConfig, logID, path 
 		awaitRestart(ctx, cfg, logID, path)
 		return
 	}
+	unfinished := unfinishedIO(path)
 	claim.unlock()
 
 	slog.Info("No restart within the grace period, delivering the unfinished session",
@@ -129,5 +130,6 @@ func deliverAbandoned(ctx context.Context, cfg *config.RelayConfig, logID, path 
 	deliveries.add(&delivery{
 		ctx: ctx, watch: ctx, config: cfg,
 		logID: logID, path: path, claim: claim, done: claim.release,
+		unfinished: unfinished,
 	})
 }

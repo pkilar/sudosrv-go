@@ -9,10 +9,10 @@ import (
 	"uuid"
 )
 
-// Pins the registry's locking on every accessor, log-ID index included. An
+// Pins the registry's locking on every accessor. An
 // unlocked map read concurrent with a write is a fatal error in Go, so an API
 // client polling during session churn could crash the daemon.
-func TestRegistry_ConcurrentAccessWithLogIDIndex(t *testing.T) {
+func TestRegistry_ConcurrentLookup(t *testing.T) {
 	r := NewRegistry()
 	const workers, rounds = 8, 100
 
@@ -33,13 +33,12 @@ func TestRegistry_ConcurrentAccessWithLogIDIndex(t *testing.T) {
 		wg.Go(func() {
 			<-start
 			for range rounds {
-				_, _ = r.Get(info.SessionID)
+				_, _ = r.ByAPIID(info.SessionID)
 			}
 		})
 		wg.Go(func() {
 			<-start
 			for range rounds {
-				_, _ = r.Get(info.ServerLogID)
 			}
 		})
 		wg.Go(func() {
@@ -58,8 +57,8 @@ func TestRegistry_ConcurrentAccessWithLogIDIndex(t *testing.T) {
 	close(start)
 	wg.Wait()
 
-	if r.Len() != 0 || len(r.byLogID) != 0 {
-		t.Errorf("after balanced churn: %d sessions, %d log-ID index entries, want none", r.Len(), len(r.byLogID))
+	if r.Len() != 0 {
+		t.Errorf("after balanced churn: %d sessions, want none", r.Len())
 	}
 }
 
@@ -70,11 +69,11 @@ func TestRegistry_SnapshotElementsAreCopies(t *testing.T) {
 	r := NewRegistry()
 	info := newInfo(t, "local")
 	info.RemoteAddr = "10.0.0.5:1"
-	r.Register(info)
+	apiID := r.Register(info)
 
 	r.Snapshot()[0].RemoteAddr = "forged"
 
-	if got, _ := r.Get(info.SessionID); got.RemoteAddr != "10.0.0.5:1" {
+	if got, _ := r.ByAPIID(apiID); got.RemoteAddr != "10.0.0.5:1" {
 		t.Errorf("RemoteAddr = %q: a Snapshot element aliases the registry record", got.RemoteAddr)
 	}
 }

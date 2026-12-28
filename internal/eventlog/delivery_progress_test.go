@@ -75,7 +75,8 @@ func slowDaemon(t *testing.T, path string, delay time.Duration) (stop func() []s
 	received := make(chan []string, 1)
 	go func() {
 		var got []string
-		buf := make([]byte, 1<<16)
+		// Larger than any datagram the socket takes: a short read would cut one.
+		buf := make([]byte, 1<<20)
 		for {
 			n, err := conn.Read(buf)
 			if err != nil || string(buf[:n]) == end {
@@ -207,7 +208,10 @@ func TestConcurrentEventsForASlowDaemonAllArriveOnce(t *testing.T) {
 	logs := captureDaemonLog(t)
 	path := socketPath(t)
 	stop := slowDaemon(t, path, time.Millisecond)
-	l := &Logger{writeTimeout: 250 * time.Millisecond}
+	// The timeout is more than this daemon needs for everything that can be
+	// queued ahead of a message: what replaced connections sent is taken first,
+	// and meanwhile the new one, its send buffer full, gets nothing in.
+	l := &Logger{writeTimeout: 5 * time.Second}
 	l.replace(sudoLines(syslogTo("unixgram", path)))
 
 	logged := logWhile(l, func() {

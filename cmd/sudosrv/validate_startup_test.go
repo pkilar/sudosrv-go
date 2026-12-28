@@ -7,7 +7,6 @@ import (
 	"io/fs"
 	"log/slog"
 	"os"
-	"os/signal"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -39,25 +38,16 @@ func startAndStop(t *testing.T, path string) error {
 		return err
 	}
 
-	// The server stops on a signal. This channel keeps one that arrives before
-	// the server listens for it from killing the test, and is left registered
-	// so that one still on its way afterwards does not either.
-	signal.Notify(make(chan os.Signal, 1), syscall.SIGTERM)
-	stopped := make(chan struct{})
-	go func() {
-		defer close(stopped)
-		srv.Wait(10 * time.Second)
-	}()
-	for {
-		if err := syscall.Kill(os.Getpid(), syscall.SIGTERM); err != nil {
-			t.Fatalf("Kill: %v", err)
-		}
-		select {
-		case <-stopped:
-			return nil
-		case <-time.After(20 * time.Millisecond):
-		}
+	// The server stops on a signal, which is caught before it is sent and waits
+	// for Wait to read it.
+	signals := server.NewSignals()
+	signals.CatchStop()
+	defer signals.Release()
+	if err := syscall.Kill(os.Getpid(), syscall.SIGTERM); err != nil {
+		t.Fatalf("Kill: %v", err)
 	}
+	srv.Wait(signals, 10*time.Second)
+	return nil
 }
 
 // tree lists everything under dir with its mode and size.
@@ -176,7 +166,7 @@ func TestValidationFlagsAgreeWithStartup(t *testing.T) {
 		}, "leave the host empty"},
 		{"C wildcard API address", false, func(t *testing.T, dir string) string {
 			token := filepath.Join(dir, "token")
-			writeTestFile(t, token, []byte("secret\n"))
+			writeTestFile(t, token, []byte(testToken+"\n"))
 			return listening(dir, listen) + "api:\n  listen_address: \"*:0\"\n  auth_token_file: " + token + "\n"
 		}, "leave the host empty"},
 		{"empty listen host", false, func(t *testing.T, dir string) string {

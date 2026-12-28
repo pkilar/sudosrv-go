@@ -78,23 +78,12 @@ func TestLogSummaryIncludesCommandArguments(t *testing.T) {
 	}
 }
 
-// TestLogSummaryCommandWithoutArgv keeps the no-runargv case from regressing
-// into a trailing space or a panic.
-func TestLogSummaryCommandWithoutArgv(t *testing.T) {
-	for _, tc := range []struct {
-		name string
-		argv []string
-		want string
-	}{
-		{"empty list", []string{}, "/bin/ls"},
-		{"argv0 only", []string{"ls"}, "/bin/ls"},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			lines := logSummaryLines(t, "/bin/ls", tc.argv)
-			if lines[2] != tc.want {
-				t.Errorf("command line = %q, want %q", lines[2], tc.want)
-			}
-		})
+// TestLogSummaryCommandWithoutArguments keeps the case of an argument vector
+// holding only argv[0] from regressing into a trailing space or a panic.
+func TestLogSummaryCommandWithoutArguments(t *testing.T) {
+	lines := logSummaryLines(t, "/bin/ls", []string{"ls"})
+	if want := "/bin/ls"; lines[2] != want {
+		t.Errorf("command line = %q, want %q", lines[2], want)
 	}
 }
 

@@ -7,6 +7,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"slices"
@@ -31,9 +32,15 @@ import (
 // nohup afterwards. Any other program that replaces itself with a setuid one is
 // not caught, and that one runs without its privilege.
 //
-// Letting go before the exec means the kernel resolves the path afterwards, so a
-// session that swaps the path in between runs something else untraced. There is
-// no attached tracer left to see it.
+// With command_log_setid: deny none of this is done: nothing is let go, and the
+// program runs without its privilege.
+//
+// Deciding later is not possible. The stops that show what an exec actually runs
+// come after the kernel has withheld the privilege, so the tracer has to decide
+// from the path, before. It resolves it as the process will (see resolveAs),
+// lets go only for a program root installed, and then checks what became of the
+// process (see exectrace_release.go). A session that swaps the path in between
+// still has the kernel run something else.
 
 // launchers are the programs, by the base name of their executable, that stay
 // stopped at system calls because executing another program in place is their
@@ -162,7 +169,7 @@ func peekArgv(pid int, addr uintptr, word int) (argv []string, cut string) {
 // execPath is the file an execve or execveat at its entry stop is about to run,
 // as a path this process can examine, and its argument vector's address. ok is
 // false for any other system call.
-func execPath(pid int, abi execABI, e syscallEntry) (path string, argv uintptr, ok bool) {
+func execPath(pid int, abi execABI, e syscallEntry) (path string, argv uintptr, changeable, ok bool) {
 	dirfd, pathArg := unix.AT_FDCWD, uint64(0)
 	switch e.nr {
 	case abi.execve:
@@ -170,54 +177,164 @@ func execPath(pid int, abi execABI, e syscallEntry) (path string, argv uintptr, 
 	case abi.execveat:
 		dirfd, pathArg, argv = int(int32(e.args[0])), e.args[1], uintptr(e.args[2]) // #nosec G115 -- the kernel takes an int
 	default:
-		return "", 0, false
+		return "", 0, false, false
 	}
 	name, length, err := peekString(pid, uintptr(pathArg))
 	if err != nil || length > len(name) {
-		return "", 0, false
+		return "", 0, false, false
 	}
 	proc := "/proc/" + strconv.Itoa(pid)
-	// Concatenated, not joined: ".." must be resolved by the kernel, after the
-	// symbolic link in front of it.
 	switch {
 	case filepath.IsAbs(name):
-		path = proc + "/root" + name
+		path, changeable, ok = resolveAs(pid, proc+"/root", name)
 	case dirfd == unix.AT_FDCWD:
-		path = proc + "/cwd/" + name
+		path, changeable, ok = resolveAs(pid, proc+"/cwd", name)
 	case name == "":
-		path = proc + "/fd/" + strconv.Itoa(dirfd)
+		path, ok = proc+"/fd/"+strconv.Itoa(dirfd), true
 	default:
-		path = proc + "/fd/" + strconv.Itoa(dirfd) + "/" + name
+		path, changeable, ok = resolveAs(pid, proc+"/fd/"+strconv.Itoa(dirfd), name)
 	}
-	return path, argv, true
+	return path, argv, changeable, ok
 }
 
-// privilegeOf names the privilege that executing path would give a process of
-// this user, or returns "" when it would give none. It must not answer for a
-// file the user could have made: the program it names is run unfollowed.
-func privilegeOf(path string) string {
+// maxExecLinks is the number of symbolic links the kernel follows in one path.
+const maxExecLinks = 40
+
+// resolveAs walks name from dir as thread tid does, and returns a path by which
+// this process reaches the same file. Handing the whole path to the kernel would
+// not do: a symbolic link to an absolute path would start at this process's
+// root, and /proc/self and /proc/thread-self, however they are reached, would
+// name this process and not the one that execs. changeable is true where someone
+// other than root can change what the path leads to. ok is false where it cannot
+// be followed to the end.
+func resolveAs(tid int, dir, name string) (path string, changeable, ok bool) {
+	root := "/proc/" + strconv.Itoa(tid) + "/root"
+	at, rest, links := dir, strings.Split(name, "/"), 0
+	for len(rest) > 0 {
+		part := rest[0]
+		rest = rest[1:]
+		switch part {
+		case "", ".":
+			continue
+		case "..":
+			// Left to the kernel: at is past every link but its own magic ones.
+			at += "/.."
+			continue
+		}
+		var holds unix.Stat_t
+		if unix.Stat(at, &holds) != nil {
+			return "", false, false
+		}
+		changeable = changeable || holds.Uid != 0 || holds.Mode&0o022 != 0
+		next := at + "/" + part
+		info, err := os.Lstat(next)
+		if err != nil {
+			return "", false, false
+		}
+		if info.Mode()&fs.ModeSymlink == 0 {
+			at = next
+			continue
+		}
+		if onProc, procRoot := procDir(at); onProc {
+			if procRoot && (part == "self" || part == "thread-self") {
+				self := selfNames(tid, at)
+				if part == "thread-self" {
+					rest = append([]string{self.process, "task", self.thread}, rest...)
+				} else {
+					rest = append([]string{self.process}, rest...)
+				}
+				continue
+			}
+			if !procRoot {
+				// cwd, root, exe, fd/N: only the kernel can follow these, and
+				// they lead to the same file whoever asks.
+				at = next
+				continue
+			}
+		}
+		if links++; links > maxExecLinks {
+			return "", false, false
+		}
+		target, err := os.Readlink(next)
+		if err != nil {
+			return "", false, false
+		}
+		if filepath.IsAbs(target) {
+			at = root
+		}
+		rest = append(strings.Split(target, "/"), rest...)
+	}
+	return at, changeable, true
+}
+
+// procDir reports whether dir is in a proc filesystem, and whether it is the
+// root of one.
+func procDir(dir string) (onProc, procRoot bool) {
+	var sfs unix.Statfs_t
+	if unix.Statfs(dir, &sfs) != nil || sfs.Type != unix.PROC_SUPER_MAGIC {
+		return false, false
+	}
 	var st unix.Stat_t
-	if unix.Stat(path, &st) != nil || st.Mode&unix.S_IFMT != unix.S_IFREG {
+	// PROC_ROOT_INO.
+	return true, unix.Stat(dir, &st) == nil && st.Ino == 1
+}
+
+type taskNames struct{ process, thread string }
+
+// selfNames is what "self" means to thread tid in the proc filesystem at dir: in
+// one that is not this process's own, the ids of the thread's pid namespace.
+func selfNames(tid int, dir string) taskNames {
+	names := taskNames{strconv.Itoa(processID(tid)), strconv.Itoa(tid)}
+	var here, there unix.Stat_t
+	if unix.Stat("/proc", &here) == nil && unix.Stat(dir, &there) == nil && here.Dev != there.Dev {
+		if ids := strings.Fields(procStatus(tid, "NStgid")); len(ids) > 0 {
+			names.process = ids[len(ids)-1]
+		}
+		if ids := strings.Fields(procStatus(tid, "NSpid")); len(ids) > 0 {
+			names.thread = ids[len(ids)-1]
+		}
+	}
+	return names
+}
+
+// privilegeOf names the privilege for which a process that is about to execute
+// path is let go, or returns "". The program it names runs unfollowed, so it
+// answers only for one root installed: a file owned by uid 0 with a set-user-ID
+// or set-group-ID bit, or with file capabilities. A user can set those bits on a
+// file of their own, with a subordinate group for one (/etc/subgid).
+func privilegeOf(path string) string {
+	privilege, owner := grantedBy(path)
+	if owner != 0 {
 		return ""
 	}
-	var fs unix.Statfs_t
-	if unix.Statfs(path, &fs) == nil && fs.Flags&unix.ST_NOSUID != 0 {
-		return ""
+	return privilege
+}
+
+// grantedBy names the privilege that executing path would give a process of this
+// user that is not traced, and the uid that owns the file.
+func grantedBy(path string) (privilege string, owner uint32) {
+	var st unix.Stat_t
+	if unix.Stat(path, &st) != nil || st.Mode&unix.S_IFMT != unix.S_IFREG {
+		return "", 0
+	}
+	var sfs unix.Statfs_t
+	if unix.Statfs(path, &sfs) == nil && sfs.Flags&unix.ST_NOSUID != 0 {
+		return "", 0
 	}
 	// An execve that is going to fail must not end the tracing of its caller.
 	if unix.Faccessat(unix.AT_FDCWD, path, unix.X_OK, unix.AT_EACCESS) != nil {
-		return ""
+		return "", 0
 	}
 	if isScript(path) {
-		return "" // the kernel ignores these bits on a script
+		return "", 0 // the kernel ignores these bits on a script
 	}
 	if privilege := setIDPrivilege(st.Mode, int(st.Uid), int(st.Gid)); privilege != "" {
-		return privilege
+		return privilege, st.Uid
 	}
 	if hasFileCapabilities(path) {
-		return "file capabilities"
+		return "file capabilities", st.Uid
 	}
-	return ""
+	return "", 0
 }
 
 // setIDPrivilege is privilegeOf for the mode bits and ownership of a file.

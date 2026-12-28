@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"io/fs"
 	"log/slog"
-	"os"
 	"sudosrv/internal/config"
 	"sudosrv/internal/logsrvclient"
 	"sudosrv/internal/protocol"
@@ -31,6 +30,9 @@ type delivery struct {
 	// FlushingSuffix during an attempt, and is tried at least once whatever
 	// reconnect_attempts says.
 	recovered bool
+	// unfinished marks an I/O session with no ExitMessage, of which only
+	// maxUnfinishedDeliveries are delivered at once.
+	unfinished bool
 	// done is called once, when the pool is through with the journal.
 	done func()
 	// firstTry, if set, receives the outcome of the first attempt.
@@ -38,6 +40,16 @@ type delivery struct {
 
 	attempts int       // attempts made
 	due      time.Time // when the next one is, while waiting for it
+}
+
+// cancelled returns why the delivery is to end, or nil. It asks watch as well as
+// ctx: the pool acts on the cancellation of watch as soon as that is seen there,
+// which can be before it has reached the contexts derived from it.
+func (d *delivery) cancelled() error {
+	if err := d.ctx.Err(); err != nil {
+		return err
+	}
+	return d.watch.Err()
 }
 
 // report passes the outcome of the first attempt on.
@@ -154,22 +166,36 @@ func (d *delivery) attemptRecovered() (retry bool, err error) {
 
 	// The .flushing name tells the next scan that a flush was interrupted.
 	flushing := d.path + FlushingSuffix
-	if err := os.Rename(d.path, flushing); err != nil {
-		if errors.Is(err, fs.ErrNotExist) {
-			d.gone(err)
-			return false, nil
-		}
+	switch err := renameNoReplace(d.path, flushing); {
+	case errors.Is(err, fs.ErrExist):
+		// Another file has that name. This one is delivered under its own.
+		slog.Warn("Another file has the mid-flush name of an orphaned journal; flushing it without renaming",
+			"path", d.path, "other", flushing)
+		flushing = d.path
+	case errors.Is(err, fs.ErrNotExist):
+		d.gone(err)
+		return false, nil
+	case err != nil:
 		slog.Error("Could not rename orphaned file for flushing", "path", d.path, "error", err)
 		return true, fmt.Errorf("could not rename orphaned file %s: %w", d.path, err)
 	}
-	// restore gives the journal its name back. Without it there is nothing to
-	// retry here: the next start's scan restores it.
+	// restore gives the journal its name back and reports whether it can be
+	// retried here. Without it the next start's scan restores it.
 	restore := func() bool {
-		if err := os.Rename(flushing, d.path); err != nil {
-			slog.Error("Failed to rename orphaned file back after flush failure", "path", flushing, "error", err)
-			return false
+		if flushing == d.path {
+			return true
 		}
-		return true
+		name, err := renameKeeping(flushing, d.path)
+		switch {
+		case err != nil:
+			slog.Error("Failed to rename orphaned file back after flush failure", "path", flushing, "error", err)
+		case name != d.path:
+			slog.Error("Another file took the name of an orphaned journal while it was being flushed; both are kept",
+				"path", d.path, "renamed_to", name)
+		default:
+			return true
+		}
+		return false
 	}
 
 	proc, err := dialUpstream(d.ctx, d.config)

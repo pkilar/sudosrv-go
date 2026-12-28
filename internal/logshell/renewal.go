@@ -597,12 +597,15 @@ func (spec RunSpec) childEnv(env []string) []string {
 	}
 	return result
 }
+
+// recordingContext ends five seconds after the certificate deadline, following
+// renewals, and marks the lease expired when it does. It bounds beginning a
+// record, never closing one.
 func (spec RunSpec) recordingContext(ctx context.Context) (context.Context, context.CancelFunc) {
 	if spec.Lease == nil {
 		return ctx, func() {}
 	}
-	ctx = context.WithValue(context.WithoutCancel(ctx), recordingLifetimeKey{}, true)
-	ctx, cancel := context.WithCancel(ctx)
+	ctx, cancel := context.WithCancel(context.WithoutCancel(ctx))
 	go func() {
 		for {
 			d, changed, _ := spec.Lease.snapshot()
@@ -635,5 +638,3 @@ func (spec RunSpec) recordingContext(ctx context.Context) (context.Context, cont
 	}()
 	return ctx, cancel
 }
-
-type recordingLifetimeKey struct{}

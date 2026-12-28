@@ -67,9 +67,19 @@ func main() {
 	// would let any recorded user point logsh at a configuration of their own
 	// and switch off their own recording. The root-ownership gate belongs here,
 	// on the one production path, for the same reason.
-	os.Exit(run(inv, func() (*logshell.Config, error) {
+	os.Exit(recordedLogin(inv, func() (*logshell.Config, error) {
 		return logshell.Load(logshell.DefaultConfigPath)
 	}, logshell.FallbackConfig()))
+}
+
+// recordedLogin is run for a session, in a process whose runtime the user's
+// environment has had no say in. Where that cannot be arranged it is reported
+// and the session goes on: refusing would lock the account out.
+func recordedLogin(inv logshell.Invocation, load func() (*logshell.Config, error), fallback *logshell.Config) int {
+	if err := logshell.HoldRuntimeEnvironment(); err != nil {
+		logshell.Alertf(syslog.LOG_ERR, "%v", err)
+	}
+	return run(inv, load, fallback)
 }
 
 // run loads the configuration and starts whichever session inv asks for.
@@ -80,18 +90,40 @@ func main() {
 // in place. It still goes through runSession, which enforces certificate expiry
 // on an unrecorded session too.
 func run(inv logshell.Invocation, load func() (*logshell.Config, error), fallback *logshell.Config) int {
+	// First, before anything this process holds is worth reading.
+	denyTracing()
+	loadSystemTrust()
 	cfg, err := load()
 	unusable := ""
 	if err != nil {
 		cfg = fallback
-		unusable = fmt.Sprintf("configuration is unusable: %v (an administrator can check it "+
+		// A YAML error runs over several lines, and an alert is one.
+		unusable = fmt.Sprintf("configuration is unusable: %s (an administrator can check it "+
 			"with `logsh -validate`; until it is repaired, a root-owned %s, in a directory only "+
-			"root can write, lets sessions in unrecorded)", err, logshell.BreakGlassPath(fallback))
+			"root can write, lets sessions in unrecorded)",
+			strings.ReplaceAll(err.Error(), "\n", " "), logshell.BreakGlassPath(fallback))
 	}
 	if inv.IsEntry() {
 		return runForceCommand(cfg, unusable)
 	}
 	return runShell(cfg, inv, unusable)
+}
+
+// denyTracing keeps the recorded user's other processes out of this one. A
+// failure is reported and the session goes on: the flag is a hardening.
+func denyTracing() {
+	if err := logshell.DenyTracing(); err != nil {
+		logshell.Alertf(syslog.LOG_WARNING, "%v", err)
+	}
+}
+
+// loadSystemTrust keeps the invoker's environment out of the trust store used
+// for the log server. A failure leaves no authority trusted, so it is reported
+// and the connection fails closed on its own.
+func loadSystemTrust() {
+	if err := logshell.LoadSystemTrust(); err != nil {
+		logshell.Alertf(syslog.LOG_ERR, "%v", err)
+	}
 }
 
 // runShell is the login-shell path. unusable says why cfg is the fallback, and
@@ -200,7 +232,7 @@ func passthrough(tgt *execTarget) int {
 		logshell.Alertf(syslog.LOG_ERR, "nothing to exec")
 		return exitGeneral
 	}
-	if err := logshell.Exec(tgt.path, tgt.argv0, tgt.envShell, tgt.args, os.Environ()); err != nil {
+	if err := logshell.Exec(tgt.path, tgt.argv0, tgt.envShell, tgt.args, logshell.UserEnvironment()); err != nil {
 		logshell.Alertf(syslog.LOG_ERR, "%v", err)
 		return exitGeneral
 	}
@@ -251,6 +283,8 @@ func runAdmin(inv logshell.Invocation) int {
 	if len(inv.Args) > 0 && inv.Args[0] == logshell.ExpirySupervisorArg {
 		// Started only by logsh itself, to keep enforcing certificate expiry on
 		// processes that outlive a session's shell. See startExpirySupervisor.
+		// Executing it made the process traceable again.
+		denyTracing()
 		return logshell.RunExpirySupervisor(inv.Args[1:])
 	}
 	if len(inv.Args) > 0 && inv.Args[0] == "extend" {
@@ -265,7 +299,7 @@ func runAdmin(inv logshell.Invocation) int {
 		}
 		_, err := logshell.RequestSessionExtension(socket)
 		if err != nil {
-			fmt.Fprintf(os.Stderr, "logsh: cannot extend session: %v\n", err)
+			fmt.Fprintf(os.Stderr, "logsh: cannot extend session: %s\n", logshell.Printable(err.Error()))
 			return exitGeneral
 		}
 		// The supervisor prints the accepted deadline in the configured timezone
@@ -293,6 +327,7 @@ func runAdmin(inv logshell.Invocation) int {
 	case *selftest:
 		return runSelftest(*configPath)
 	case *deliver:
+		loadSystemTrust()
 		// Held to the same ownership rule as a session: this run holds the
 		// host's credentials and removes records.
 		cfg, err := logshell.Load(*configPath)
@@ -320,12 +355,12 @@ func runAdmin(inv logshell.Invocation) int {
 // not fail every later run.
 func deliverSpool(ctx context.Context, cfg *logshell.Config) int {
 	res, err := logshell.DeliverSpool(ctx, cfg, func(line string) {
-		fmt.Fprintf(os.Stderr, "%s: %s\n", appName, line)
+		fmt.Fprintf(os.Stderr, "%s: %s\n", appName, logshell.Printable(line))
 	})
 	fmt.Printf("delivered %d, failed %d, not tried %d, waiting for a person %d, in use %d\n",
 		res.Delivered, res.Failed, res.NotTried, res.Waiting, res.InUse)
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "%s: %v\n", appName, err)
+		fmt.Fprintf(os.Stderr, "%s: %s\n", appName, logshell.Printable(err.Error()))
 		return exitGeneral
 	}
 	if res.Failed > 0 || res.NotTried > 0 {
@@ -340,6 +375,12 @@ func deliverSpool(ctx context.Context, cfg *logshell.Config) int {
 // home directory: the ownership complaint is expected there and can be read past,
 // while the syntax error two lines down is the thing they actually needed to see.
 // A single early return would have hidden the second behind the first.
+// The host files runValidate reads, variables so that a test can name its own.
+var (
+	sshdConfigPath = logshell.SshdConfigPath
+	passwdPath     = logshell.PasswdPath
+)
+
 func runValidate(path string) int {
 	rc := exitOK
 
@@ -349,7 +390,10 @@ func runValidate(path string) int {
 		rc = exitConfig
 	} else {
 		fmt.Printf("ok    content: %s parses and validates\n", path)
-		for _, w := range cfg.Warnings() {
+		if notice := cfg.SetIDNotice(); notice != "" {
+			fmt.Printf("info  %s\n", notice)
+		}
+		for _, w := range append(cfg.Warnings(), cfg.ForcedCommandWarnings(sshdConfigPath, passwdPath)...) {
 			fmt.Fprintf(os.Stderr, "warn  %s\n", w)
 		}
 	}
@@ -391,6 +435,17 @@ func runSelftest(path string) int {
 
 	for _, w := range cfg.Warnings() {
 		fmt.Fprintf(os.Stderr, "warn  %s\n", w)
+	}
+
+	// Nothing is journalled into a spool that fails this, so enabling must not
+	// get past one.
+	if dir := cfg.Server.JournalDirectory; dir != "" {
+		if err := logshell.CheckSpoolTrust(dir); err != nil {
+			fmt.Fprintf(os.Stderr, "FAIL  journal_directory: %v\n", err)
+			failed = true
+		} else {
+			fmt.Printf("ok    journal_directory: %s\n", dir)
+		}
 	}
 
 	// A mapping that does not resolve is only FATAL when an account is actually

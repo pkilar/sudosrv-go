@@ -202,7 +202,8 @@ func TestShutdownClosesEverySession(t *testing.T) {
 			silent.post(t, stream...)
 
 			const sessions = 3
-			waitForMessages(t, srv, sessions, sessions*midStreamBuffers)
+			// A session counts its accept along with the buffers.
+			waitForMessages(t, srv, sessions, sessions*(midStreamBuffers+1))
 			// Every connection has been accepted once it is counted.
 			for deadline := time.Now().Add(20 * time.Second); metrics.Global.GetActiveConnections() < connsBefore+8; {
 				if time.Now().After(deadline) {

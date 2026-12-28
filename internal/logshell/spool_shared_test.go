@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"io/fs"
 	"net"
 	"os"
 	"os/exec"
@@ -393,7 +394,14 @@ func TestSpoolDeliveryStartsNothingOnceTheRunHasTakenItsTime(t *testing.T) {
 // Names are the writer's to choose, so one account could otherwise put any
 // number of slow journals ahead of everybody else's.
 func TestSpoolDeliveryTakesOwnersInTurn(t *testing.T) {
-	got := inTurn([]spoolEntry{{"a", 7}, {"b", 7}, {"c", 7}, {"d", 8}, {"e", 0}, {"f", 8}})
+	var entries []spoolEntry
+	for _, e := range []struct {
+		name  string
+		owner uint32
+	}{{"a", 7}, {"b", 7}, {"c", 7}, {"d", 8}, {"e", 0}, {"f", 8}} {
+		entries = append(entries, spoolEntry{name: e.name, owner: e.owner})
+	}
+	got := inTurn(entries)
 	var names []string
 	for _, e := range got {
 		names = append(names, e.name)
@@ -570,9 +578,9 @@ func TestSpoolDeliveryRefusesAJournalWithASecondName(t *testing.T) {
 }
 
 // Anybody who can write the spool can take the name a delivery would claim a
-// journal under. That journal is left and reported; nothing is followed or
-// written over, and the others go.
-func TestSpoolDeliveryLeavesAJournalWhoseClaimNameIsTaken(t *testing.T) {
+// journal under. The journal is claimed under another and goes; nothing is
+// followed or written over.
+func TestSpoolDeliveryGoesPastATakenClaimName(t *testing.T) {
 	victim := filepath.Join(t.TempDir(), "victim")
 	for name, plant := range map[string]func(path string) error{
 		"a file":      func(path string) error { return os.WriteFile(path, []byte("planted"), 0o600) },
@@ -582,8 +590,7 @@ func TestSpoolDeliveryLeavesAJournalWhoseClaimNameIsTaken(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			dir := t.TempDir()
-			data := framed(t, eventAccept())
-			journal := spoolFile(t, dir, "logsh-a.v2.journal", data)
+			journal := spoolFile(t, dir, "logsh-a.v2.journal", framed(t, eventAccept()))
 			spoolFile(t, dir, "logsh-b.v2.journal", framed(t, eventAccept(), exitMsg()))
 			if err := plant(journal + journalFlushing); err != nil {
 				t.Fatal(err)
@@ -594,14 +601,11 @@ func TestSpoolDeliveryLeavesAJournalWhoseClaimNameIsTaken(t *testing.T) {
 			}
 
 			res, report := deliverNow(t, spoolConfig(dir, newScriptedServer(t, takes).addr))
-			if res != (SpoolResult{Delivered: 1, Failed: 1, Waiting: 1}) {
+			if res != (SpoolResult{Delivered: 2, Waiting: 1}) {
 				t.Fatalf("result = %+v: %s", res, report)
 			}
-			if !strings.Contains(report, "something else already has the name") {
-				t.Errorf("no reason was given: %s", report)
-			}
-			if got, err := os.ReadFile(journal); err != nil || string(got) != string(data) {
-				t.Errorf("the journal changed: %v", err)
+			if _, err := os.Lstat(journal); !errors.Is(err, fs.ErrNotExist) {
+				t.Errorf("the delivered journal is still there: %v", err)
 			}
 			now, err := os.Lstat(journal + journalFlushing)
 			if err != nil || !os.SameFile(planted, now) || now.Size() != planted.Size() {

@@ -66,6 +66,11 @@ Requires:       coreutils
 Requires:       gawk
 Requires:       grep
 Requires:       /bin/sh
+# usermod, which changes login shells under the password file lock.
+Requires:       shadow-utils
+Requires(post): systemd
+Requires(preun): systemd
+Requires(postun): systemd
 Recommends:     sudosrv
 
 %description -n logsh
@@ -97,7 +102,7 @@ make deps
 export CGO_ENABLED=0
 # -X stamps the version this package is being built as, so `-version` and
 # `rpm -q` cannot disagree.
-go build -ldflags="-s -w -X main.appVersion=%{version}" -o sudosrv ./cmd/sudosrv
+go build -trimpath -ldflags="-s -w -X main.appVersion=%{version}" -o sudosrv ./cmd/sudosrv
 go build -trimpath -ldflags="-s -w -X main.appVersion=%{version}" -o logsh ./cmd/logsh
 
 %install
@@ -107,7 +112,7 @@ install -m 0755 sudosrv %{buildroot}%{_bindir}/sudosrv
 
 # Install configuration file
 install -d %{buildroot}%{_sysconfdir}/sudosrv
-install -m 0644 packaging/config/sudosrv.yaml %{buildroot}%{_sysconfdir}/sudosrv/config.yaml
+install -m 0640 packaging/config/sudosrv.yaml %{buildroot}%{_sysconfdir}/sudosrv/config.yaml
 
 # Install systemd service file
 install -d %{buildroot}%{_unitdir}
@@ -137,6 +142,13 @@ install -D -m 0644 %{SOURCE2} %{buildroot}%{_tmpfilesdir}/sudosrv.conf
 install -D -m 0755 logsh %{buildroot}%{_sbindir}/logsh
 install -D -m 0755 packaging/logsh/logsh-install.sh \
     %{buildroot}%{_libexecdir}/logsh/logsh-install.sh
+# The script looks for the binary in /usr/sbin unless told otherwise, and
+# Fedora's %%{_sbindir} is /usr/bin. The packaged copy is changed, so that it is
+# right for the scriptlets and for an operator alike; grep fails the build if the
+# line to change is gone.
+sed -i 's|^SBINDIR="${SBINDIR:-/usr/sbin}"$|SBINDIR="${SBINDIR:-%{_sbindir}}"|' \
+    %{buildroot}%{_libexecdir}/logsh/logsh-install.sh
+grep -qxF 'SBINDIR="${SBINDIR:-%{_sbindir}}"' %{buildroot}%{_libexecdir}/logsh/logsh-install.sh
 # 0644, not 0600: logsh runs as the logging-in user and must be able to read it.
 install -D -m 0644 examples/logsh.yaml %{buildroot}%{_sysconfdir}/logsh/logsh.yaml
 install -D -m 0644 docs/logsh-deployment.md \
@@ -144,6 +156,13 @@ install -D -m 0644 docs/logsh-deployment.md \
 install -D -m 0644 docs/logsh-forcecommand.md \
     %{buildroot}%{_docdir}/logsh/logsh-forcecommand.md
 install -D -m 0644 packaging/man/logsh.8 %{buildroot}%{_mandir}/man8/logsh.8
+# Delivery of the journals sessions left in the spool. One source file for all
+# formats; the paths in its Exec lines are this format's.
+install -d %{buildroot}%{_unitdir}
+sed -e '/^Exec/s|@SBINDIR@|%{_sbindir}|' -e '/^Exec/s|@LIBEXECDIR@|%{_libexecdir}/logsh|' \
+    packaging/systemd/logsh-deliver.service > %{buildroot}%{_unitdir}/logsh-deliver.service
+chmod 0644 %{buildroot}%{_unitdir}/logsh-deliver.service
+install -m 0644 packaging/systemd/logsh-deliver.timer %{buildroot}%{_unitdir}/logsh-deliver.timer
 
 %pre
 # Creates the account from the shared sysusers file, falling back to useradd on
@@ -167,6 +186,14 @@ install -D -m 0644 packaging/man/logsh.8 %{buildroot}%{_mandir}/man8/logsh.8
 # and the entries were never applied -- masked only because %%files ships both
 # directories with %%attr. Point at the installed file instead.
 %tmpfiles_create %{_tmpfilesdir}/%{name}.conf
+# rpm leaves an edited configuration with its old mode on upgrade. Say so rather
+# than change a file the administrator owns.
+case $(stat -c %%a %{_sysconfdir}/sudosrv/config.yaml 2>/dev/null) in
+*[4567])
+    echo "sudosrv: %{_sysconfdir}/sudosrv/config.yaml is world-readable. If it holds a secret, run:"
+    echo "sudosrv:   chgrp sudosrv %{_sysconfdir}/sudosrv/config.yaml && chmod 0640 %{_sysconfdir}/sudosrv/config.yaml"
+    ;;
+esac
 
 %preun
 # Stop and disable the service
@@ -184,6 +211,8 @@ install -D -m 0644 packaging/man/logsh.8 %{buildroot}%{_mandir}/man8/logsh.8
 if ! %{_libexecdir}/logsh/logsh-install.sh verify; then
     echo "logsh: verification FAILED -- do not enable any account until this is fixed." >&2
 fi
+# The delivery timer is enabled only where a preset says so.
+%systemd_post logsh-deliver.timer
 exit 0
 
 %preun -n logsh
@@ -200,12 +229,32 @@ if [ "$1" = 0 ]; then
         exit 1
     fi
 fi
+# Only the timer: stopping the service would cut off a delivery in progress.
+%systemd_preun logsh-deliver.timer
 exit 0
+
+%postun -n logsh
+%systemd_postun_with_restart logsh-deliver.timer
+
+%posttrans -n logsh
+# Where /usr/sbin is still a directory of its own, a host upgraded from a package
+# that put logsh there has links, login shells among them, that lead nowhere once
+# the old binary is gone. That has happened by now.
+if [ "%{_sbindir}" != /usr/sbin ] && [ ! -L /usr/sbin ]; then
+    for name in lsh lbash lzsh ldash logsh-entry; do
+        link=/usr/sbin/$name
+        if [ -L "$link" ] && [ "$(readlink "$link")" = logsh ] && [ ! -e "$link" ]; then
+            ln -sfn %{_sbindir}/logsh "$link"
+        fi
+    done
+fi
 
 %files -n logsh
 %{_sbindir}/logsh
 %dir %{_libexecdir}/logsh
 %{_libexecdir}/logsh/logsh-install.sh
+%{_unitdir}/logsh-deliver.service
+%{_unitdir}/logsh-deliver.timer
 %dir %{_sysconfdir}/logsh
 %config(noreplace) %{_sysconfdir}/logsh/logsh.yaml
 %dir %{_docdir}/logsh
@@ -215,7 +264,9 @@ exit 0
 
 %files
 %{_bindir}/sudosrv
-%config(noreplace) %{_sysconfdir}/sudosrv/config.yaml
+# Not world-readable: it may hold api.auth_token. The daemon reads it through the
+# group.
+%config(noreplace) %attr(0640,root,sudosrv) %{_sysconfdir}/sudosrv/config.yaml
 %{_unitdir}/sudosrv.service
 %{_sysusersdir}/sudosrv.conf
 %{_tmpfilesdir}/sudosrv.conf

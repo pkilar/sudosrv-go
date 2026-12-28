@@ -24,14 +24,14 @@ func TestResponsesShowInvalidBytesAsVisibleEscapes(t *testing.T) {
 		"k" + raw:    "v",
 		"lines":      int64(24),
 	}
-	srv, reg := newTestServer(t, "secret")
+	srv, reg := newTestServer(t, testToken)
 	registerSample(reg, "s1", "local", info, sessions.LiveStats{SessionDir: "/var/log/" + raw})
 	srv.cfg.ExposeSensitiveFields = true
 	ts := withTestServer(t, srv)
 
 	decode := func(path string, into any) {
 		t.Helper()
-		body := authedGet(t, ts.URL+path, "secret")
+		body := authedGet(t, ts.URL+path, testToken)
 		if !utf8.Valid(body) || strings.Contains(string(body), "\x5cufffd") {
 			t.Errorf("%s holds raw or replaced bytes: %q", path, body)
 		}
@@ -60,7 +60,7 @@ func TestResponsesShowInvalidBytesAsVisibleEscapes(t *testing.T) {
 			SessionDir string `json:"session_dir"`
 		}
 	}
-	decode("/api/v1/sessions/"+sampleID("s1"), &one)
+	decode("/api/v1/sessions/"+apiID(t, reg, "s1"), &one)
 	if got, want := one.Info["command"], "/bin/"+text; got != want {
 		t.Errorf("info command = %q, want %q", got, want)
 	}
@@ -75,7 +75,7 @@ func TestResponsesShowInvalidBytesAsVisibleEscapes(t *testing.T) {
 	}
 
 	// The registry's map is the session's own record and keeps the bytes.
-	stored, ok := reg.Get(sampleID("s1"))
+	stored, ok := reg.ByAPIID(apiID(t, reg, "s1"))
 	if !ok {
 		t.Fatal("session left the registry")
 	}

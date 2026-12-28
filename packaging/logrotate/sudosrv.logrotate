@@ -11,7 +11,8 @@
     compress
     delaycompress
     notifempty
-    create 644 sudosrv sudosrv
+    # Not world-readable: the event log records who ran which command.
+    create 0640 sudosrv sudosrv
     postrotate
         /bin/systemctl reload sudosrv.service > /dev/null 2>&1 || true
     endscript

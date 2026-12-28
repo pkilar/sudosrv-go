@@ -40,7 +40,7 @@ build() {
     export CGO_ENABLED=0
     # -X stamps the version the package is being built as, so `-version` and
     # `pacman -Qi` cannot disagree.
-    go build -ldflags="-s -w -X main.appVersion=${pkgver}" -o sudosrv ./cmd/sudosrv
+    go build -trimpath -ldflags="-s -w -X main.appVersion=${pkgver}" -o sudosrv ./cmd/sudosrv
     go build -trimpath -ldflags="-s -w -X main.appVersion=${pkgver}" -o logsh ./cmd/logsh
 }
 
@@ -75,7 +75,9 @@ package_sudosrv() {
     install -Dm0755 sudosrv "${pkgdir}/usr/bin/sudosrv"
 
     # Configuration
-    install -Dm0644 packaging/config/sudosrv.yaml "${pkgdir}/etc/sudosrv/config.yaml"
+    # Not world-readable: it may hold api.auth_token. sudosrv.install gives it
+    # the service group, which does not exist while the package is built.
+    install -Dm0640 packaging/config/sudosrv.yaml "${pkgdir}/etc/sudosrv/config.yaml"
 
     # Systemd service
     install -Dm0644 packaging/systemd/sudosrv.service "${pkgdir}/usr/lib/systemd/system/sudosrv.service"
@@ -99,7 +101,9 @@ package_logsh() {
     # What logsh-install.sh needs, since it drives every install and removal
     # step. All are in base on Arch, but declaring them keeps the requirement
     # honest and matches what the other two formats state.
-    depends=('coreutils' 'gawk' 'grep' 'bash')
+    # shadow has usermod, which changes login shells under the passwd lock.
+    # systemd runs the delivery timer, and the scriptlets call systemctl.
+    depends=('coreutils' 'gawk' 'grep' 'bash' 'shadow' 'systemd')
     optdepends=('sudosrv: the log server these sessions are recorded to')
     backup=('etc/logsh/logsh.yaml')
     install=logsh.install
@@ -135,6 +139,16 @@ package_logsh() {
         "${pkgdir}/usr/share/libalpm/hooks/logsh-uninstall-guard.hook"
 
     install -Dm0644 packaging/man/logsh.8 "${pkgdir}/usr/share/man/man8/logsh.8"
+
+    # Delivery of the journals sessions left in the spool. One source file for
+    # all formats; the paths in its Exec lines are this format's.
+    install -d "${pkgdir}/usr/lib/systemd/system"
+    sed -e '/^Exec/s|@SBINDIR@|/usr/bin|' -e '/^Exec/s|@LIBEXECDIR@|/usr/lib/logsh|' \
+        packaging/systemd/logsh-deliver.service \
+        >"${pkgdir}/usr/lib/systemd/system/logsh-deliver.service"
+    chmod 0644 "${pkgdir}/usr/lib/systemd/system/logsh-deliver.service"
+    install -Dm0644 packaging/systemd/logsh-deliver.timer \
+        "${pkgdir}/usr/lib/systemd/system/logsh-deliver.timer"
 
     # The symlinks and /etc/shells entries are NOT shipped as package files.
     # /etc/shells is a shared file no package owns, so it must be edited by

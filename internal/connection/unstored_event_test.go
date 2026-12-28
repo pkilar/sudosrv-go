@@ -60,11 +60,10 @@ func openSession(t *testing.T, cfg *config.Config, output []byte) (*liveHandler,
 	if logID == "" {
 		t.Fatal("no log_id reply")
 	}
-	lh.send(t, &pb.ClientMessage{Type: &pb.ClientMessage_TtyoutBuf{TtyoutBuf: &pb.IoBuffer{
+	first := &pb.ClientMessage{Type: &pb.ClientMessage_TtyoutBuf{TtyoutBuf: &pb.IoBuffer{
 		Delay: &pb.TimeSpec{TvNsec: 1}, Data: output,
-	}}})
-	// The first output of a session is committed at once.
-	if got := lh.reply(t); got.GetCommitPoint() == nil {
+	}}}
+	if got := commitAfter(t, lh, first); got.GetCommitPoint() == nil {
 		t.Fatalf("reply = %v, want a commit_point", got)
 	}
 	return lh, logID

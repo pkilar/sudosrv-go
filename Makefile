@@ -35,8 +35,6 @@ CMD_PATH=./cmd/sudosrv
 # uids -- see Config.ShouldRecord.
 LOGSH_BINARY_NAME=logsh
 LOGSH_CMD_PATH=./cmd/logsh
-# -trimpath strips the build directory from the binary: reproducible output, and
-# it stops packaging tools flagging a reference to the build sandbox.
 LOGSH_ENV=CGO_ENABLED=0
 
 # wiredump, the journal/cache decoder. A debugging tool, so it is not part of
@@ -53,6 +51,9 @@ VERSION_X = -X main.appVersion=$(PKG_VERSION)
 
 # Build flags. The stripped variant carries the version too -- a release binary
 # is the one that most needs to be able to say which release it is.
+# Release builds, and logsh always, also pass -trimpath, which keeps the build
+# directory out of the binary: reproducible output, and no reference to the
+# build machine.
 LDFLAGS_VERSION = -ldflags="$(VERSION_X)"
 LDFLAGS_STRIP = -ldflags="-s -w $(VERSION_X)"
 
@@ -103,18 +104,18 @@ install-logsh: build-logsh
 # Build a stripped release binary for the local architecture
 build-release: proto deps
 	@echo "Building stripped release binary for local architecture..."
-	$(GOBUILD) $(LDFLAGS_STRIP) -o $(BINARY_NAME) $(CMD_PATH)
+	$(GOBUILD) -trimpath $(LDFLAGS_STRIP) -o $(BINARY_NAME) $(CMD_PATH)
 	@echo "Stripped build complete: ./$(BINARY_NAME)"
 
 # Build stripped release binaries for specific architectures
 build-linux-amd64: proto deps
 	@echo "Building for Linux (x86_64)..."
-	GOOS=linux GOARCH=amd64 $(GOBUILD) $(LDFLAGS_STRIP) -o $(BINARY_NAME)-linux-amd64 $(CMD_PATH)
+	GOOS=linux GOARCH=amd64 $(GOBUILD) -trimpath $(LDFLAGS_STRIP) -o $(BINARY_NAME)-linux-amd64 $(CMD_PATH)
 	@echo "Build complete: ./$(BINARY_NAME)-linux-amd64"
 
 build-linux-arm64: proto deps
 	@echo "Building for Linux (ARM64)..."
-	GOOS=linux GOARCH=arm64 $(GOBUILD) $(LDFLAGS_STRIP) -o $(BINARY_NAME)-linux-arm64 $(CMD_PATH)
+	GOOS=linux GOARCH=arm64 $(GOBUILD) -trimpath $(LDFLAGS_STRIP) -o $(BINARY_NAME)-linux-arm64 $(CMD_PATH)
 	@echo "Build complete: ./$(BINARY_NAME)-linux-arm64"
 
 # Build all release binaries
@@ -124,12 +125,12 @@ release-all: build-linux-amd64 build-linux-arm64
 # Build stripped, statically linked release binaries for specific architectures
 build-static-linux-amd64: proto deps
 	@echo "Building statically linked binary for Linux (x86_64)..."
-	CGO_ENABLED=0 GOOS=linux GOARCH=amd64 $(GOBUILD) $(LDFLAGS_STRIP) -o $(BINARY_NAME)-linux-amd64-static $(CMD_PATH)
+	CGO_ENABLED=0 GOOS=linux GOARCH=amd64 $(GOBUILD) -trimpath $(LDFLAGS_STRIP) -o $(BINARY_NAME)-linux-amd64-static $(CMD_PATH)
 	@echo "Build complete: ./$(BINARY_NAME)-linux-amd64-static"
 
 build-static-linux-arm64: proto deps
 	@echo "Building statically linked binary for Linux (ARM64)..."
-	CGO_ENABLED=0 GOOS=linux GOARCH=arm64 $(GOBUILD) $(LDFLAGS_STRIP) -o $(BINARY_NAME)-linux-arm64-static $(CMD_PATH)
+	CGO_ENABLED=0 GOOS=linux GOARCH=arm64 $(GOBUILD) -trimpath $(LDFLAGS_STRIP) -o $(BINARY_NAME)-linux-arm64-static $(CMD_PATH)
 	@echo "Build complete: ./$(BINARY_NAME)-linux-arm64-static"
 
 # Build all static release binaries

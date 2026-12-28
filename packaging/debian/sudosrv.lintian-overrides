@@ -8,3 +8,6 @@
 # shell, so a dynamic linker that cannot resolve it locks every recorded
 # account out of the host. See logsh.lintian-overrides.
 sudosrv: statically-linked-binary [usr/bin/sudosrv]
+
+# The configuration may hold api.auth_token, so it is 0640 root:sudosrv.
+sudosrv: non-standard-file-perm *etc/sudosrv/config.yaml*

@@ -104,7 +104,8 @@ func TestEmptyListenerKeyDoesNotFallBackToDefault(t *testing.T) {
 // listener; "" leaves listen_address out of the file.
 func mutualTLSConfig(t *testing.T, plaintext string) *Config {
 	t.Helper()
-	body := "server:\n  listen_address_tls: \"0.0.0.0:30344\"\n  tls_check_peer: true\n" + tlsKeys
+	body := "server:\n  listen_address_tls: \"0.0.0.0:30344\"\n  tls_check_peer: true\n" +
+		"  tls_cacert_file: /etc/sudosrv/ca.pem\n" + tlsKeys
 	if plaintext != "" {
 		body += "  listen_address: \"" + plaintext + "\"\n"
 	}

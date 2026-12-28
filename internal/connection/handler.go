@@ -5,7 +5,6 @@ package connection
 import (
 	"context"
 	"crypto/tls"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -52,15 +51,26 @@ type Handler struct {
 	registry  *sessions.Registry // optional; nil when the management API is disabled
 	startedAt time.Time          // server-side connection start time
 	isTLS     bool
+	// clock is what the final commit_point of a shutdown is taken from.
+	clock commitClock
+	// sessionClosed and sessionCloseErr keep the outcome of closeSession.
+	sessionClosed   bool
+	sessionCloseErr error
 	// finished is set once a reject or alert that opened no session has been
 	// stored: C's FINISHED state, in which every further message is refused.
 	finished bool
 	// reportedIncomplete is set once the event log has been told that the
 	// session's transcript could not be stored.
 	reportedIncomplete bool
+	// answered says that the client may take the end of the TLS session for the
+	// end of its exchange, without which the connection is only severed. A
+	// finished exchange needs no other mark. See close.go.
+	answered bool
 	// finishedLinger is how long a finished connection is still read, so that
 	// such a message gets its error. Replaced in tests.
 	finishedLinger time.Duration
+	// commitInterval is commitPointInterval, unless replaced for a test.
+	commitInterval time.Duration
 	// Rate limiting: token bucket refilled at rateRefillPerSec up to rateBurst.
 	rateTokens     float64
 	rateLastRefill time.Time
@@ -72,6 +82,9 @@ type Handler struct {
 	// a record. Replaced in tests to inject faults.
 	createRecordDir func(logDirectory string, id uuid.UUID, perm os.FileMode) (string, error)
 	syncRecord      func(*os.File) error
+	// journalRecord journals such a record for the upstream. Replaced in
+	// tests to inject faults.
+	journalRecord func(context.Context, uuid.UUID, *pb.ClientMessage, *config.RelayConfig) (*relay.Session, error)
 	// sessionFactories allows for injecting mock session creators during tests.
 	sessionFactories struct {
 		newLocalStorageSession func(sessionUUID uuid.UUID, acceptMsg *pb.AcceptMessage, cfg *config.LocalStorageConfig) (SessionHandler, error)
@@ -182,7 +195,9 @@ func NewHandlerWithContext(ctx context.Context, conn net.Conn, cfg *config.Confi
 		newRecordID:     uuid.NewV4,
 		createRecordDir: storage.CreateUUIDRecordDir,
 		syncRecord:      (*os.File).Sync,
+		journalRecord:   relay.ForwardRecord,
 		finishedLinger:  finishedLinger,
+		commitInterval:  commitInterval(ctx),
 	}
 
 	// Initialize factories to point to the real session creation functions.
@@ -259,8 +274,10 @@ func (h *Handler) Handle() {
 				}
 				metrics.Global.DecrementActiveSessions()
 			}
-			if err := h.session.Close(); err != nil {
-				slog.Error("Failed to close session", "error", err, "remote_addr", h.conn.RemoteAddr())
+			// Failures are logged there. What could not be closed may not be
+			// stored, so nothing but a message already sent says it is.
+			if h.closeSession() != nil {
+				h.answered, h.finished = false, false
 			}
 			// At shutdown the process exits once the handlers have returned, so
 			// stay until the session's background work has stopped too. At any
@@ -269,7 +286,8 @@ func (h *Handler) Handle() {
 				background.Wait()
 			}
 		}
-		if err := h.processor.Close(); err != nil {
+		// A panic leaves neither mark set on anything it cut short.
+		if err := h.closeConnection(h.answered || h.finished); err != nil {
 			level := slog.LevelError
 			if peerGone(err) {
 				level = slog.LevelDebug
@@ -315,7 +333,7 @@ func (h *Handler) Handle() {
 		select {
 		case <-h.ctx.Done():
 			slog.Info("Connection handler stopping due to context cancellation", "remote_addr", h.conn.RemoteAddr())
-			h.announceShutdown()
+			h.announceShutdown(nil)
 			return
 		default:
 		}
@@ -348,8 +366,10 @@ func (h *Handler) Handle() {
 		if h.finished {
 			idle = h.finishedLinger
 		}
+		var idleDeadline time.Time
 		if idle > 0 {
-			if err := h.conn.SetReadDeadline(time.Now().Add(idle)); err != nil {
+			idleDeadline = time.Now().Add(idle)
+			if err := h.conn.SetReadDeadline(idleDeadline); err != nil {
 				slog.Error("Failed to set read deadline", "error", err)
 				return
 			}
@@ -360,20 +380,27 @@ func (h *Handler) Handle() {
 			continue
 		}
 
-		clientMsg, err := h.processor.ReadClientMessage()
+		clientMsg, err := h.readClientMessage(idleDeadline)
+		if errors.Is(err, errExchangeOver) {
+			return
+		}
 		if err != nil {
 			// Check if the error is due to context cancellation
 			select {
 			case <-h.ctx.Done():
 				slog.Info("Connection handler stopping due to context cancellation during read", "remote_addr", h.conn.RemoteAddr())
-				// A client that ended its stream has had everything it sent
-				// read, so this close answers it.
-				if !errors.Is(err, io.EOF) {
-					h.announceShutdown()
+				// A client whose stream has ended is not told of the shutdown,
+				// which would say nothing of what it sent. Only one that
+				// ended the TLS session itself is answered by the close.
+				if errors.Is(err, io.EOF) {
+					h.answered = h.clientEndedSession(err)
+				} else {
+					h.announceShutdown(nil)
 				}
 				return
 			default:
 				slog.Debug("Failed to read client message", "error", err, "remote_addr", h.conn.RemoteAddr())
+				h.answered = h.clientEndedSession(err)
 				return
 			}
 		}
@@ -385,19 +412,19 @@ func (h *Handler) Handle() {
 		// the handler past shutdown — see Server.Wait's bounded grace period.
 		if err := h.waitForRateToken(h.ctx); err != nil {
 			slog.Debug("Connection handler stopping while rate-limited", "remote_addr", h.conn.RemoteAddr(), "error", err)
-			h.announceShutdown()
+			h.announceShutdown(clientMsg)
 			return
 		}
 
 		serverMsg, err := h.processMessage(clientMsg)
 		if err != nil {
-			// Attempt to send a fatal error to the client. A state-machine
+			// Attempt to send a fatal error to the client. A protocol
 			// violation carries C's own wire text so the peer is told what it
 			// did wrong instead of being blamed for a server fault; anything
 			// else is an internal failure.
 			errText := "Internal Server Error"
-			if _, ok := errors.AsType[*stateMachineViolation](err); ok {
-				errText = stateMachineErrorText
+			if violation, ok := errors.AsType[*protocolViolation](err); ok {
+				errText = violation.reply
 			} else if errors.Is(err, errRejectNotStored) {
 				errText = errRejectNotStored.Error()
 			} else if errors.Is(err, errAlertNotStored) {
@@ -416,8 +443,14 @@ func (h *Handler) Handle() {
 				slog.Error("Error processing message", "error", err, "remote_addr", h.conn.RemoteAddr(),
 					"message_errors", metrics.Global.GetMessageErrors())
 			}
+			// A message given up because of the shutdown was not stored in
+			// part, so what came before it still stands. After any other
+			// failure nothing more is acknowledged.
+			if shuttingDown && errors.Is(err, context.Canceled) && !h.sendFinalCommitPoint(clientMsg) {
+				return
+			}
 			errMsg := &pb.ServerMessage{Type: &pb.ServerMessage_Error{Error: errText}}
-			_ = h.writeServerMessage(errMsg)
+			h.answered = h.writeServerMessage(errMsg) == nil
 			return
 		}
 
@@ -432,10 +465,14 @@ func (h *Handler) Handle() {
 				slog.Error("Failed to write server message", "error", err, "remote_addr", h.conn.RemoteAddr())
 				return
 			}
+			if point := serverMsg.GetCommitPoint(); point != nil {
+				h.clock.acknowledged(point)
+			}
 			// An error reply ends the exchange, as in C, which closes the
 			// connection once the error is written (logsrvd/logsrvd.c,
 			// server_msg_cb). Nothing sent after a refusal may be processed.
 			if _, refused := serverMsg.Type.(*pb.ServerMessage_Error); refused {
+				h.answered = true
 				return
 			}
 		}
@@ -458,6 +495,7 @@ func (h *Handler) Handle() {
 		if _, isExit := clientMsg.Type.(*pb.ClientMessage_ExitMsg); isExit {
 			slog.Debug("ExitMessage processed; closing connection",
 				"remote_addr", h.conn.RemoteAddr())
+			h.answered = true
 			return
 		}
 	}
@@ -467,18 +505,24 @@ func (h *Handler) Handle() {
 // one that has stopped reading cannot hold the shutdown up.
 const shutdownWriteTimeout = time.Second
 
-// announceShutdown tells a client whose exchange is not finished that it is
-// being cut off. Without this the close looks like a server that took
-// everything, which for a session it never acknowledges is all a client has to
-// go on. C sends nothing here (logsrvd/logsrvd.c, server_shutdown).
-func (h *Handler) announceShutdown() {
-	if h.finished {
+// announceShutdown tells a client whose exchange is not finished what of its
+// session is stored, short of the last record, and that it is being cut off.
+// Without the error the close looks like a server that took everything, which
+// for a session it never acknowledges is all a client has to go on. C sends
+// the final commit_point and closes without an error (logsrvd/logsrvd.c,
+// server_shutdown).
+//
+// unstored is as for sendFinalCommitPoint.
+func (h *Handler) announceShutdown(unstored *pb.ClientMessage) {
+	if h.finished || !h.sendFinalCommitPoint(unstored) {
 		return
 	}
 	msg := &pb.ServerMessage{Type: &pb.ServerMessage_Error{Error: logsrvclient.ShutdownReason}}
 	if err := h.writeServerMessage(msg); err != nil {
 		slog.Debug("Failed to tell the client of the shutdown", "error", err, "remote_addr", h.conn.RemoteAddr())
+		return
 	}
+	h.answered = true
 }
 
 // serverTimeoutContext derives a context bounded by server_timeout. A
@@ -557,16 +601,21 @@ func (h *Handler) handshakeTLS() error {
 	return tlsConn.HandshakeContext(ctx)
 }
 
-// stateMachineErrorText is the error string C sudo_logsrvd puts on the wire for
-// every state-guard failure (logsrvd/logsrvd.c:525, :562, :595, :667, :746,
-// :794, :830, :875).
-const stateMachineErrorText = "state machine error"
+// The error strings C sudo_logsrvd puts on the wire for a message that the
+// connection's state does not allow (logsrvd/logsrvd.c): the guard at the top
+// of each handler, handle_iobuf, handle_winsize and handle_suspend in a session
+// without an I/O log, and the default of handle_client_message.
+const (
+	stateMachineErrorText   = "state machine error"
+	protocolErrorText       = "protocol error"
+	unrecognizedMessageText = "unrecognized ClientMessage type"
+)
 
-// stateMachineViolation marks a message that arrived in a state where the
-// protocol does not allow it. It is fatal: Handle sends exactly one error
-// message and closes the connection, mirroring C, where the failing handler
-// sets closure->errstr and client_msg_cb jumps to send_error, which stops
-// reading and closes the connection once the error has been written
+// protocolViolation marks a message that the state of the connection does not
+// allow, and carries what the client is told. It is fatal: Handle sends exactly
+// one error message and closes the connection, mirroring C, where the failing
+// handler sets closure->errstr and client_msg_cb jumps to send_error, which
+// stops reading and closes the connection once the error has been written
 // (logsrvd/logsrvd.c:1274-1280, :473-508).
 //
 // Answering and reading on is not a harmless nicety. In relay mode the
@@ -578,9 +627,9 @@ const stateMachineErrorText = "state machine error"
 //
 // Conformance: docs/logsrvd-reference/ PROTO-042, PROTO-043.
 // Guarded by TestOutOfOrderMessageIsFatal.
-type stateMachineViolation struct{ detail string }
+type protocolViolation struct{ reply, detail string }
 
-func (e *stateMachineViolation) Error() string { return e.detail }
+func (e *protocolViolation) Error() string { return e.detail }
 
 // processMessage runs one client message through the state machine. An
 // AcceptMessage that comes back with an error is put on record here, the one
@@ -601,11 +650,18 @@ func (h *Handler) processMessage(clientMsg *pb.ClientMessage) (*pb.ServerMessage
 
 // dispatchMessage contains the main state machine for the protocol.
 func (h *Handler) dispatchMessage(clientMsg *pb.ClientMessage) (*pb.ServerMessage, error) {
+	// A message of no known type is refused as such in every state, as by C's
+	// handle_client_message.
+	if clientMsg.Type == nil {
+		return nil, &protocolViolation{reply: unrecognizedMessageText, detail: "ClientMessage with no type"}
+	}
+
 	// Nothing follows a reject or alert that opened no session, as in C
 	// (logsrvd/logsrvd.c, FINISHED). Without this one connection could store
 	// records without end. The state is checked before the message, as C does.
 	if h.finished {
-		return nil, &stateMachineViolation{
+		return nil, &protocolViolation{
+			reply:  stateMachineErrorText,
 			detail: fmt.Sprintf("%T received after the exchange finished", clientMsg.Type),
 		}
 	}
@@ -619,8 +675,19 @@ func (h *Handler) dispatchMessage(clientMsg *pb.ClientMessage) (*pb.ServerMessag
 		// means being cached and replayed upstream forever.
 		switch clientMsg.Type.(type) {
 		case *pb.ClientMessage_HelloMsg, *pb.ClientMessage_RestartMsg:
-			return nil, &stateMachineViolation{
+			return nil, &protocolViolation{
+				reply:  stateMachineErrorText,
 				detail: fmt.Sprintf("%T received during an active session", clientMsg.Type),
+			}
+		case *pb.ClientMessage_TtyinBuf, *pb.ClientMessage_TtyoutBuf, *pb.ClientMessage_StdinBuf,
+			*pb.ClientMessage_StdoutBuf, *pb.ClientMessage_StderrBuf,
+			*pb.ClientMessage_WinsizeEvent, *pb.ClientMessage_SuspendEvent:
+			// C refuses these by the session's kind before it looks at them.
+			if h.eventOnly {
+				return nil, &protocolViolation{
+					reply:  protocolErrorText,
+					detail: fmt.Sprintf("%T received in a session without an I/O log", clientMsg.Type),
+				}
 			}
 		}
 		// Before the event log or the store sees it. Accept, Reject and Alert
@@ -674,7 +741,7 @@ func (h *Handler) dispatchMessage(clientMsg *pb.ClientMessage) (*pb.ServerMessag
 		if alertTime := event.AlertMsg.GetAlertTime(); alertTime != nil {
 			slog.Info("Alert details", "alert_time", time.Unix(alertTime.TvSec, int64(alertTime.TvNsec)).UTC())
 		}
-		for _, info := range event.AlertMsg.GetInfoMsgs() {
+		for _, info := range protocol.RecordedInfo(event.AlertMsg.GetInfoMsgs()) {
 			slog.Info("Alert info", "key", eventlog.EscapeInvalidUTF8(info.GetKey()),
 				"value", eventlog.EscapeInvalidUTF8(info.GetStrval()))
 		}
@@ -686,7 +753,8 @@ func (h *Handler) dispatchMessage(clientMsg *pb.ClientMessage) (*pb.ServerMessag
 			if err != nil {
 				return nil, fmt.Errorf("%w: %w", errAlertNotStored, err)
 			}
-			h.finished = true
+			// A refusal is not a stored record: only its message answers.
+			h.finished = resp.GetError() == ""
 			return resp, nil
 		}
 		h.finished = true
@@ -695,25 +763,22 @@ func (h *Handler) dispatchMessage(clientMsg *pb.ClientMessage) (*pb.ServerMessag
 	case *pb.ClientMessage_RejectMsg:
 		slog.Info("Received RejectMessage", "reason", eventlog.EscapeInvalidUTF8(event.RejectMsg.Reason), "remote_addr", h.conn.RemoteAddr())
 		resp, err := h.handleReject(event.RejectMsg)
-		h.finished = err == nil
+		h.finished = err == nil && resp.GetError() == ""
 		return resp, err
 
 	case *pb.ClientMessage_RestartMsg:
 		slog.Info("Received RestartMessage", "log_id", eventlog.EscapeInvalidUTF8(event.RestartMsg.GetLogId()), "remote_addr", h.conn.RemoteAddr())
 		return h.handleRestart(event.RestartMsg)
 
-	case *pb.ClientMessage_ExitMsg:
-		// This can happen if a command is run without I/O logging.
-		slog.Info("Received ExitMessage for a non-I/O-logged session", "remote_addr", h.conn.RemoteAddr())
-		return nil, nil
-
 	default:
-		// I/O buffers, window-size and suspend events are valid only in
-		// RUNNING, so before any Accept they are state-machine errors. C
-		// answers with one error and closes (logsrvd/logsrvd.c:744-748,
-		// :794-796, :830-832 → :1274-1280); so must we, or an unauthenticated
+		// ExitMessage, I/O buffers, window-size and suspend events are valid
+		// only in RUNNING, so before any Accept they are state-machine errors.
+		// A command run without I/O logging still has its Accept first. C
+		// answers with one error and closes (handle_exit, handle_iobuf,
+		// handle_winsize, handle_suspend); so must we, or an unauthenticated
 		// peer keeps a connection slot and can keep provoking error replies.
-		return nil, &stateMachineViolation{
+		return nil, &protocolViolation{
+			reply:  stateMachineErrorText,
 			detail: fmt.Sprintf("%T received before session start", event),
 		}
 	}
@@ -755,11 +820,18 @@ func (h *Handler) storeInSession(clientMsg *pb.ClientMessage) (*pb.ServerMessage
 		// The message is stored, so the event log gets it as usual.
 		h.emitSessionEvent(clientMsg)
 		h.recordUnsealed(err.Error())
+	case journalledUnsealed(err):
+		// Likewise: the message is in the journal and will be forwarded.
+		h.emitSessionEvent(clientMsg)
+		h.recordUnsealedJournal(clientMsg, err)
 	case err != nil:
 		h.recordUnstored(clientMsg, err.Error())
 	case resp.GetError() != "":
 		h.recordUnstored(clientMsg, resp.GetError())
 	default:
+		if h.clock.record(clientMsg) {
+			h.clock.schedule(h.commitInterval)
+		}
 		h.emitSessionEvent(clientMsg)
 	}
 	return resp, err
@@ -884,7 +956,7 @@ func (h *Handler) registerSession(sessionUUID uuid.UUID, mode string, acceptMsg 
 	if p, ok := h.session.(sessions.MetadataProvider); ok {
 		info.Provider = p
 	}
-	h.registry.Register(info)
+	h.register(info)
 	// Race protection: if a self-deregistering session's background runner
 	// finished before we registered (e.g. relay cache write failed in
 	// NewSession's goroutine), its onDone callback's Deregister was a no-op
@@ -893,6 +965,14 @@ func (h *Handler) registerSession(sessionUUID uuid.UUID, mode string, acceptMsg 
 	if d, ok := h.session.(doneNotifier); ok && d.IsDone() {
 		h.registry.Deregister(h.sessionID)
 	}
+}
+
+// register lists the session in the registry. The log line is what ties the
+// management API's name for it to the log_id, and so to the session on disk.
+func (h *Handler) register(info sessions.SessionInfo) {
+	apiID := h.registry.Register(info)
+	slog.Info("Session registered", "api_session_id", apiID,
+		"log_id", eventlog.EscapeInvalidUTF8(info.ServerLogID), "remote_addr", info.RemoteAddr)
 }
 
 // registerRestartSession is the restart-path equivalent of registerSession.
@@ -924,7 +1004,7 @@ func (h *Handler) registerRestartSession(restartMsg *pb.RestartMessage, mode str
 	if p, ok := h.session.(sessions.MetadataProvider); ok {
 		info.Provider = p
 	}
-	h.registry.Register(info)
+	h.register(info)
 	// Same race guard as registerSession: a self-deregistering (relay) session
 	// whose runner finished before we registered would have had its onDone
 	// Deregister no-op; detect that and remove our just-added entry.
@@ -1031,7 +1111,7 @@ func (h *Handler) waitForRateToken(ctx context.Context) error {
 func (h *Handler) applyRuncwdFallback(acceptMsg *pb.AcceptMessage) {
 	// Create a map for quick lookups of info messages
 	infoMap := make(map[string]string)
-	for _, info := range acceptMsg.InfoMsgs {
+	for _, info := range protocol.RecordedInfo(acceptMsg.InfoMsgs) {
 		if strval := info.GetStrval(); strval != "" {
 			infoMap[info.GetKey()] = strval
 		}
@@ -1074,6 +1154,14 @@ func (h *Handler) setOrUpdateInfoMessage(acceptMsg *pb.AcceptMessage, key, value
 			info.Value = &pb.InfoMessage_Strval{Strval: value}
 			return
 		}
+	}
+
+	// The message is validated again as it is stored or journalled, and by the
+	// upstream of a relay, so a full list takes no more: the value is then not
+	// recorded, and the message stays as the client sent it.
+	if len(acceptMsg.InfoMsgs) >= protocol.InfoEntriesMax {
+		slog.Warn("No room to record a derived value in a full info list", "key", key)
+		return
 	}
 
 	// If not found, add new InfoMessage
@@ -1126,7 +1214,7 @@ func (h *Handler) handleReject(rejectMsg *pb.RejectMessage) (*pb.ServerMessage, 
 		eventRecord[k] = v
 	}
 
-	data, err := json.MarshalIndent(eventlog.EscapeInvalidUTF8Map(eventRecord), "", "  ")
+	data, err := storage.EncodeLogJSON(eventRecord)
 	if err != nil {
 		return nil, fmt.Errorf("%w: %w", errRejectNotStored, err)
 	}
@@ -1144,17 +1232,20 @@ func (h *Handler) handleReject(rejectMsg *pb.RejectMessage) (*pb.ServerMessage, 
 }
 
 // forwardRecord journals a reject, or an alert outside a session, for the
-// upstream. The record is durable when it returns without an error. The
-// response is nil unless require_upstream refuses the record, as it would an
-// accept.
+// upstream. The record is durable when it returns without an error, and one
+// that was journalled without being sealed is alerted. The response is nil
+// unless require_upstream refuses the record, as it would an accept.
 func (h *Handler) forwardRecord(msg *pb.ClientMessage) (*pb.ServerMessage, error) {
-	record, err := relay.ForwardRecord(h.ctx, h.newRecordID(), msg, &h.config.Relay)
+	record, err := h.journalRecord(h.ctx, h.newRecordID(), msg, &h.config.Relay)
 	if record != nil {
 		// Journalled. The upstream will know it as coming from this relay.
 		h.logPeer(record.LogID())
 	}
-	if errors.Is(err, relay.ErrUpstreamUnreachable) {
+	switch {
+	case errors.Is(err, relay.ErrUpstreamUnreachable):
 		return h.refuseUnauditable(), nil
+	case journalledUnsealed(err):
+		h.recordUnsealedJournal(msg, err)
 	}
 	return nil, err
 }
@@ -1170,6 +1261,7 @@ func (h *Handler) handleRestart(restartMsg *pb.RestartMessage) (*pb.ServerMessag
 		}
 		h.session = session
 		h.logID = restartMsg.GetLogId()
+		h.clock.resume(restartMsg.GetResumePoint())
 		h.recallAccept()
 		h.registerRestartSession(restartMsg, "local")
 		h.logPeer(h.logID)
@@ -1191,6 +1283,7 @@ func (h *Handler) handleRestart(restartMsg *pb.RestartMessage) (*pb.ServerMessag
 		}
 		h.session = session
 		h.logID = restartMsg.GetLogId()
+		h.clock.resume(restartMsg.GetResumePoint())
 		h.recallAccept()
 		h.registerRestartSession(restartMsg, "relay")
 		h.logPeer(h.logID)

@@ -23,9 +23,9 @@ import (
 // record was written but could not be made durable it is delivered too, and the
 // error says that the sender must not be told it is stored.
 //
-// The returned Session is for waiting on the delivery. It takes no messages and
-// needs no Close. It is also returned with ErrUpstreamUnreachable, delivery
-// being under way then too.
+// The returned Session is for waiting on the delivery and naming the record. It
+// takes no messages and needs no Close. It is returned whenever the record was
+// written, with an error or without, delivery being under way then too.
 func ForwardRecord(ctx context.Context, id uuid.UUID, msg *pb.ClientMessage, cfg *config.RelayConfig) (*Session, error) {
 	if !isStandaloneRecord(msg) {
 		return nil, fmt.Errorf("relay record: %T is not a reject or an alert", msg.GetType())
@@ -42,7 +42,7 @@ func ForwardRecord(ctx context.Context, id uuid.UUID, msg *pb.ClientMessage, cfg
 	err = s.seal()
 	go s.run()
 	if err != nil {
-		return nil, err
+		return s, err
 	}
 	// Probed only once the record is durable: the probe can take as long as
 	// connect_timeout.

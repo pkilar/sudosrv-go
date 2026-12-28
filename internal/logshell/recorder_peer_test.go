@@ -56,13 +56,8 @@ func TestRecorderAnswersOnlyItsOwnUser(t *testing.T) {
 		}
 		return cmd
 	}
-	// Without --map-auto unshare forks nothing, so asking this first leaves
-	// no child behind where user namespaces are refused outright.
 	if os.Getuid() != 0 {
-		out, err := exec.CommandContext(ctx, "unshare", "--user", "--map-root-user", "true").CombinedOutput()
-		if err != nil {
-			t.Skipf("cannot create a user namespace: %v: %s", err, out)
-		}
+		needUserNamespace(t)
 	}
 	if out, err := asOtherUser("-test.run=^$").CombinedOutput(); err != nil {
 		t.Skipf("cannot run as a second user: %v: %s", err, out)
@@ -98,4 +93,16 @@ func TestRecorderPeerHelperProcess(t *testing.T) {
 		t.Fatal(err)
 	}
 	fmt.Printf("connected, answered %q\n", answer)
+}
+
+// needUserNamespace skips the test where this account may not make a user
+// namespace. It is asked before an unshare with --map-auto, which, refused, can
+// leave a child holding its output that is then waited for forever. Without
+// that flag unshare forks nothing.
+func needUserNamespace(t *testing.T) {
+	t.Helper()
+	out, err := exec.CommandContext(t.Context(), "unshare", "--user", "--map-root-user", "true").CombinedOutput()
+	if err != nil {
+		t.Skipf("cannot create a user namespace: %v: %s", err, out)
+	}
 }

@@ -289,7 +289,12 @@ func TestIOSessionNeedsRunargv(t *testing.T) {
 			t.Errorf("%s with session kind %d refused: %v", name, open, err)
 		}
 	}
-	requireAccepted(t, eventTime, with(strs("runargv")))
+	// An empty list is no argument vector either.
+	messages = eventMessages(eventTime, with(strs("runargv")))
+	err = protocol.ValidateClientMessage(messages["accept"], protocol.NoSession)
+	if err == nil || !strings.Contains(err.Error(), "runargv") {
+		t.Errorf("I/O accept with an empty runargv: error = %v", err)
+	}
 }
 
 func TestWhatClientsSendIsAccepted(t *testing.T) {

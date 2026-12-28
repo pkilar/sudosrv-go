@@ -19,6 +19,7 @@ import (
 	"sudosrv/internal/protocol"
 	pb "sudosrv/pkg/sudosrv_proto"
 	"sync"
+	"syscall"
 	"time"
 
 	"uuid"
@@ -99,9 +100,13 @@ var (
 
 // OpenSink chooses how this session will be recorded.
 //
-//	journal_directory usable?  -> journal, forward when the session ends
-//	otherwise, server reachable? -> stream live
-//	neither                     -> ErrRecordingUnavailable
+//	journal_directory usable and trusted? -> journal, forward when the session ends
+//	otherwise, server reachable?          -> stream live
+//	neither                               -> ErrRecordingUnavailable
+//
+// A spool in which another account could change a journal is not used (see
+// checkSpool), and an alert says so. That never costs a recording that the
+// server can take.
 //
 // Journalling FIRST when a spool is configured is deliberate. It keeps the
 // network out of the keystroke path entirely, so a slow or distant log server
@@ -122,7 +127,11 @@ func OpenSink(ctx context.Context, cfg *Config) (Sink, error) {
 			return newBufferedSink(wrapSink(s)), nil
 		}
 		journalErr = err
-		slog.Warn("logsh journal unavailable, trying the log server directly", "dir", dir, "error", err)
+		if _, untrusted := errors.AsType[untrustedSpool](err); untrusted {
+			recordingAlert(fmt.Sprintf("the journal spool is refused, so the session goes to the log server or is not recorded: %v", err))
+		} else {
+			slog.Warn("logsh journal unavailable, trying the log server directly", "dir", dir, "error", err)
+		}
 	}
 
 	// Not returned directly on failure: doing so would drop journalErr on a
@@ -143,12 +152,6 @@ func OpenSink(ctx context.Context, cfg *Config) (Sink, error) {
 		proc, chosen, err := connectAny(ctx, cfgs)
 		if err == nil {
 			s := &streamSink{proc: proc, cfg: chosen, servers: cfgs}
-			// Only a context marked by recordingContext is a session lifetime. Any
-			// other deadline belongs to the caller's connect/accept step, and
-			// keeping it would silently fail every later Send once it lapsed.
-			if ctx.Value(recordingLifetimeKey{}) == true {
-				s.lifetime = ctx
-			}
 			return newBufferedSink(wrapSink(s)), nil
 		}
 		streamErr = err
@@ -162,6 +165,17 @@ func OpenSink(ctx context.Context, cfg *Config) (Sink, error) {
 
 // wrapSink is the seam through which tests make a sink fail.
 var wrapSink = func(s Sink) Sink { return s }
+
+// fsyncJournal and fsyncSpool are the seams through which tests watch, and
+// fail, what is forced to disk.
+var (
+	fsyncJournal = (*os.File).Sync
+	fsyncSpool   = (*os.File).Sync
+)
+
+// journalSyncInterval is how long a written record may wait to be forced to
+// disk. It is sudo_logsrvd's commit point interval (ACK_FREQUENCY).
+var journalSyncInterval = 10 * time.Second
 
 // connectAny dials each configured log server in the order written and returns
 // the first connection that succeeds, together with the config it was made
@@ -197,11 +211,8 @@ func connectAny(ctx context.Context, cfgs []logsrvclient.Config) (protocol.Proce
 
 // streamSink sends messages to the log server as they are produced.
 type streamSink struct {
-	// lifetime bounds sends and finalization for a supervised certificate session.
-	// Nil retains the ordinary unbounded streaming write path.
-	lifetime context.Context
-	proc     protocol.Processor
-	cfg      logsrvclient.Config
+	proc protocol.Processor
+	cfg  logsrvclient.Config
 	// expectAck records whether this session will be acknowledged at all. An
 	// I/O session gets a log id and, at the end, a commit point. An event-only
 	// session gets NEITHER: the server's EventSession returns no ServerMessage
@@ -307,12 +318,10 @@ func (s *streamSink) write(ctx context.Context, msg *pb.ClientMessage) error {
 	return err
 }
 
+// Send is bounded by the response timeout alone, as Finish is: see
+// Recorder.Exit.
 func (s *streamSink) Send(msg *pb.ClientMessage) error {
-	ctx := s.lifetime
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	err := s.write(ctx, msg)
+	err := s.write(context.Background(), msg)
 	if err == nil && !s.expectAck {
 		s.kept = append(s.kept, msg)
 	}
@@ -320,18 +329,15 @@ func (s *streamSink) Send(msg *pb.ClientMessage) error {
 }
 
 // Finish waits for the server's final commit point, which is its statement that
-// the transcript is durable. Returning before it would let logsh exit -- and
-// sshd tear the connection down -- while the session was still only in the
-// server's memory.
+// the transcript is durable, and then for it to end the exchange (see
+// awaitStored). Returning before that would let logsh exit -- and sshd tear the
+// connection down -- while the session was still only in the server's memory.
 func (s *streamSink) Finish(ctx context.Context, elapsed time.Duration) error {
-	if s.lifetime != nil {
-		ctx = s.lifetime
-	}
 	if s.expectAck {
-		return logsrvclient.ReadCommitAtLeast(ctx, s.proc, s.cfg, elapsed)
+		return awaitStored(ctx, s.proc, s.cfg, elapsed)
 	}
-	// Nothing acknowledges an event-only session, but a server that would not
-	// have it says so before it closes.
+	// Nothing acknowledges an event-only session. A server that will not have it
+	// may say so before it closes; a close without an error is taken as stored.
 	err := logsrvclient.AwaitClose(ctx, s.proc, s.cfg)
 	if !errors.Is(err, logsrvclient.ErrServerShuttingDown) {
 		return err
@@ -364,7 +370,8 @@ type journalSink struct {
 	lock *os.File
 	cfg  *Config
 	// torn is set when a partial record could not be removed, after which
-	// anything appended would be unreadable.
+	// anything appended would be unreadable, or when the journal could not be
+	// forced to disk, after which nothing says what it holds.
 	torn error
 }
 
@@ -376,6 +383,10 @@ func newJournalSink(dir string, cfg *Config) (*journalSink, error) {
 	}
 	if err := os.MkdirAll(dir, 0o700); err != nil && !os.IsExist(err) {
 		return nil, fmt.Errorf("create journal directory %s: %w", dir, err)
+	}
+	// A journal that another account can replace or remove is not a record.
+	if err := checkSpool(dir); err != nil {
+		return nil, err
 	}
 	path := filepath.Join(dir, JournalPrefix+uuid.NewV4().String()+journalLockedSuffix)
 	// Made under another name and locked before it takes its own, so that a
@@ -390,7 +401,9 @@ func newJournalSink(dir string, cfg *Config) (*journalSink, error) {
 	}
 	lock, err := holdJournal(making)
 	if err == nil {
-		if err = renameNoReplace(making, path); err != nil {
+		// The name it is due can be read off the one it has, and may be
+		// taken by the time it gets there.
+		if path, err = renameFree(making, path); err != nil {
 			_ = lock.Close()
 		}
 	}
@@ -400,9 +413,10 @@ func newJournalSink(dir string, cfg *Config) (*journalSink, error) {
 	return &journalSink{path: path, file: f, lock: lock, cfg: cfg}, nil
 }
 
-// Start writes the AcceptMessage as the journal's first record. No log id exists
-// yet: the server assigns one when the journal is finally delivered, and nothing
-// in the session needs it before then.
+// Start writes the AcceptMessage as the journal's first record and forces it,
+// and the journal's name, to disk. No log id exists yet: the server assigns one
+// when the journal is finally delivered, and nothing in the session needs it
+// before then.
 func (j *journalSink) Start(_ context.Context, accept *pb.ClientMessage) (string, error) {
 	// A session is not begun that could not be closed. The 4 is the length
 	// prefix.
@@ -410,10 +424,53 @@ func (j *journalSink) Start(_ context.Context, accept *pb.ClientMessage) (string
 		// Nothing has been written, so there is no record to keep.
 		return "", errors.Join(err, os.Remove(j.path))
 	}
-	return "", j.append(accept)
+	if err := j.append(accept); err != nil {
+		return "", err
+	}
+	err := j.sync()
+	if err == nil {
+		err = syncSpool(filepath.Dir(j.path))
+	}
+	if err != nil {
+		// The session does not begin, so this journal is not one to deliver.
+		_, kept := j.abandon()
+		return "", errors.Join(err, kept)
+	}
+	return "", nil
 }
 
 func (j *journalSink) Send(msg *pb.ClientMessage) error { return j.append(msg) }
+
+// sync forces what has been written to disk. After a failure nothing says which
+// records got there, so nothing more is added to the journal and it is not
+// delivered.
+func (j *journalSink) sync() error {
+	if j.torn != nil || j.file == nil {
+		return j.torn
+	}
+	if err := fsyncJournal(j.file); err != nil {
+		j.torn = fmt.Errorf("journal %s may not have reached the disk: %w", j.path, err)
+	}
+	return j.torn
+}
+
+// syncSpool forces a journal's name to disk. A spool its writers may not list
+// cannot be opened, and a filesystem may not sync a directory at all: neither
+// is a reason to refuse the session, whose records are still synced.
+func syncSpool(dir string) error {
+	d, err := os.Open(dir) // #nosec G304 -- the configured spool
+	if err == nil {
+		err = errors.Join(fsyncSpool(d), d.Close())
+	}
+	if errors.Is(err, fs.ErrPermission) || errors.Is(err, errors.ErrUnsupported) || errors.Is(err, syscall.EINVAL) {
+		expiryAuditf(syslog.LOG_INFO, "cannot force the name of a journal in %s to disk: %v", dir, err)
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("sync spool %s: %w", dir, err)
+	}
+	return nil
+}
 
 // append writes one record whole or not at all. A journal that ends in half a
 // record cannot be read past it, or delivered.
@@ -459,7 +516,11 @@ func (j *journalSink) Finish(ctx context.Context, _ time.Duration) error {
 	}
 
 	err := retryFlush(ctx, journalRetryBudget, func() error {
-		return flushHeld(ctx, j.path, j.lock, j.cfg, nil)
+		now, err := flushHeld(ctx, j.path, j.lock, j.cfg, nil)
+		if now != "" {
+			j.path = now
+		}
+		return err
 	})
 	if err == nil {
 		return nil
@@ -473,8 +534,8 @@ func (j *journalSink) Finish(ctx context.Context, _ time.Duration) error {
 	}
 
 	// Retryable, but the budget ran out while the user waits to log out.
-	dead := j.path + journalUndelivered
-	if rnErr := renameNoReplace(j.path, dead); rnErr != nil {
+	dead, rnErr := renameFree(j.path, j.path+journalUndelivered)
+	if rnErr != nil {
 		return fmt.Errorf("journal %s could not be delivered (%w) and could not be parked (%w)", j.path, err, rnErr)
 	}
 	return fmt.Errorf("session recorded to %s but not delivered: %w", dead, err)
@@ -485,7 +546,7 @@ func (j *journalSink) seal() error {
 	if j.file == nil {
 		return nil
 	}
-	syncErr := j.file.Sync()
+	syncErr := fsyncJournal(j.file)
 	closeErr := j.file.Close()
 	j.file = nil
 	if err := errors.Join(syncErr, closeErr); err != nil {
@@ -498,19 +559,16 @@ func (j *journalSink) seal() error {
 // delivers, and returns where it is.
 func (j *journalSink) abandon() (kept string, err error) {
 	err = j.seal()
-	held := j.path + journalIncomplete
-	if rnErr := renameNoReplace(j.path, held); rnErr != nil {
+	held, rnErr := renameFree(j.path, j.path+journalIncomplete)
+	if rnErr != nil {
 		return j.path, errors.Join(err, fmt.Errorf("set aside journal %s: %w", j.path, rnErr))
 	}
 	return held, err
 }
 
 func (j *journalSink) Close() error {
-	var err error
-	if j.file != nil {
-		err = j.file.Close()
-		j.file = nil
-	}
+	// A journal that was never finished is forced to disk as it stands.
+	err := j.seal()
 	if j.lock != nil {
 		err = errors.Join(err, j.lock.Close())
 		j.lock = nil
@@ -547,15 +605,22 @@ func (j *journalSink) Close() error {
 //
 // It does not ask who wrote the journal. DeliverSpool does.
 func FlushJournal(ctx context.Context, path string, cfg *Config) error {
+	_, err := flushJournal(ctx, path, cfg)
+	return err
+}
+
+// flushJournal is FlushJournal that also returns the name the journal has
+// afterwards, which is empty once it is delivered.
+func flushJournal(ctx context.Context, path string, cfg *Config) (string, error) {
 	// Its name is what says so, and delivering it could store a session with a
 	// gap that nothing marks. A person decides what to do with it.
 	if strings.HasSuffix(path, journalIncomplete) {
-		return fmt.Errorf("%w, not delivered: %s", ErrJournalIncomplete, path)
+		return path, fmt.Errorf("%w, not delivered: %s", ErrJournalIncomplete, path)
 	}
 
 	held, err := holdJournal(path)
 	if err != nil {
-		return fmt.Errorf("claim journal %s: %w", path, err)
+		return path, fmt.Errorf("claim journal %s: %w", path, err)
 	}
 	defer func() { _ = held.Close() }()
 	return flushHeld(ctx, path, held, cfg, nil)
@@ -564,11 +629,12 @@ func FlushJournal(ctx context.Context, path string, cfg *Config) error {
 // flushHeld is FlushJournal for a journal whose lock the caller holds. It reads
 // through held, so that what is sent is the file that was locked and validated,
 // whatever its name comes to mean. Every record has to pass check, if there is
-// one.
-func flushHeld(ctx context.Context, path string, held *os.File, cfg *Config, check recordCheck) error {
+// one. It returns the name the journal has afterwards, which is empty once it is
+// delivered.
+func flushHeld(ctx context.Context, path string, held *os.File, cfg *Config, check recordCheck) (string, error) {
 	claimed, err := held.Stat()
 	if err != nil {
-		return fmt.Errorf("claim journal %s: %w", path, err)
+		return path, fmt.Errorf("claim journal %s: %w", path, err)
 	}
 	// The journal is what was there when it was claimed. Its writer may be able
 	// to go on appending, and reading to the end would then never end.
@@ -585,20 +651,20 @@ func flushHeld(ctx context.Context, path string, held *os.File, cfg *Config, che
 		return nil
 	}
 
-	flushing := path + journalFlushing
-	if err := renameNoReplace(path, flushing); err != nil {
-		if errors.Is(err, fs.ErrExist) {
-			return fmt.Errorf("claim journal %s: something else already has the name %s and is left as it is: %w", path, flushing, err)
-		}
-		return fmt.Errorf("claim journal %s: %w", path, err)
+	// The claim is what keeps a crash from having the journal sent twice: no
+	// delivery sends what is named .flushing, whoever named it so.
+	flushing, err := renameFree(path, path+journalFlushing)
+	if err != nil {
+		return path, fmt.Errorf("claim journal %s: %w", path, err)
 	}
 	// putBack undoes the claim of a journal of which nothing was sent, so that
 	// it is tried again.
-	putBack := func(cause error) error {
-		if err := renameNoReplace(flushing, path); err != nil {
-			return fmt.Errorf("%w, and the journal could not be un-claimed: %w", cause, err)
+	putBack := func(cause error) (string, error) {
+		back, err := renameFree(flushing, path)
+		if err != nil {
+			return flushing, fmt.Errorf("%w, and the journal could not be un-claimed: %w", cause, err)
 		}
-		return cause
+		return back, cause
 	}
 	// A journal kept after an earlier attempt takes its terminal name from the
 	// session, not from that attempt.
@@ -646,14 +712,15 @@ func flushHeld(ctx context.Context, path string, held *os.File, cfg *Config, che
 	if err := transmitJournal(ctx, journal(), chosen, proc, check, expectAck, elapsed); err != nil {
 		if errors.Is(err, logsrvclient.ErrUpstreamRejected) {
 			// A definitive refusal: the server parsed the session and said no,
-			// so it stored nothing and every retry gets the same answer.
+			// so every retry gets the same answer. One that refused only the end
+			// has the transcript; the journal has the rest.
 			return park(flushing, name+journalRejected, err, nil)
 		}
 		if errors.Is(err, logsrvclient.ErrServerShuttingDown) {
 			// The server says it did not finish, so the session is sent again.
 			return putBack(err)
 		}
-		// Bytes went out and no acknowledgement came back. Whether the server
+		// Bytes went out and the session was not confirmed. Whether the server
 		// committed the session is genuinely unknown from here, and the protocol
 		// offers no way to ask -- there is no idempotency key to replay against,
 		// so a retry that guesses wrong stores the same transcript twice under
@@ -670,12 +737,14 @@ func flushHeld(ctx context.Context, path string, held *os.File, cfg *Config, che
 		// Delivered but not removable. Renaming it out of the way is essential:
 		// left as-is it would be replayed again on the next sweep and the server
 		// would store the same session twice under two log ids.
-		if rnErr := renameNoReplace(flushing, name+journalDelivered); rnErr != nil {
+		kept, rnErr := renameFree(flushing, name+journalDelivered)
+		if rnErr != nil {
 			expiryAuditf(syslog.LOG_ERR, "journal %s was delivered but can be neither removed (%v) nor renamed (%v); replaying it would duplicate the session",
 				flushing, err, rnErr)
 		}
+		return kept, nil
 	}
-	return nil
+	return "", nil
 }
 
 // park moves a journal aside under a terminal name and reports why.
@@ -683,16 +752,17 @@ func flushHeld(ctx context.Context, path string, held *os.File, cfg *Config, che
 // The bytes are always kept. A journal is frequently the only copy of a
 // privileged session, so every failure path here ends in a rename rather than a
 // delete.
-func park(from, to string, sentinel, cause error) error {
-	if rnErr := renameNoReplace(from, to); rnErr != nil {
-		return fmt.Errorf("%w and the journal could not be parked: %w", errors.Join(sentinel, cause), rnErr)
+func park(from, to string, sentinel, cause error) (string, error) {
+	kept, rnErr := renameFree(from, to)
+	if rnErr != nil {
+		return from, fmt.Errorf("%w and the journal could not be parked: %w", errors.Join(sentinel, cause), rnErr)
 	}
 	if cause == nil {
-		return fmt.Errorf("%w; journal kept at %s", sentinel, to)
+		return kept, fmt.Errorf("%w; journal kept at %s", sentinel, kept)
 	}
 	// Joined rather than formatted so errors.Is matches BOTH the terminal
 	// sentinel the caller switches on and whatever underlying failure caused it.
-	return fmt.Errorf("%w; journal kept at %s", errors.Join(sentinel, cause), to)
+	return kept, fmt.Errorf("%w; journal kept at %s", errors.Join(sentinel, cause), kept)
 }
 
 // validateJournal parses a journal end to end without sending anything, and
@@ -806,7 +876,33 @@ func transmitJournal(ctx context.Context, journal io.Reader, client logsrvclient
 	if !expectAck {
 		return logsrvclient.AwaitClose(ctx, proc, client)
 	}
-	return logsrvclient.ReadCommitAtLeast(ctx, proc, client, elapsed)
+	return awaitStored(ctx, proc, client, elapsed)
+}
+
+// awaitStored waits until the server has a whole I/O session. The commit point
+// that covers the session counts its elapsed time, which an ExitMessage adds
+// none of, so it does not show that the exit was stored: a server can commit the
+// transcript and then shut down or die.
+//
+// A close without an error after that commit point is taken to mean the exit is
+// stored, and it is all there is to go by: nothing in the protocol acknowledges
+// an exit. A server that could not store it may send an error first, which fails
+// the delivery here. sudo_logsrvd told to stop need not, and a server that read
+// the exit and died before storing it cannot: that loss is not seen.
+func awaitStored(ctx context.Context, proc protocol.Processor, cfg logsrvclient.Config, elapsed time.Duration) error {
+	if err := logsrvclient.ReadCommitAtLeast(ctx, proc, cfg, elapsed); err != nil {
+		return err
+	}
+	// The transcript has been taken by now, so unlike the wait for a session
+	// that is never acknowledged this one does not grow with its length: a user
+	// may be waiting to log out.
+	err := cfg.WithTimeout(ctx, func(c context.Context) error {
+		return logsrvclient.AwaitClose(c, proc, cfg)
+	})
+	if err != nil {
+		return fmt.Errorf("the server committed the transcript and did not confirm the end of the session: %w", err)
+	}
+	return nil
 }
 
 // bufferedSink moves the actual delivery onto its own goroutine.
@@ -874,12 +970,32 @@ type queuedMessage struct {
 	done chan<- error
 }
 
+// run writes what is queued, and has a sink that holds it on this host force it
+// to disk within journalSyncInterval of being written.
 func (b *bufferedSink) run() {
 	defer b.wg.Done()
-	for q := range b.ch {
-		err := b.write(q.msg)
-		if q.done != nil {
-			q.done <- err
+	held, _ := b.inner.(interface{ sync() error })
+	var due <-chan time.Time
+	for {
+		select {
+		case q, ok := <-b.ch:
+			if !ok {
+				return
+			}
+			err := b.write(q.msg)
+			if q.done != nil {
+				q.done <- err
+			}
+			// Armed by the first write since the last sync, so that output
+			// that never pauses does not put it off.
+			if held != nil && due == nil {
+				due = time.After(journalSyncInterval)
+			}
+		case <-due:
+			due = nil
+			if err := held.sync(); err != nil {
+				b.fail(err)
+			}
 		}
 	}
 }
@@ -901,6 +1017,13 @@ func (b *bufferedSink) write(msg *pb.ClientMessage) error {
 		b.exitKept = b.exitKept || msg.GetExitMsg() != nil
 		return nil
 	}
+	b.fail(err)
+	return err
+}
+
+// fail notes that the record could not be kept, and on the first such failure
+// puts the marker of the gap into it.
+func (b *bufferedSink) fail(err error) {
 	b.mu.Lock()
 	if b.sendErr == nil {
 		b.sendErr = err
@@ -915,7 +1038,6 @@ func (b *bufferedSink) write(msg *pb.ClientMessage) error {
 		b.marker = failed(err)
 		b.mark()
 	}
-	return err
 }
 
 // mark puts the marker of the gap into the record, if it is not there yet, and
@@ -1044,7 +1166,13 @@ var journalRetryBudget = 10 * time.Second
 // it does give up the journal is kept, so the cost of stopping is delay,
 // never loss.
 func flushWithBudget(ctx context.Context, path string, cfg *Config, budget time.Duration) error {
-	return retryFlush(ctx, budget, func() error { return FlushJournal(ctx, path, cfg) })
+	return retryFlush(ctx, budget, func() error {
+		now, err := flushJournal(ctx, path, cfg)
+		if now != "" {
+			path = now
+		}
+		return err
+	})
 }
 
 // terminalOutcome reports that a journal has been parked and is not to be tried

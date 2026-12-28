@@ -25,15 +25,15 @@
    "id": "ARCH-004",
    "status": "DIVERGENT",
    "severity": "low",
-   "go_source": "cmd/sudosrv/main.go:54-73, cmd/sudosrv/main.go:103-142, cmd…",
-   "notes": "A supervisor keying on exit status 1 for 'startup failed' misclassifies config and listener failures; a SIGTERM racing startup takes the default disposition. No client-visible effect."
+   "go_source": "cmd/sudosrv/main.go (main, handleApplicationError, runServerWithGracefulShutdown); internal/server/signals.go (CatchStop)",
+   "notes": "A supervisor keying on exit status 1 for 'startup failed' misclassifies config and listener failures. A SIGTERM that arrives before the server starts listening takes the default disposition. No client-visible effect."
   },
   {
    "id": "ARCH-005",
    "status": "ABSENT",
    "severity": "low",
    "go_source": "—",
-   "notes": "Narrow: no site is wider than the configured mode, so nothing is loosened. Under the shipped unit (no UMask=, i.e. 0022) the 0750/0640 defaults land exactly. Only an operator configuring gr…"
+   "notes": "Narrow: no site is wider than the configured mode, so nothing is loosened. The shipped unit's UMask=0027 takes nothing from a mode derived from iolog_mode. A stricter umask set elsewhere narrows the configured mode."
   },
   {
    "id": "ARCH-006",
@@ -131,7 +131,7 @@
    "status": "MATCH",
    "severity": "none",
    "go_source": "internal/server/server.go:406-500 (reload), internal/server/listeners.go:96-148, internal/server/tlsparams.go",
-   "notes": ""
+   "notes": "In relay mode a reload keeps relay_cache_directory, which is scanned only at startup, and warns that the configured one is ignored until a restart; journals already waiting for delivery keep the relay settings they were queued with, and a warning names the keys that changed."
   },
   {
    "id": "ARCH-020",
@@ -207,8 +207,8 @@
    "id": "ARCH-030",
    "status": "PARTIAL",
    "severity": "low",
-   "go_source": "internal/connection/handler.go:238-249",
-   "notes": "Operator diagnostics only: a truncated session is visible as a closed connection but is not flagged as truncated without enabling debug logging."
+   "go_source": "internal/connection/handler.go (Handle); internal/relay/session.go (run)",
+   "notes": "A relay session that ends without an ExitMessage is logged at WARN. In local mode a truncated session shows only as a closed connection at the default log level."
   },
   {
    "id": "ARCH-031",
@@ -233,10 +233,10 @@
   },
   {
    "id": "ARCH-034",
-   "status": "PARTIAL",
-   "severity": "low",
-   "go_source": "internal/storage/session.go:1219-1224, internal/storage/ses…",
-   "notes": "Restart accuracy only: after an abrupt disconnect during a quiet period the client resumes from a slightly older commit point and re-sends a little more I/O. No shipped client blocks on int…"
+   "status": "INTENTIONAL",
+   "severity": "informational",
+   "go_source": "internal/connection/commit_cadence.go",
+   "notes": "One timer per I/O session, started by the first record and stopped once everything stored is acknowledged, but it lags C by one interval (see PROTO-033). A client that resumes after an abrupt disconnect does so from a commit point up to two intervals old and re-sends a little more I/O."
   },
   {
    "id": "ARCH-035",
@@ -249,15 +249,15 @@
    "id": "ARCH-036",
    "status": "PARTIAL",
    "severity": "low",
-   "go_source": "internal/connection/handler.go:351-401, internal/storage/se…",
-   "notes": "No effect on any conforming client and no data-integrity impact; an out-of-order ClientHello/Restart mid-session is dropped rather than answered with an error and a close."
+   "go_source": "internal/connection/handler.go (dispatchMessage, Handle)",
+   "notes": "Every message type gets C's answer in every state it is read in, \"protocol error\" in a session without an I/O log included. Nothing is processed after the ExitMessage, where C still works through what arrived in the same read (an AlertMessage is recorded there, anything else refused). No stock client sends anything after it. The text is that of sudo's current source: sudo 1.9.17 answers \"invalid ClientMessage\" for every refused message instead, and closes a connection finished by a reject without answering what follows."
   },
   {
    "id": "ARCH-037",
-   "status": "PARTIAL",
+   "status": "MATCH",
    "severity": "low",
-   "go_source": "internal/connection/handler.go:713-784, internal/connection…",
-   "notes": "After a denied command the socket lingers until the client closes it — which the stock client does. Only a non-stock peer leaks a slot, and now that idle_timeout defaults to off it leaks in…"
+   "go_source": "internal/connection/handler.go (dispatchMessage, Handle)",
+   "notes": "A connection finished by a reject is closed after one second, where C closes at once."
   },
   {
    "id": "ARCH-038",
@@ -268,17 +268,17 @@
   },
   {
    "id": "ARCH-039",
-   "status": "PARTIAL",
-   "severity": "low",
-   "go_source": "internal/server/server.go:278-340, internal/connection/hand…",
-   "notes": "On SIGTERM with an open idle session: no final commit_point (so a reconnecting client resends more I/O than after sudo_logsrvd's shutdown), shutdown always burns the full 30s failsafe, and…"
+   "status": "INTENTIONAL",
+   "severity": "informational",
+   "go_source": "internal/server/server.go (gracefulShutdown); internal/connection/handler.go (announceShutdown); internal/connection/shutdown_commit.go",
+   "notes": "A connection with an I/O log gets a final commit_point once the session is closed and then, unlike C, the error \"server shutting down\" so that the close cannot pass for success. Unlike C the commit_point never covers the last stored record (see PROTO-051). No commit_point is sent for a session that cannot be closed, or when an ExitMessage was read and not stored."
   },
   {
    "id": "ARCH-040",
    "status": "PARTIAL",
    "severity": "low",
-   "go_source": "internal/server/server.go:322-339, cmd/sudosrv/main.go:28",
-   "notes": "An idle connected client makes the 30s failsafe the only exit path, tripling C's worst-case stop time. Relevant to TimeoutStopSec=30s in the shipped unit, which it exactly meets."
+   "go_source": "internal/server/server.go (gracefulShutdown, waitForGoroutines); cmd/sudosrv/main.go (shutdownTimeout)",
+   "notes": "Every connection is woken when the shutdown starts, so an idle client does not hold it up. The failsafe is 30s, three times C's, followed by a bounded drain of the event log; the packaged unit allows 90s (TimeoutStopSec)."
   },
   {
    "id": "ARCH-041",
@@ -305,7 +305,7 @@
    "id": "ARCH-044",
    "status": "PARTIAL",
    "severity": "low",
-   "go_source": "cmd/sudosrv/main.go:252-260, internal/server/server.go:332-…",
+   "go_source": "internal/server/server.go (waitForGoroutines); cmd/sudosrv/main.go (runServerWithGracefulShutdown)",
    "notes": "The process reports exit 0 even when a handler was still wedged at the 30s failsafe, where C only reaches its exit path after the loop actually breaks. A supervisor cannot distinguish a cle…"
   },
   {
@@ -319,7 +319,7 @@
    "id": "CONF-001",
    "status": "INTENTIONAL",
    "severity": "low",
-   "go_source": "internal/config/config.go:34-112,179-189; README.md:20",
+   "go_source": "internal/config/config.go (Config, unmarshalConfig); README.md",
    "notes": "An existing /etc/sudo_logsrvd.conf must be hand-translated; nothing a client can observe."
   },
   {
@@ -333,105 +333,105 @@
    "id": "CONF-003",
    "status": "INTENTIONAL",
    "severity": "informational",
-   "go_source": "internal/config/config.go:179-189 (yaml.v3 scanner)",
+   "go_source": "internal/config/config.go (unmarshalConfig; yaml.v3 scanner)",
    "notes": "None."
   },
   {
    "id": "CONF-004",
    "status": "INTENTIONAL",
    "severity": "informational",
-   "go_source": "internal/config/config.go:179-189; examples/config.yaml (use…",
+   "go_source": "internal/config/config.go (unmarshalConfig); examples/config.yaml",
    "notes": "None beyond a loud parse error if INI comment syntax is pasted in."
   },
   {
    "id": "CONF-005",
    "status": "INTENTIONAL",
    "severity": "informational",
-   "go_source": "internal/config/config.go:179-189 (yaml.v3 scanner)",
+   "go_source": "internal/config/config.go (unmarshalConfig; yaml.v3 scanner)",
    "notes": "A continued INI line must be rewritten during migration. Nothing observable at runtime."
   },
   {
    "id": "CONF-006",
    "status": "PARTIAL",
    "severity": "low",
-   "go_source": "internal/config/config.go:63-64,110-111 (bool fields); yaml…",
+   "go_source": "internal/config/config.go (unmarshalConfig, ServerConfig, LocalStorageConfig)",
    "notes": "Migration friction only; a rejected value aborts the load loudly rather than being silently misread."
   },
   {
    "id": "CONF-007",
    "status": "PARTIAL",
    "severity": "low",
-   "go_source": "internal/config/config.go:50-57,66-81,219-239; yaml.v3 deco…",
+   "go_source": "internal/config/config.go (applyZeroValueDefaults, Validate)",
    "notes": "Operator-visible only: a nonsense max_connections silently becomes unlimited instead of being rejected. No client-facing effect."
   },
   {
    "id": "CONF-008",
-   "status": "PARTIAL",
+   "status": "MATCH",
    "severity": "low",
-   "go_source": "internal/config/config.go:108-109,228-245,384-407",
-   "notes": "An operator who follows the daemon's own advice produces a config that will not load and exits 2. Loud, but self-inflicted by the diagnostic."
+   "go_source": "internal/config/mode.go (parseModeKeys, parseMode)",
+   "notes": "Read as octal, with or without a leading 0, from 0 to 0777. The 0o prefix is also accepted."
   },
   {
    "id": "CONF-009",
-   "status": "PARTIAL",
+   "status": "MATCH",
    "severity": "low",
-   "go_source": "internal/config/config.go:118-131; internal/server/server.g…",
-   "notes": "After a SIGHUP with a typo'd log level, the running config is a hybrid: the new file's values with the old log level, and only an ERROR line marks it."
+   "go_source": "internal/config/config.go (Validate); internal/server/server.go (reload, buildReload, rejectReload)",
+   "notes": "A rejected value aborts the load. A reload is all or nothing and keeps the previous configuration."
   },
   {
    "id": "CONF-010",
    "status": "MATCH",
    "severity": "none",
-   "go_source": "internal/config/config.go:118-131,147-177; internal/server/…",
+   "go_source": "internal/config/config.go (defaultConfig, LoadConfig); internal/server/server.go (buildReload)",
    "notes": ""
   },
   {
    "id": "CONF-011",
    "status": "PARTIAL",
    "severity": "low",
-   "go_source": "internal/config/config.go:193-246; yaml.v3 decode.go:581-58…",
+   "go_source": "internal/config/config.go (applyZeroValueDefaults, applyListenerChoice); yaml.v3 null handling",
    "notes": "An operator who blanks a value expecting to disable a feature silently gets the compiled default instead, with no diagnostic."
   },
   {
    "id": "CONF-012",
    "status": "DIVERGENT",
    "severity": "low",
-   "go_source": "internal/config/config.go:44-45,62,179-189; yaml.v3 decode.…",
+   "go_source": "internal/config/config.go (ServerConfig, RelayConfig, unmarshalConfig); yaml.v3 duplicate keys",
    "notes": "A config C accepts fails to load here — loud. Multi-listener and ordered-standby-relay deployments need a second process or a load balancer."
   },
   {
    "id": "CONF-013",
    "status": "DIVERGENT",
    "severity": "low",
-   "go_source": "cmd/sudosrv/main.go:78; internal/config/config.go:118-124",
+   "go_source": "cmd/sudosrv/main.go (parseCommandLineFlags); internal/config/config.go (LoadConfig)",
    "notes": "Running the binary outside its source tree without -config exits 2. Migration/ops friction only."
   },
   {
    "id": "CONF-014",
    "status": "INTENTIONAL",
    "severity": "low",
-   "go_source": "internal/config/config.go:114-131",
+   "go_source": "internal/config/config.go (LoadConfig, LoadConfigRequired)",
    "notes": "The daemon can never start on pure defaults; a config.yaml must always be shipped, and all three packages do."
   },
   {
    "id": "CONF-015",
    "status": "DIVERGENT",
    "severity": "low",
-   "go_source": "cmd/sudosrv/main.go:54-100",
+   "go_source": "cmd/sudosrv/main.go (parseCommandLineFlags)",
    "notes": "An init script or unit written for sudo_logsrvd dies immediately with 'flag provided but not defined: -f'. Loud in every case."
   },
   {
    "id": "CONF-016",
    "status": "ABSENT",
    "severity": "informational",
-   "go_source": "cmd/sudosrv/main.go:76-100 (no equivalent flag or config ke…",
+   "go_source": "cmd/sudosrv/main.go (parseCommandLineFlags; no equivalent flag or key)",
    "notes": "None."
   },
   {
    "id": "CONF-017",
    "status": "INTENTIONAL",
    "severity": "low",
-   "go_source": "cmd/sudosrv/main.go:54-73,240-261; packaging/systemd/sudosrv.serv…",
+   "go_source": "cmd/sudosrv/main.go (parseCommandLineFlags, setupStructuredLogging); packaging/systemd/sudosrv.service",
    "notes": "No way to self-background for a sysvinit script; under systemd the behavior equals C's -n mode, which is what C recommends for supervised operation."
   },
   {
@@ -445,35 +445,35 @@
    "id": "CONF-019",
    "status": "INTENTIONAL",
    "severity": "informational",
-   "go_source": "internal/server/listeners.go:96-148",
+   "go_source": "internal/server/listeners.go (planListeners, commitListeners)",
    "notes": "Reconciliation now matches on the verbatim address string as C does, including the DNS consequence: an unchanged string whose resolution moved does not rebind. Deliberately different in ordering -- every NEW address is bound BEFORE any removed one is closed, where C frees first and can end with zero listeners and sudo_fatalx. A reload that cannot bind therefore changes nothing here instead of exiting the daemon; the cost is that swapping two listeners' ports needs two reloads. Guarded by TestReload_RebindsListeners and TestReload_UnbindableAddressKeepsPreviousListeners."
   },
   {
    "id": "CONF-020",
-   "status": "ABSENT",
+   "status": "PARTIAL",
    "severity": "low",
-   "go_source": "cmd/sudosrv/main.go:198 (slog JSON handler on os.Stdout)",
-   "notes": "Rotation is whatever journald or the container runtime provides. Operator-visible only."
+   "go_source": "internal/eventlog/sink.go (newFileSink); internal/server/server.go (commitReload, rejectReload)",
+   "notes": "The event logfile is reopened on every SIGHUP, a rejected reload included, so it can be rotated as with C. The daemon's own log goes to stdout and is rotated by whatever collects it."
   },
   {
    "id": "CONF-021",
    "status": "ABSENT",
    "severity": "low",
-   "go_source": "cmd/sudosrv/main.go:54-100 (no pid-file code path anywhere…",
+   "go_source": "cmd/sudosrv/main.go (no pid-file code path)",
    "notes": "Tooling expecting /run/sudo/sudo_logsrvd.pid finds nothing."
   },
   {
    "id": "CONF-022",
    "status": "DIVERGENT",
    "severity": "low",
-   "go_source": "internal/config/config.go:44-45; internal/server/server.go:…",
+   "go_source": "internal/config/config.go (ServerConfig); internal/server/server.go (listenTCP)",
    "notes": "A named host that resolves to both A and AAAA yields a single listener; a client reaching the server over the other family gets ECONNREFUSED. Every C-style address string fails loudly at st…"
   },
   {
    "id": "CONF-023",
    "status": "DIVERGENT",
    "severity": "low",
-   "go_source": "internal/config/config.go:151 (ListenAddress default '127.0…",
+   "go_source": "internal/config/config.go (defaultConfig, applyListenerChoice)",
    "notes": "Default is loopback plaintext, used only when a file sets neither listen_address nor listen_address_tls, so a TLS-only file opens no plaintext port. A minimal config accepts only local clients; every shipped config sets the address."
   },
   {
@@ -494,35 +494,35 @@
    "id": "CONF-026",
    "status": "PARTIAL",
    "severity": "low",
-   "go_source": "internal/server/server.go:78,104,209 (net.Listen/tls.Listen…",
-   "notes": "None at C's defaults; probes are more aggressive than a typical system default. Missing option, not a divergence."
+   "go_source": "internal/server/server.go (listenTCP)",
+   "notes": "Keepalive is enabled on accepted connections with the system's timing, as with C's default. There is no key to turn it off."
   },
   {
    "id": "CONF-027",
    "status": "ABSENT",
    "severity": "low",
-   "go_source": "internal/config/config.go:42-58 (no pid_file field)",
+   "go_source": "internal/config/config.go (ServerConfig; no pid_file field)",
    "notes": "No pid file is written; the systemd units make it unnecessary."
   },
   {
    "id": "CONF-028",
    "status": "ABSENT",
    "severity": "low",
-   "go_source": "cmd/sudosrv/main.go:167-206; internal/config/config.go:57",
+   "go_source": "cmd/sudosrv/main.go (setupStructuredLogging); internal/config/config.go (ServerConfig)",
    "notes": "Sites collecting logsrvd diagnostics via syslog must instead collect the process's stdout via journald."
   },
   {
    "id": "CONF-029",
    "status": "ABSENT",
    "severity": "low",
-   "go_source": "internal/config/config.go:47,147-177; internal/server/serve…",
+   "go_source": "internal/config/config.go (defaultConfig, Validate); internal/server/server.go (Start)",
    "notes": "Only the implicit default path is missing; the failure is loud and immediate rather than deferred."
   },
   {
    "id": "CONF-030",
    "status": "ABSENT",
    "severity": "low",
-   "go_source": "internal/config/config.go:46,147-177 (no access(R_OK) probe…",
+   "go_source": "internal/config/config.go (defaultConfig); internal/server/server.go (Start)",
    "notes": "TLS requires three explicit keys and refuses to start otherwise with a clear message. Missing option, safer posture."
   },
   {
@@ -530,27 +530,27 @@
    "status": "PARTIAL",
    "severity": "low",
    "go_source": "internal/config/config.go",
-   "notes": "tls_cacert_file exists with an empty default meaning the system trust store; C's access(R_OK) probe of a default path is not reproduced."
+   "notes": "tls_cacert_file exists with an empty default meaning the system trust store; C's access(R_OK) probe of a default path is not reproduced. Stricter than C for client certificates: tls_check_peer with no bundle is a configuration error unless tls_check_peer_system_roots is true, because the system store accepts any publicly issued certificate."
   },
   {
    "id": "CONF-032",
    "status": "NA",
    "severity": "none",
-   "go_source": "internal/server/server.go:100-103",
+   "go_source": "internal/server/tlsparams.go (buildTLSConfig)",
    "notes": "Go's crypto/tls implements no finite-field Diffie-Hellman (DHE) suites — key exchange is ECDHE, or RSA under TLS 1.2 — and exposes no API to supply DH parameters. A tls_dhparams setting cou…"
   },
   {
    "id": "CONF-033",
    "status": "INTENTIONAL",
    "severity": "low",
-   "go_source": "internal/config/config.go (CipherSuites), internal/server/tlsparams.go:127-133",
-   "notes": "tls_ciphers_v12 selects TLS 1.2 suites by IANA name, not as an OpenSSL cipher string -- nothing in Go can parse 'HIGH:!aNULL', so a config written for C fails to load rather than being guessed at. Only the forward-secret AEAD suites in tls.CipherSuites() are selectable; tls.InsecureCipherSuites() is never consulted, so no config can negotiate CBC or 3DES. An unknown name fails the load where C warns and silently reverts to its defaults, which would leave a typo'd hardening change appearing to be in effect. No tls_ciphers_v13 counterpart: Go ignores CipherSuites for TLS 1.3 entirely. C's v13 default (TLS_AES_256_GCM_SHA384) is among the three Go offers, so the default path negotiates the same suite."
+   "go_source": "internal/config/config.go (CipherSuites), internal/server/tlsparams.go (buildTLSConfig)",
+   "notes": "tls_ciphers_v12 selects TLS 1.2 suites by IANA name, not as an OpenSSL cipher string -- nothing in Go can parse 'HIGH:!aNULL', so a config written for C fails to load rather than being guessed at. Only the forward-secret AEAD suites in tls.CipherSuites() are selectable: a CBC suite is refused by name, tls.InsecureCipherSuites() is never consulted, and an unset list means the same AEAD set rather than Go's default (which includes CBC), so no config can negotiate CBC or 3DES. An unknown name fails the load where C warns and silently reverts to its defaults, which would leave a typo'd hardening change appearing to be in effect. No tls_ciphers_v13 counterpart: Go ignores CipherSuites for TLS 1.3 entirely. C's v13 default (TLS_AES_256_GCM_SHA384) is among the three Go offers, so the default path negotiates the same suite. The client side (the relay and logsh) offers its server the same AEAD set for TLS 1.2 and has no setting to narrow it."
   },
   {
    "id": "CONF-034",
    "status": "ABSENT",
    "severity": "low",
-   "go_source": "internal/server/server.go:90-94 (tls.LoadX509KeyPair only)",
+   "go_source": "internal/server/tlsparams.go (buildTLSConfig); internal/server/certreload.go (newKeyPairReloader)",
    "notes": "Diagnostics only, and it cuts both ways: a broken chain surfaces at every client handshake instead of once at startup, while a self-signed server certificate needs no opt-out here."
   },
   {
@@ -564,14 +564,14 @@
    "id": "CONF-036",
    "status": "ABSENT",
    "severity": "low",
-   "go_source": "internal/server/server.go:100-103",
+   "go_source": "internal/server/tlsparams.go (buildTLSConfig)",
    "notes": "None at C's defaults; subsumed by CONF-035."
   },
   {
    "id": "CONF-037",
    "status": "NA",
    "severity": "none",
-   "go_source": "internal/server/server.go:85-108",
+   "go_source": "internal/server/listeners.go (bindListener); internal/server/tlsparams.go (buildTLSConfig)",
    "notes": "crypto/tls is unconditionally part of the Go standard library; there is no build variant without it, so the 'TLS not supported' rejection path and the conditional tls_* key table have no an…"
   },
   {
@@ -592,14 +592,14 @@
    "id": "CONF-040",
    "status": "PARTIAL",
    "severity": "low",
-   "go_source": "internal/config/config.go:160,234-236; internal/relay/sessi…",
+   "go_source": "internal/config/config.go (defaultConfig, RelayConfig); internal/logsrvclient/client.go (Connect)",
    "notes": "On a high-latency path the dial is abandoned after 5s and retried with backoff; delivery is delayed, not lost, unless a finite reconnect_attempts is also configured."
   },
   {
    "id": "CONF-041",
    "status": "INTENTIONAL",
    "severity": "informational",
-   "go_source": "internal/relay/session.go:396-414 (calculateBackoff), 266-2…",
+   "go_source": "internal/relay/delivery.go (attempt, backoff)",
    "notes": "Different retry cadence; no delivery-correctness difference."
   },
   {
@@ -613,14 +613,14 @@
    "id": "CONF-043",
    "status": "INTENTIONAL",
    "severity": "low",
-   "go_source": "internal/relay/session.go:54-78; README.md:146-172; config-…",
-   "notes": "Deliberate: relay is C's store_first made unconditional, so the upstream never sees a live session and a client that dies without ExitMessage waits for the next restart to be delivered. Rat…"
+   "go_source": "internal/relay/session.go (HandleClientMessage, run); internal/relay/abandoned.go (restartGrace); README.md",
+   "notes": "Deliberate: relay is C's store_first made unconditional, so the upstream never sees a live session. A finished session is delivered at once; one whose client went away without an ExitMessage is delivered when no restart has resumed it for five times max_reconnect_interval, at least one minute."
   },
   {
    "id": "CONF-044",
    "status": "MATCH",
    "severity": "none",
-   "go_source": "internal/relay/session.go:960,969-974",
+   "go_source": "internal/logsrvclient/client.go (Connect)",
    "notes": ""
   },
   {
@@ -634,63 +634,63 @@
    "id": "CONF-046",
    "status": "ABSENT",
    "severity": "low",
-   "go_source": "internal/relay/session.go:966-972; internal/config/config.g…",
+   "go_source": "internal/logsrvclient/client.go (buildTLSConfig); internal/config/config.go (resolveRelayTLSInheritance)",
    "notes": "Credential problems surface as per-attempt handshake failures at flush time rather than once at config load. Diagnostics only."
   },
   {
    "id": "CONF-047",
    "status": "PARTIAL",
    "severity": "low",
-   "go_source": "internal/relay/session.go:970; internal/config/config.go:64…",
-   "notes": "Pointing at a self-signed upstream produces loud per-attempt handshake failures and a growing cache until the operator sets tls_skip_verify: true, which reproduces C's default posture. No s…"
+   "go_source": "internal/logsrvclient/client.go (buildTLSConfig); internal/config/config.go (RelayConfig)",
+   "notes": "A self-signed or private-CA upstream produces loud handshake failures and a growing cache until its CA is named in relay.tls_cacert_file or installed in the system trust store, or tls_skip_verify: true is set, which reproduces C's default posture."
   },
   {
    "id": "CONF-048",
    "status": "NA",
    "severity": "none",
-   "go_source": "internal/config/config.go:179-189",
+   "go_source": "internal/config/config.go (RelayConfig, unmarshalConfig)",
    "notes": "Configuration is YAML unmarshalled into a fixed struct, so there is no INI key table and no 'illegal key' concept; a relay tls_checkhost key simply does not exist. Worth recording for opera…"
   },
   {
    "id": "CONF-049",
    "status": "DIVERGENT",
    "severity": "low",
-   "go_source": "internal/storage/session.go:315-341,603-698,1508-1533; inte…",
+   "go_source": "internal/storage/session.go (buildSessionPath, DecodeLogID)",
    "notes": "`sudoreplay <ID>` with the stock -d fails to resolve a session; the operator must pass -d /var/log/gosudo-io/<user>. No command is ever killed by this."
   },
   {
    "id": "CONF-050",
    "status": "MATCH",
    "severity": "none",
-   "go_source": "internal/config/config.go:170; internal/storage/session.go:…",
+   "go_source": "internal/config/config.go (LocalStorageConfig); internal/storage/session.go (buildSessionPath)",
    "notes": ""
   },
   {
    "id": "CONF-051",
    "status": "MATCH",
    "severity": "none",
-   "go_source": "internal/config/config.go:173; internal/storage/session.go:…",
+   "go_source": "internal/config/config.go (LocalStorageConfig); internal/storage/session.go (ensureStreamFile)",
    "notes": ""
   },
   {
    "id": "CONF-052",
    "status": "MATCH",
    "severity": "none",
-   "go_source": "internal/storage/session.go:1180-1210",
+   "go_source": "internal/storage/session.go (writeIoEntry)",
    "notes": ""
   },
   {
    "id": "CONF-053",
    "status": "ABSENT",
    "severity": "low",
-   "go_source": "internal/storage/session.go:277-291,1032-1100",
+   "go_source": "internal/storage/session.go (buildSessionPath, createSessionDir)",
    "notes": "Ownership must be arranged externally by choosing the unit's User=. No practical read failure."
   },
   {
    "id": "CONF-054",
    "status": "ABSENT",
    "severity": "low",
-   "go_source": "internal/storage/session.go:277-291",
+   "go_source": "internal/storage/session.go (buildSessionPath, createSessionDir)",
    "notes": "Same practical outcome as C's default when the daemon owns the tree."
   },
   {
@@ -704,21 +704,21 @@
    "id": "CONF-056",
    "status": "MATCH",
    "severity": "none",
-   "go_source": "internal/config/config.go:174; internal/storage/session.go:…",
+   "go_source": "internal/config/config.go (LocalStorageConfig); internal/storage/session.go (writeIoEntry); internal/storage/filter.go",
    "notes": ""
   },
   {
    "id": "CONF-057",
    "status": "INTENTIONAL",
    "severity": "informational",
-   "go_source": "internal/config/config.go (ValidatePassPromptRegex), internal/storage/filter.go:46-110",
+   "go_source": "internal/config/config.go (ValidatePassPromptRegex), internal/storage/filter.go (NewPasswordFilter)",
    "notes": "Configurable now, with C's semantics: the first configured pattern replaces the default set rather than adding to it, patterns over 1024 bytes are rejected, and any compile failure aborts the config load. Deliberately different in the DEFAULT set: C ships one pattern ([Pp]assword[: ]*) and this ships nine covering en/de/es/fr/pt/ru/CJK prompts plus PIN and passphrase. The divergence only ever masks more than C, never less. Go's regexp handles a leading (?i) natively, so C's convention for requesting case-insensitivity is accepted as written."
   },
   {
    "id": "CONF-058",
    "status": "DIVERGENT",
    "severity": "informational",
-   "go_source": "internal/eventlog/, internal/connection/handler.go (emitEvent, emitSessionEvent, emitExitEvent), internal/server/server.go:114-121",
+   "go_source": "internal/eventlog/, internal/connection/handler.go (emitEvent, emitSessionEvent, emitExitEvent), internal/server/server.go (Start)",
    "notes": "Sub-command accepts and rejects and alerts inside a session are logged, with the session's TSID and, for I/O sessions, C's @offset. The exit of a resumed session is identified from the stored log.json or journal head, and marked \"incomplete record\" if that cannot be read. Unlike C, an in-session alert carries the TSID."
   },
   {
@@ -726,7 +726,7 @@
    "status": "INTENTIONAL",
    "severity": "low",
    "go_source": "internal/eventlog/eventlog.go (SudoLine, JSONLine)",
-   "notes": "log_format accepts sudo (the default, matching C's field order and octal control-character escaping, with COMMAND rendered as new_logline does: path, then argv[1:], quoted and blank-escaped) and json, which carries runargv, runenv and submitenv and, over syslog, is sent as one unsplit message like do_syslog_json. Deliberately different for json: this emits one compact object per line, where C's json is currently an alias for json_pretty and rewrites the entire file as a single object on every event. That shape cannot be tailed, appended to by two writers, or shipped line-by-line, which is what an event stream is for. C's json_compact and json_pretty spellings are not accepted. A byte that is not part of valid UTF-8 is written in octal (#ooo) in sudo format, where C copies it raw, and as the text \\xHH in json format."
+   "notes": "log_format accepts sudo (the default, matching C's field order and octal control-character escaping, with COMMAND rendered as new_logline does: path, then argv[1:], quoted and blank-escaped) and json, which carries runargv, runenv and submitenv and, over syslog, is sent as one unsplit message like do_syslog_json. Deliberately different for json: this emits one compact object per line, where C's json is currently an alias for json_pretty and rewrites the entire file as a single object on every event. That shape cannot be tailed, appended to by two writers, or shipped line-by-line, which is what an event stream is for. C's json_compact and json_pretty spellings are not accepted. A byte that is not part of valid UTF-8 is written in octal (#ooo) in sudo format, where C copies it raw, and as the text \\xHH in json format. The sudo format also writes the C1 controls in octal, which C's iscntrl lets through, and a semicolon that would read as the \" ; \" field separator (a space or an end of the value on both sides) as #073, which C does not escape; COMMAND, the last field, keeps its semicolons as in C. The json keys come in a fixed order, identifying and server-written fields first and runargv, runenv and submitenv last, so that truncation by a syslog daemon costs the lists. The number lists are included; C's numeric values and other info strings (runuid, columns and lines among them) are not. In json, DEL, the C1 controls, U+2028 and U+2029 are written as JSON escapes, so a record is one line to any reader and parses to the same values."
   },
   {
    "id": "CONF-060",
@@ -740,7 +740,7 @@
    "status": "INTENTIONAL",
    "severity": "informational",
    "go_source": "internal/eventlog/sink.go (splitSyslogLine); internal/config/config.go (SyslogConfig.MaxLen)",
-   "notes": "Lines are broken at the last space that fits and messages after a record's first carry C's \"(command continued)\" marker. Deliberately different in two details: no character and no escape sequence (#ooo, \\\\, \\') is divided, where C cuts at the byte; and the space at a break stays at the end of its message instead of being dropped, so the messages without their prefixes join up to the line."
+   "notes": "Lines are broken at the last space that fits and messages after a record's first carry C's \"(command continued)\" marker. Deliberately different in two details: no character and no escape sequence (#ooo, \\\\, \\') is divided, where C cuts at the byte; and the space at a break stays at the end of its message instead of being dropped, so the messages without their prefixes join up to the line. A message the socket refuses as too long (syslog.maxlen set above what it takes, or a long json record) is split into smaller ones rather than given up."
   },
   {
    "id": "CONF-062",
@@ -761,41 +761,41 @@
    "status": "INTENTIONAL",
    "severity": "informational",
    "go_source": "internal/config/config.go (LogFileConfig); internal/eventlog/sink.go (newFileSink)",
-   "notes": "logfile.path is implemented, opened O_WRONLY|O_APPEND|O_CREAT|O_NOFOLLOW as C does and flock'd per write. Deliberately different for time_format: this takes a Go reference-time layout rather than C's strftime string, because translating strftime would mean shipping a parser for a format nothing else in this config uses. C's default '%h %e %T' is 'Jan _2 15:04:05' here, and is the default. A path that is not a regular file (a FIFO, device or socket) is refused when it is opened; C opens whatever is there, and writing to such a thing can block with no deadline or go nowhere."
+   "notes": "logfile.path is implemented, opened O_WRONLY|O_APPEND|O_CREAT|O_NOFOLLOW as C does and flock'd per write. Deliberately different for time_format: this takes a Go reference-time layout rather than C's strftime string, because translating strftime would mean shipping a parser for a format nothing else in this config uses. C's default '%h %e %T' is 'Jan _2 15:04:05' here, and is the default. A path that is not a regular file (a FIFO, device or socket) is refused when it is opened; C opens whatever is there, and writing to such a thing can block with no deadline or go nowhere. Where its permissions allow it is opened for reading too, so that a record is never appended to a partly written line. Neither server syncs the event log."
   },
   {
    "id": "CONF-065",
    "status": "ABSENT",
    "severity": "low",
-   "go_source": "internal/config/config.go:34-39",
+   "go_source": "internal/config/config.go (LogFileConfig)",
    "notes": "Subsumed by CONF-058."
   },
   {
    "id": "CONF-066",
    "status": "PARTIAL",
    "severity": "low",
-   "go_source": "internal/storage/session.go:752-842",
+   "go_source": "internal/storage/session.go (getNextSeq, parseSeqFile, formatSeqFile)",
    "notes": "Unreachable in practice at 2.18 billion sessions; refusing is the safer outcome. No knob to clamp, and nothing to clamp."
   },
   {
    "id": "CONF-067",
    "status": "NA",
    "severity": "none",
-   "go_source": "internal/server/server.go:345-380",
+   "go_source": "internal/server/server.go (Start, prepareReload)",
    "notes": "The spec records this as an internal structuring concern with no external contract. Go has no shared iolog/eventlog library holding process-global state: configuration is a value passed to…"
   },
   {
    "id": "CONF-068",
    "status": "NA",
    "severity": "none",
-   "go_source": "internal/server/server.go:345-362",
+   "go_source": "internal/server/server.go (reload, buildReload, prepareReload)",
    "notes": "The spec records this as an ordering artifact and states that an implementation validating up front should not be marked divergent. reload() does exactly that: LoadConfigRequired, then conf…"
   },
   {
    "id": "CONF-069",
    "status": "MATCH",
    "severity": "high",
-   "go_source": "internal/eventlog/eventlog.go:209 (escapeControl applied before sink.write), internal/eventlog/sink.go:122-135,215-222",
+   "go_source": "internal/eventlog/eventlog.go (escapeControl); internal/eventlog/sink.go",
    "notes": "Ported from upstream e6f482a8d. Escaping happens once at the single sink.write call site, so both the syslog and logfile sinks are covered and splitSyslogLine budgets against the escaped length as C does. Go also escapes the prefix in json format, where C has no prefix at all -- harmless, and a consequence of the pre-existing divergence that Go prefixes JSON records (see CONF-059). Covered by TestFileSinkEscapesSubmitUser and TestSplitSyslogLineBudgetsEscapedUser."
   },
   {
@@ -870,10 +870,10 @@
   },
   {
    "id": "IOLOG-011",
-   "status": "DIVERGENT",
-   "severity": "low",
-   "go_source": "internal/storage/session.go:776",
-   "notes": "A concurrently running sudo_logsrvd or sudoers plugin on the same iolog_dir is not excluded, so both can read the same counter value. Requires the same mixed-implementation shared tree as I…"
+   "status": "MATCH",
+   "severity": "none",
+   "go_source": "internal/storage/session.go (getNextSeq); internal/storage/writer_lock_linux.go",
+   "notes": "Blocking open file description lock on the whole seq file, which excludes C's lockf(3) and fcntl record locks in both directions on Linux. Other unix builds use flock(2), as for the timing lock (IOLOG-034). Releases that used flock on seq are not excluded by this lock."
   },
   {
    "id": "IOLOG-012",
@@ -898,10 +898,10 @@
   },
   {
    "id": "IOLOG-015",
-   "status": "DIVERGENT",
+   "status": "MATCH",
    "severity": "low",
-   "go_source": "internal/config/config.go:108-109,168-174,228-245,355-370",
-   "notes": "Default transcripts are group-readable (0640/0750) where C ships 0600/0700. Practically narrow because both run as root:root, so the delta is 'members of group root can read' - but it is a…"
+   "go_source": "internal/config/config.go (DeriveIologModes, EffectiveFileMode, EffectiveDirMode)",
+   "notes": "Modes are derived from iolog_mode as C does, 0600/0700 by default."
   },
   {
    "id": "IOLOG-016",
@@ -921,8 +921,8 @@
    "id": "IOLOG-018",
    "status": "PARTIAL",
    "severity": "low",
-   "go_source": "internal/storage/session.go:150-171,357,766",
-   "notes": "The seq symlink is only exploitable by someone who can already write log_directory, which is root-owned - not a practical escalation. The missing swapids retry means a root-squashing NFS ex…"
+   "go_source": "internal/storage/sessionfile.go (openFileAt, openSessionRoot); internal/storage/session.go (openSessionFileAt, openSeqFile)",
+   "notes": "Symlinks are refused in place of every session file, of the session directory and of seq; anything but a regular file is refused too. The EACCES write-bit restore matches. The second retry under the I/O log owner's IDs (iolog_swapids) is missing, so a root-squashing NFS export is not supported."
   },
   {
    "id": "IOLOG-019",
@@ -956,8 +956,8 @@
    "id": "IOLOG-023",
    "status": "DIVERGENT",
    "severity": "low",
-   "go_source": "internal/storage/session.go:1293-1440",
-   "notes": "sudoreplay parses Go-written log.json. Go-only keys (server_log_id, submit_time) are unknown scalars it ignores. Alerts, sub-commands and restarts go to events.jsonl: arrays of objects stop it. C writes a byte that is not valid UTF-8 into log.json raw (lib/util/json.c). Go writes it as the text \\xHH, because encoding/json would otherwise replace it with U+FFFD; the plain log file has it in octal. Path components keep the raw byte, as C does."
+   "go_source": "internal/storage/session.go (updateLogJSON)",
+   "notes": "sudoreplay parses Go-written log.json. It ignores the keys only Go writes (server_log_id, submit_time, server_peer, server_compressed). Alerts, sub-commands and restarts go to events.jsonl: arrays of objects stop it. C writes a byte that is not valid UTF-8 into log.json raw (lib/util/json.c). Go writes it as the text \\xHH, because encoding/json would otherwise replace it with U+FFFD; the plain log file has it in octal. U+2028 and U+2029 are written raw, since C's parser decodes only \\u00XX escapes. Path components keep the raw byte, as C does."
   },
   {
    "id": "IOLOG-024",
@@ -982,10 +982,10 @@
   },
   {
    "id": "IOLOG-027",
-   "status": "PARTIAL",
-   "severity": "low",
-   "go_source": "internal/storage/session.go:1710",
-   "notes": "timing is the one file whose final mode ignores configuration: file_permissions 0600 still yields 0440. Group-readable where C would be 0400. Same class as IOLOG-015 - a looser default, not…"
+   "status": "MATCH",
+   "severity": "none",
+   "go_source": "internal/storage/session.go (finalize)",
+   "notes": "Once log.json records the exit, timing is given the iolog_mode file mode with every write bit removed: 0400 by default, as C."
   },
   {
    "id": "IOLOG-028",
@@ -1061,8 +1061,8 @@
    "id": "IOLOG-038",
    "status": "MATCH",
    "severity": "none",
-   "go_source": "internal/storage/session.go:1189-1204,1215",
-   "notes": ""
+   "go_source": "internal/storage/session.go (writeIoEntry, syncBeforeCommit, closeFiles)",
+   "notes": "Matches by default: a commit point means the data was handed to the operating system. Opt-in deviation: local_storage.fsync_on_commit (default false) syncs timing, every open stream file, the session's other files and their directory entries before any commit point, and withholds it when a sync fails."
   },
   {
    "id": "IOLOG-039",
@@ -1159,84 +1159,84 @@
    "id": "PROTO-001",
    "status": "MATCH",
    "severity": "none",
-   "go_source": "internal/protocol/processor.go:167-190,235-256",
+   "go_source": "internal/protocol/processor.go (readPayload, readMessage, writeMessage, writeFull)",
    "notes": ""
   },
   {
    "id": "PROTO-002",
    "status": "MATCH",
    "severity": "none",
-   "go_source": "internal/protocol/processor.go:20,177,241",
+   "go_source": "internal/protocol/processor.go (MaxMessageSize, readMessage, writeMessage)",
    "notes": ""
   },
   {
    "id": "PROTO-003",
    "status": "DIVERGENT",
    "severity": "low",
-   "go_source": "internal/protocol/processor.go:177-179; internal/connection…",
+   "go_source": "internal/protocol/processor.go (readMessage); internal/connection/handler.go (Handle)",
    "notes": "A peer that overruns the 2 MiB frame limit sees a bare FIN instead of \"client message too large\", and at the shipped info log level the server prints only \"Connection closed\". Diagnosabilit…"
   },
   {
    "id": "PROTO-004",
    "status": "MATCH",
    "severity": "none",
-   "go_source": "internal/protocol/processor.go:167-190; internal/connection…",
+   "go_source": "internal/protocol/processor.go (readPayload, readMessage); internal/connection/handler.go (Handle)",
    "notes": ""
   },
   {
    "id": "PROTO-005",
    "status": "NA",
    "severity": "none",
-   "go_source": "internal/protocol/processor.go:168,181",
+   "go_source": "internal/protocol/processor.go (readPayload, readMessage)",
    "notes": "Allocation strategy with no external contract, as the requirement itself states. Go allocates a right-sized []byte per frame instead of a 64 KiB power-of-two-grown buffer; like C it never r…"
   },
   {
    "id": "PROTO-006",
-   "status": "PARTIAL",
-   "severity": "low",
-   "go_source": "internal/connection/handler.go:395-400; internal/storage/se…",
-   "notes": "A zero-length frame is answered but not fatal, so C's one-error-then-close contract is broken; the relay consequence is the retry loop scored under PROTO-042. No stock client sends one."
+   "status": "MATCH",
+   "severity": "none",
+   "go_source": "internal/connection/handler.go (dispatchMessage)",
+   "notes": "A zero-length or type-less frame gets \"unrecognized ClientMessage type\" in every state and the connection is closed. The text is that of sudo's current source: sudo 1.9.17 answers \"invalid ClientMessage\" for every refused message instead, and closes a connection finished by a reject without answering what follows."
   },
   {
    "id": "PROTO-007",
    "status": "DIVERGENT",
    "severity": "low",
-   "go_source": "internal/protocol/processor.go:206-208; internal/connection…",
+   "go_source": "internal/protocol/processor.go (ReadClientMessageContext); internal/connection/handler.go (Handle)",
    "notes": "A client with an encoding bug gets an unexplained disconnect instead of \"invalid ClientMessage\", and the server-side record is invisible at the default log level."
   },
   {
    "id": "PROTO-008",
    "status": "DIVERGENT",
    "severity": "low",
-   "go_source": "internal/connection/handler.go:194-238,359-364,487-493",
+   "go_source": "internal/connection/handler.go (NewHandlerWithContext, handleHello, Handle)",
    "notes": "None for sudo, sudo_sendlog or a C relay. Only a third-party client that legitimately omits ClientHello (legal per PROTO-011) would block in its hello read until its own timeout."
   },
   {
    "id": "PROTO-009",
    "status": "PARTIAL",
    "severity": "low",
-   "go_source": "internal/connection/handler.go:487-493; internal/config/con…",
+   "go_source": "internal/connection/handler.go (handleHello); internal/config/config.go (defaultConfig)",
    "notes": "Operator foot-gun only — with server_id explicitly emptied every sudo client fails the hello and (ignore_iolog_errors being false) the command is killed. C cannot hit this because server_id…"
   },
   {
    "id": "PROTO-010",
    "status": "MATCH",
    "severity": "none",
-   "go_source": "internal/connection/handler.go:488-492",
+   "go_source": "internal/connection/handler.go (handleHello)",
    "notes": ""
   },
   {
    "id": "PROTO-011",
-   "status": "PARTIAL",
-   "severity": "low",
-   "go_source": "internal/connection/handler.go:359-364; internal/storage/se…",
-   "notes": "Unreachable from any shipped client; the relay-replay half is the loop scored under PROTO-042."
+   "status": "MATCH",
+   "severity": "none",
+   "go_source": "internal/connection/handler.go (dispatchMessage); internal/protocol/validate.go",
+   "notes": "ClientHello is taken only before a session, any number of times, and needs a client_id. In any other state it gets \"state machine error\" and never reaches the store or the relay journal. The text is that of sudo's current source: sudo 1.9.17 answers \"invalid ClientMessage\" for every refused message instead, and closes a connection finished by a reject without answering what follows."
   },
   {
    "id": "PROTO-012",
    "status": "PARTIAL",
    "severity": "informational",
-   "go_source": "internal/connection/handler.go:351-401",
+   "go_source": "internal/connection/handler.go (dispatchMessage)",
    "notes": "none — implementation-structure note, not a wire contract."
   },
   {
@@ -1244,14 +1244,14 @@
    "status": "MATCH",
    "severity": "low",
    "go_source": "internal/connection/handler.go (dispatchMessage)",
-   "notes": "A RejectMessage or AlertMessage outside a session completes the exchange once stored, as in C: any further message, an AcceptMessage included, gets \"state machine error\" and the connection is closed. A connection that sends nothing more is closed after one second, where C closes at once."
+   "notes": "A RejectMessage or AlertMessage outside a session completes the exchange once stored, as in C: any further message, an AcceptMessage included, gets \"state machine error\" and the connection is closed. A connection that sends nothing more is closed after one second, where C closes at once. The text is that of sudo's current source: sudo 1.9.17 answers \"invalid ClientMessage\" for every refused message instead, and closes a connection finished by a reject without answering what follows."
   },
   {
    "id": "PROTO-014",
    "status": "PARTIAL",
    "severity": "low",
-   "go_source": "internal/connection/handler.go:717-728; internal/storage/se…",
-   "notes": "A hand-built or replayed Accept missing one of the four keys is refused with \"Internal Server Error\" instead of being stored; sudo and sudo_sendlog on live logs are unaffected. An AcceptMessage that opens an I/O session (expect_iobufs) without a runargv key is also refused, in both modes: released sudo_logsrvd 1.9.17p2 dies of a segmentation fault on one, which C does not do by design, and a relay that journalled it would take its upstream down and then resend it for ever. An empty runargv list, an event-only accept and a sub-command accept without the key are stored, as they do not crash it. sudo and sudo_sendlog always send it."
+   "go_source": "internal/protocol/validate.go (validateAccept); internal/storage/session.go (validateAccept)",
+   "notes": "A hand-built or replayed Accept missing one of the four keys is refused with \"Internal Server Error\" instead of being stored; sudo and sudo_sendlog on live logs are unaffected. An AcceptMessage that opens an I/O session (expect_iobufs) without a runargv list of at least one string is also refused, in both modes: released sudo_logsrvd 1.9.17p2 dies of a segmentation fault without the key and, by its source (lib/iolog/iolog_loginfo.c reads runargv + 1 unchecked), can on an empty list, which C does not do by design, and a relay that journalled it would take its upstream down and then resend it for ever. An event-only accept and a sub-command accept without one are stored, as they do not crash it. sudo and sudo_sendlog always send it."
   },
   {
    "id": "PROTO-015",
@@ -1264,21 +1264,21 @@
    "id": "PROTO-016",
    "status": "PARTIAL",
    "severity": "low",
-   "go_source": "internal/storage/session.go:918-921,1337; internal/connecti…",
+   "go_source": "internal/storage/session.go (store, handleSubCommandAccept); internal/connection/handler.go (storeInSession)",
    "notes": "Extra log_id messages a strict protocol validator would flag; the shipped client ignores them (handle_log_id stores only the first)."
   },
   {
    "id": "PROTO-017",
    "status": "MATCH",
    "severity": "none",
-   "go_source": "internal/storage/session.go:315-340,350-351",
+   "go_source": "internal/storage/session.go (generateLogID, deriveLogIDRelativePath)",
    "notes": ""
   },
   {
    "id": "PROTO-018",
    "status": "MATCH",
    "severity": "none",
-   "go_source": "internal/relay/session.go:156-158",
+   "go_source": "internal/relay/session.go (createSession, HandleClientMessage)",
    "notes": ""
   },
   {
@@ -1290,38 +1290,38 @@
   },
   {
    "id": "PROTO-020",
-   "status": "DIVERGENT",
-   "severity": "informational",
-   "go_source": "internal/relay/session.go:581-586; internal/connection/hand…",
-   "notes": "none observable — the extra message is written into a socket the client has stopped reading and is discarded when the client closes."
+   "status": "MATCH",
+   "severity": "none",
+   "go_source": "internal/relay/session.go (HandleClientMessage); internal/storage/session.go (EventSession.store)",
+   "notes": ""
   },
   {
    "id": "PROTO-021",
-   "status": "PARTIAL",
+   "status": "MATCH",
    "severity": "low",
    "go_source": "internal/storage/session.go (resumeDuration), internal/relay/session.go (NewRestartSession)",
-   "notes": "Local mode refuses a missing or malformed resume_point as C does. Relay mode still treats resume_point as advisory and does not validate it."
+   "notes": "A missing or malformed resume_point is refused in both modes, and so is one beyond what is stored."
   },
   {
    "id": "PROTO-022",
    "status": "DIVERGENT",
    "severity": "low",
-   "go_source": "internal/connection/handler.go:673-676,691-694; internal/co…",
+   "go_source": "internal/connection/handler.go (handleRestart, Handle)",
    "notes": "Diagnosability only, and only for sudo_sendlog -R since production sudo never sends RestartMessage: every handleRestart failure path returns an error and the caller sends one generic 'Internal Server Error' before closing, where C sends the specific reason. Upstream fcc315fa7 restructured how C reaches that point (handle_restart now returns false and client_msg_cb schedules closure->errstr) without changing the observable behaviour, so this verdict is unaffected."
   },
   {
    "id": "PROTO-023",
    "status": "PARTIAL",
    "severity": "low",
-   "go_source": "internal/storage/session.go:1366-1380,1508-1567,446,1035",
+   "go_source": "internal/storage/session.go (DecodeLogID, NewRestartSession)",
    "notes": "A C sudo_logsrvd pointed at a Go-written iolog tree refuses to restart those sessions (\"unable to restart log\"); sudoreplay never reads the uuid file so replay is unaffected."
   },
   {
    "id": "PROTO-024",
-   "status": "PARTIAL",
-   "severity": "low",
-   "go_source": "internal/storage/session.go:1710,1560-1567",
-   "notes": "With file_permissions tightened to 0600 the completed timing file becomes group-readable (0440) instead of 0400 — a small permission widening of a file that holds only byte counts and delay… Go additionally refuses a restart when log.json records an exit_value."
+   "status": "MATCH",
+   "severity": "none",
+   "go_source": "internal/storage/session.go (finalize, NewRestartSession)",
+   "notes": "A completed timing file has no write bit (iolog_mode less write bits, as C) and a restart of it is refused. Stricter than C: a restart is also refused when log.json records an exit_value."
   },
   {
    "id": "PROTO-025",
@@ -1334,7 +1334,7 @@
    "id": "PROTO-026",
    "status": "MATCH",
    "severity": "none",
-   "go_source": "internal/storage/session.go:1626-1641; internal/relay/sessi…",
+   "go_source": "internal/storage/session.go (NewRestartSession, computeResumeOffsetsAt); internal/relay/session.go (NewRestartSession)",
    "notes": ""
   },
   {
@@ -1381,10 +1381,10 @@
   },
   {
    "id": "PROTO-033",
-   "status": "PARTIAL",
-   "severity": "low",
-   "go_source": "internal/storage/session.go:1219-1226; internal/relay/sessi…",
-   "notes": "Cadence differs on the wire (one early commit point, no trailing one); harmless because the client only requires the post-Exit commit point, which is unconditional (PROTO-035), and handle_c…"
+   "status": "INTENTIONAL",
+   "severity": "informational",
+   "go_source": "internal/connection/commit_cadence.go; internal/connection/shutdown_commit.go (commitClock)",
+   "notes": "C's timer, started by the I/O, with one interval of lag: each tick sends the position taken at the previous tick and takes the next, so a record is acknowledged 10 to 20 s after it was stored, and an idle session gets its last commit point too. A commit point never covers a record stored less than one interval before unless the exit has been read, because sudo's plugin takes a commit point equal to its elapsed time as the end of an exiting session and an ExitMessage adds no time. C has no lag. As with C, an exit that reaches the server more than an interval behind its last record, or a command that ends within a round trip of the tick that covers that record, can still be overtaken."
   },
   {
    "id": "PROTO-034",
@@ -1425,15 +1425,15 @@
    "id": "PROTO-039",
    "status": "MATCH",
    "severity": "none",
-   "go_source": "internal/connection/handler.go:281-300",
+   "go_source": "internal/connection/handler.go (Handle)",
    "notes": ""
   },
   {
    "id": "PROTO-040",
-   "status": "PARTIAL",
-   "severity": "low",
+   "status": "MATCH",
+   "severity": "none",
    "go_source": "internal/connection/handler.go; internal/protocol/validate.go (validateExit)",
-   "notes": "A pre-Accept Exit gets a silent close instead of \"state machine error\"."
+   "notes": "An ExitMessage outside RUNNING, before any accept included, gets \"state machine error\" and the connection is closed. The text is that of sudo's current source: sudo 1.9.17 answers \"invalid ClientMessage\" for every refused message instead, and closes a connection finished by a reject without answering what follows."
   },
   {
    "id": "PROTO-041",
@@ -1451,24 +1451,24 @@
   },
   {
    "id": "PROTO-043",
-   "status": "PARTIAL",
-   "severity": "low",
-   "go_source": "internal/connection/handler.go:261-270,395-400",
-   "notes": "Repeated error messages on a still-usable connection instead of exactly one followed by a close; rate-limited to 100 msg/s by waitForRateToken. Same root cause as PROTO-042."
+   "status": "MATCH",
+   "severity": "none",
+   "go_source": "internal/connection/handler.go (Handle)",
+   "notes": "Every refusal is one error message, after which nothing more is read and the connection is closed."
   },
   {
    "id": "PROTO-044",
    "status": "MATCH",
    "severity": "none",
-   "go_source": "internal/connection/handler.go:267,399,762-764",
+   "go_source": "internal/connection/handler.go (Handle, dispatchMessage)",
    "notes": ""
   },
   {
    "id": "PROTO-045",
    "status": "PARTIAL",
    "severity": "low",
-   "go_source": "internal/relay/session.go:930-957,903-913",
-   "notes": "An upstream that rejects a session cannot tell the user's sudo session — it already reported success. The only symptom is a retry loop and a cache file that never drains."
+   "go_source": "internal/relay/session.go (flushRecords, deadLetter); internal/logsrvclient/client.go (ReadAck)",
+   "notes": "A relay session has already reported success to sudo when an upstream rejects it, so the user cannot be told. The journal is parked as *.rejected with a WARN line in the server log (RELAY-049) and is not retried."
   },
   {
    "id": "PROTO-046",
@@ -1481,43 +1481,43 @@
    "id": "PROTO-047",
    "status": "PARTIAL",
    "severity": "informational",
-   "go_source": "internal/relay/session.go:1016-1032,845-901",
+   "go_source": "internal/relay/session.go (flushRecords, writeProtoMessage)",
    "notes": "none observable — matters only to a byte-for-byte audit of the relayed stream, which no consumer performs."
   },
   {
    "id": "PROTO-048",
    "status": "NA",
    "severity": "none",
-   "go_source": "internal/relay/session.go:156-158,195-235",
+   "go_source": "internal/relay/session.go (createSession)",
    "notes": "There is no upstream log_id to pass through: the store-and-forward design hands the downstream client a relay-local base64(UUID) at accept time and only contacts the upstream after the clie…"
   },
   {
    "id": "PROTO-049",
    "status": "PARTIAL",
    "severity": "low",
-   "go_source": "internal/connection/handler.go:238-249,184-186",
-   "notes": "At the default info level a session truncated mid-command is indistinguishable from a clean one in the server log — only the generic \"Connection closed\" line appears."
+   "go_source": "internal/connection/handler.go (Handle); internal/connection/close.go (clientEndedSession)",
+   "notes": "A relay session that ends without an ExitMessage is logged at WARN. In local mode, at the default info level, a session truncated mid-command is not flagged as such in the server log."
   },
   {
    "id": "PROTO-050",
    "status": "MATCH",
    "severity": "none",
-   "go_source": "internal/connection/handler.go:231-236,304-348; internal/co…",
+   "go_source": "internal/connection/handler.go (writeServerMessage, Handle); internal/protocol/processor.go (withWriteContext)",
    "notes": ""
   },
   {
    "id": "PROTO-051",
-   "status": "ABSENT",
-   "severity": "low",
-   "go_source": "internal/server/server.go:278-340; internal/connection/hand…",
-   "notes": "An active I/O session is dropped with no last commit point and shutdown takes the full 30s. For a real sudo client the end result is the same either way — C's commit point is immediately fo…"
+   "status": "INTENTIONAL",
+   "severity": "informational",
+   "go_source": "internal/connection/shutdown_commit.go; internal/connection/handler.go (announceShutdown)",
+   "notes": "A last commit point is sent within a one-second write bound if it is ahead of the previous one, followed by the error \"server shutting down\". Unlike C, which acknowledges everything stored, it stops at the last record boundary strictly before the stored time: an ExitMessage adds no session time, so a client that had sent its exit would otherwise take a session whose exit was never read as finished. A client that resumes resends the last record. With fsync_on_commit the session directory is synced as the session is closed. The commit points sent while a session runs keep a full interval behind instead (PROTO-033)."
   },
   {
    "id": "PROTO-052",
    "status": "INTENTIONAL",
    "severity": "low",
    "go_source": "internal/protocol/validate.go (ValidateInfoBounds); internal/protocol/infomsg.go",
-   "notes": "Stricter than C on the info list of an Accept, Reject or Alert. The server refuses the whole message, in both modes, with nothing stored or journalled, when a key is sent twice, contains a NUL, or is one the server writes itself (C's reserved keys, which it skips, plus dumped_core, event_type, exit_value, expect_iobufs, iolog_file, received_at, run_time, server_compressed, server_log_id, signal, timestamp and type). An entry with no value, or with another value type than its key has, is left out of every record as C's evlog_new leaves it out, with one warning per message; it still counts towards a repeated key. C additionally copies such a value into its json event log, and this server does not. A relay journals and forwards the entry as sent. Unknown keys keep any value: int64 lists (rungids, submitgids) are written to log.json and events.jsonl as arrays of numbers. The json event log still leaves them out where C includes them."
+   "notes": "Stricter than C on the info list of an Accept, Reject or Alert. The server refuses the whole message, in both modes, with nothing stored or journalled, when a key is sent twice, contains a NUL, or is one the server writes itself (C's reserved keys, which it skips, plus dumped_core, event_type, exit_value, expect_iobufs, iolog_file, received_at, run_time, server_compressed, server_log_id, signal, timestamp and type). An entry with no value, or with another value type than its key has, is left out of every record as C's evlog_new leaves it out, with one warning per message; it still counts towards a repeated key. C additionally copies such a value into its json event log, and this server does not. A relay journals and forwards the entry as sent. Unknown keys keep any value: int64 lists (rungids, submitgids) are written to log.json and events.jsonl as arrays of numbers. The json event log carries them too, on accepts and rejects as C does; a list whose key is one of that record's own is written under the key with a number added."
   },
   {
    "id": "PROTO-053",
@@ -1586,8 +1586,8 @@
    "id": "RELAY-008",
    "status": "PARTIAL",
    "severity": "low",
-   "go_source": "internal/relay/session.go:1018-1034,1059-1073; internal/confi…",
-   "notes": "An upstream slower than 5s fails the connect (or a flush operation) where C would have waited 30s. The cache file is retained and retried, so nothing is lost; C's at-least-once duplicate-on…"
+   "go_source": "internal/config/config.go (defaultConfig); internal/logsrvclient/client.go (OperationTimeout, Connect)",
+   "notes": "A dial slower than connect_timeout (5s by default) fails where C would have waited 30s; each later operation has response_timeout (30s). The journal is kept and retried, so nothing is lost."
   },
   {
    "id": "RELAY-009",
@@ -1773,10 +1773,10 @@
   },
   {
    "id": "RELAY-035",
-   "status": "PARTIAL",
-   "severity": "low",
-   "go_source": "internal/relay/session.go:598-675,61-62,532-551",
-   "notes": "Benign for the stock client, which only needs the final value to leave CLOSING (log_client.c handle_commit_point); an idle session simply gets its next commit late."
+   "status": "INTENTIONAL",
+   "severity": "informational",
+   "go_source": "internal/connection/commit_cadence.go; internal/relay/session.go (Commit)",
+   "notes": "Relay mode runs the same lagging timer as local mode (PROTO-033), after syncing the journal and its directory, and answers the exit at once. The client cannot tell it from a local server."
   },
   {
    "id": "RELAY-036",
@@ -1825,7 +1825,7 @@
    "status": "INTENTIONAL",
    "severity": "low",
    "go_source": "internal/relay/session.go (flushFile retirement switch, deadLetter)",
-   "notes": "A journal is removed only after it parsed to its end and the upstream's final commit_point arrived (I/O), or the upstream took the whole of it and closed without an error (event-only, which C never acknowledges; over TLS the close must carry close_notify, and on Linux the upstream's TCP stack must have acknowledged everything sent and not ended its side before the last record was written). One that can never get there -- an I/O session with no ExitMessage, or any journal holding a damaged record (a length over the limit, content that does not parse, no message type, or an end inside it) -- has the records before the damage sent once and is renamed to *.incomplete, so the bytes survive for an operator and nothing replays them forever; C retries such a journal on every start. An I/O session with no ExitMessage (which C's relay leaves in relay_dir/incoming and never forwards) is renamed only after the upstream has confirmed what was sent: the relay holds the last I/O record until no new commit point has arrived for 1.1 times ACK_FREQUENCY (a server of this project commits only as it stores a record that long after the previous commit), waits for a commit point covering it, then half-closes and requires the same clean close as an event-only session; otherwise the journal is kept and sent again from the start, as a new session upstream (TestUnfinishedSessionIsStoredWholeBeforeItsJournalIsSetAside, TestUnfinishedSessionIsKeptUntilTheUpstreamConfirmsIt). The journal of an unfinished session on which a write or fsync failed here is renamed to *.failed at once: it is neither resumed nor replayed, since what it holds may not be on disk. Guarded by TestIOSessionWithoutExitIsParkedNotRemoved, TestFlushParksTornJournalWithItsWholeRecords, TestEventOnlyJournalIsKeptWhenTheCloseIsNotClean and TestAwaitCloseWaitsForTheRecordsToBeAcknowledged. The wait for that close is relay.response_timeout plus 100ms for each record sent, extended while the upstream goes on acknowledging data, and a journal sent without being confirmed is logged at WARN with the number of times it has been sent. A session whose client disconnects without an ExitMessage is not left to the next start: its journal waits for a RestartMessage for five times relay.max_reconnect_interval (at least a minute) and the running daemon then delivers it under these rules. Every parking is logged at WARN, and waiting and parked journals are counted in the metrics and in GET /api/v1/relay (TestAbandonedSessionIsDeliveredAfterGracePeriod, TestStartupCountsTheJournalsInTheCache)."
+   "notes": "A journal is removed only after it parsed to its end and the upstream's final commit_point arrived and it then closed the connection, checked as for an event-only session, since the commit point can precede the storing of the ExitMessage (I/O), or the upstream took the whole of it and closed without an error (event-only, which C never acknowledges; over TLS the close must carry close_notify, and on Linux the upstream's TCP stack must have acknowledged everything sent and not ended its side before the last record was written). That close answers only if the server gives it for nothing else. This server sends close_notify only after storing the ExitMessage, a reject or an alert outside a session, after an error message saying why it closes, or in answer to the client's own close_notify; a client stream that merely ends, which anyone on the path can cause, is severed (TestCutExchangeIsNeverAnsweredByTheClose). One that can never get there -- an I/O session with no ExitMessage, or any journal holding a damaged record (a length over the limit, content that does not parse, no message type, or an end inside it) -- has the records before the damage sent once and is renamed to *.incomplete, so the bytes survive for an operator and nothing replays them forever; C retries such a journal on every start. An I/O session with no ExitMessage (which C's relay leaves in relay_dir/incoming and never forwards) is renamed only after the upstream has confirmed what was sent: the relay holds the last I/O record until no new commit point has arrived for 1.1 times ACK_FREQUENCY (a server of this project commits only as it stores a record that long after the previous commit), waits for a commit point covering it, then half-closes and requires the same clean close as an event-only session; otherwise the journal is kept and sent again from the start, as a new session upstream (TestUnfinishedSessionIsStoredWholeBeforeItsJournalIsSetAside, TestUnfinishedSessionIsKeptUntilTheUpstreamConfirmsIt). The journal of an unfinished session on which a write or fsync failed here is renamed to *.failed at once: it is neither resumed nor replayed, since what it holds may not be on disk. Guarded by TestIOSessionWithoutExitIsParkedNotRemoved, TestFlushParksTornJournalWithItsWholeRecords, TestEventOnlyJournalIsKeptWhenTheCloseIsNotClean and TestAwaitCloseWaitsForTheRecordsToBeAcknowledged. The wait for that close is relay.response_timeout plus 100ms for each record sent, extended while the upstream goes on acknowledging data, and never longer than 5 minutes or response_timeout, whichever is the greater (TestAwaitCloseHasACeiling), and a journal sent without being confirmed is logged at WARN with the number of times it has been sent. A crash between the link and the unlink that park a journal where the filesystem has no RENAME_NOREPLACE leaves it under both names; startup removes the .log name instead of sending it (TestOrphanRecoveryDoesNotSendAJournalThatAlsoHasAParkedName), and relay mode refuses a cache directory with neither kind of rename (TestStartupRefusesACacheWithoutNoReplaceRename). A session whose client disconnects without an ExitMessage is not left to the next start: its journal waits for a RestartMessage for five times relay.max_reconnect_interval (at least a minute) and the running daemon then delivers it under these rules. Every parking is logged at WARN, and waiting and parked journals are counted in the metrics and in GET /api/v1/relay (TestAbandonedSessionIsDeliveredAfterGracePeriod, TestStartupCountsTheJournalsInTheCache). No rename in the cache directory replaces a file: where the parked (or restored) name is taken, the journal gets a numbered one (<uuid>.2.log)."
   },
   {
    "id": "RELAY-043",
@@ -1901,8 +1901,8 @@
    "id": "RELAY-053",
    "status": "ABSENT",
    "severity": "low",
-   "go_source": "internal/server/server.go:278-293 (signal.Notify covers onl…",
-   "notes": "kill -USR1 is silent. Partial equivalent exists via the optional management API (GET /api/v1/sessions exposes state, phase and cache path) but it is off by default and lists no pending-flus…"
+   "go_source": "internal/server/signals.go (CatchStop); internal/api/server.go (handleList, handleRelay)",
+   "notes": "kill -USR1 is silent. The optional management API (off by default) covers part of it: GET /api/v1/sessions gives the state and phase of each session, and GET /api/v1/relay counts the journals waiting, rejected, incomplete, failed and cut."
   },
   {
    "id": "RELAY-054",
@@ -1915,42 +1915,42 @@
    "id": "TLS-001",
    "status": "MATCH",
    "severity": "none",
-   "go_source": "internal/server/server.go:77-110, internal/connection/handl…",
+   "go_source": "internal/server/listeners.go (listenerSet, bindListener); internal/connection/handler.go (handshakeTLS)",
    "notes": ""
   },
   {
    "id": "TLS-002",
    "status": "PARTIAL",
    "severity": "low",
-   "go_source": "internal/config/config.go:151, internal/server/server.go:78…",
+   "go_source": "internal/config/config.go (defaultConfig); internal/config/safety.go (validateListenAddresses)",
    "notes": "A sudo_logsrvd.conf listen_address copied without a port (\"0.0.0.0\", \"host\") fails startup with a clear error instead of binding 30343/30344; no silent wrong-port bind. Separately noted but…"
   },
   {
    "id": "TLS-003",
    "status": "PARTIAL",
-   "severity": "low",
-   "go_source": "internal/server/server.go:85-110, internal/server/server.go…",
-   "notes": "Certificate rotation on the Go server requires a full process restart. Because sudo's def_ignore_iolog_errors is false, every in-flight session dropped by that restart kills the user's runn…"
+   "severity": "informational",
+   "go_source": "internal/server/tlsparams.go (newTLSConfigProvider, buildTLSConfig, listenerConfig); internal/logsrvclient/client.go (buildTLSConfig)",
+   "notes": "The server side matches: one configuration, built at load and replaced by a successful SIGHUP, while established connections keep theirs. The relay builds its TLS configuration for each connection, so an unusable relay credential shows at delivery time, not at load."
   },
   {
    "id": "TLS-004",
    "status": "INTENTIONAL",
    "severity": "low",
-   "go_source": "internal/config/config.go:21-40; internal/config/config.go:…",
+   "go_source": "internal/config/config.go (TLSVersion, defaultConfig)",
    "notes": "Deliberate: the 1.3 floor locks out only clients on pre-1.1.1 OpenSSL (whose command sudo then kills, since ignore_iolog_errors is false); every modern client negotiates 1.3 against C's 1.2…"
   },
   {
    "id": "TLS-005",
    "status": "ABSENT",
    "severity": "low",
-   "go_source": "internal/server/server.go:100-103",
-   "notes": "Operator-visible only. Under the shipped 1.3 floor the TLS 1.2 suite list is unreachable entirely; with tls_min_version: \"1.2\" Go's built-in TLS 1.2 set applies, which is narrower than HIGH…"
+   "go_source": "internal/config/config.go (CipherSuites); internal/server/tlsparams.go (buildTLSConfig)",
+   "notes": "Operator-visible only. Under the shipped 1.3 floor the TLS 1.2 suite list is unreachable entirely; with tls_min_version: \"1.2\" the forward-secret AEAD suites apply (no CBC), which is narrower than HIGH…"
   },
   {
    "id": "TLS-006",
    "status": "DIVERGENT",
    "severity": "low",
-   "go_source": "internal/server/server.go:100-103",
+   "go_source": "internal/server/tlsparams.go (buildTLSConfig)",
    "notes": "A different negotiated suite in a packet capture (AES-128-GCM vs AES-256-GCM) and no way for a site mandating AES-256 to enforce it. No connection that C would accept is refused, so the spe…"
   },
   {
@@ -1958,27 +1958,27 @@
    "status": "PARTIAL",
    "severity": "low",
    "go_source": "internal/server/capool.go",
-   "notes": "A named CA bundle is loaded and a load failure is fatal; empty means the platform trust store. C's conditional default path (/etc/ssl/sudo/cacert.pem adopted only when readable) has no anal…"
+   "notes": "A named CA bundle is loaded and a load failure is fatal; empty means the platform trust store for upstream verification, and for client certificates only with tls_check_peer_system_roots: true (tls_check_peer without a bundle is otherwise a configuration error, stricter than C, because any publicly issued certificate would pass). C's conditional default path (/etc/ssl/sudo/cacert.pem adopted only when readable) has no anal…"
   },
   {
    "id": "TLS-008",
-   "status": "ABSENT",
+   "status": "MATCH",
    "severity": "informational",
-   "go_source": "internal/server/server.go:100-103",
-   "notes": "none — a client is never asked to choose a certificate, so the missing DN list has no observable effect while TLS-015 is unimplemented."
+   "go_source": "internal/server/tlsparams.go (buildTLSConfig); internal/server/capool.go (loadCAPool)",
+   "notes": "With tls_check_peer the CA bundle is sent as the list of acceptable client CAs (crypto/tls does so from ClientCAs)."
   },
   {
    "id": "TLS-009",
    "status": "MATCH",
    "severity": "none",
-   "go_source": "internal/server/server.go:86-94, internal/config/config.go:…",
+   "go_source": "internal/server/certreload.go (newKeyPairReloader); internal/logsrvclient/client.go (buildTLSConfig)",
    "notes": ""
   },
   {
    "id": "TLS-010",
    "status": "ABSENT",
    "severity": "low",
-   "go_source": "internal/server/server.go:90-103",
+   "go_source": "internal/server/tlsparams.go (buildTLSConfig); internal/server/certreload.go (newKeyPairReloader)",
    "notes": "A broken server certificate is discovered at the first client handshake rather than at daemon start, so deployment tooling that only checks 'did the unit start' will not catch it. Same even…"
   },
   {
@@ -1992,91 +1992,91 @@
    "id": "TLS-012",
    "status": "ABSENT",
    "severity": "low",
-   "go_source": "internal/config/config.go:147-177, internal/server/server.g…",
+   "go_source": "internal/config/config.go (defaultConfig); internal/server/server.go (Start)",
    "notes": "Operator-visible only. A host migrated from sudo_logsrvd that relied on the built-in /etc/ssl/sudo paths yields a plaintext-only Go server until the paths are written into config.yaml — and…"
   },
   {
    "id": "TLS-013",
    "status": "DIVERGENT",
    "severity": "low",
-   "go_source": "internal/server/server.go:77-110, internal/config/config.go…",
+   "go_source": "internal/config/config.go (applyListenerChoice, Validate); internal/server/listeners.go (listenerSet)",
    "notes": "A config carrying tls_cert_file/tls_key_file but no listen_address_tls starts plaintext-only with no diagnostic; a client using log_servers=\"host:30344(tls)\" gets ECONNREFUSED. Diagnosable…"
   },
   {
    "id": "TLS-014",
    "status": "MATCH",
    "severity": "none",
-   "go_source": "internal/server/server.go:100-103",
+   "go_source": "internal/server/tlsparams.go (buildTLSConfig)",
    "notes": ""
   },
   {
    "id": "TLS-015",
    "status": "MATCH",
    "severity": "none",
-   "go_source": "internal/server/server.go",
+   "go_source": "internal/server/tlsparams.go (buildTLSConfig)",
    "notes": ""
   },
   {
    "id": "TLS-016",
    "status": "PARTIAL",
    "severity": "informational",
-   "go_source": "internal/relay/session.go:970-972, internal/server/server.g…",
-   "notes": "none — the relay leg is behaviourally equivalent to the C callback; the inbound gap is TLS-015's."
+   "go_source": "internal/logsrvclient/client.go (buildTLSConfig); internal/server/tlsparams.go (buildTLSConfig)",
+   "notes": "none — the relay leg is behaviourally equivalent to the C callback. Inbound, client certificates are verified against the CA bundle (TLS-015); the peer host-name check is TLS-017."
   },
   {
    "id": "TLS-017",
    "status": "ABSENT",
    "severity": "informational",
-   "go_source": "internal/connection/handler.go:102-114, internal/connection…",
+   "go_source": "internal/connection/handler.go (registerSession, NewHandlerWithContext)",
    "notes": "No reverse DNS lookup happens anywhere on the inbound path; only conn.RemoteAddr() is recorded (registerSession's RemoteAddr, and every slog \"remote_addr\" field). Because the resolved name Upstream 8fe928fb9 later made C forward-confirm the PTR name (name_resolves_to_peer) and discard it on mismatch; if tls_checkhost is ever implemented here, that step is mandatory."
   },
   {
    "id": "TLS-018",
    "status": "PARTIAL",
    "severity": "low",
-   "go_source": "internal/relay/session.go:970-972",
+   "go_source": "internal/logsrvclient/client.go (buildTLSConfig)",
    "notes": "Relaying to an upstream presenting a legacy SAN-less certificate fails every dial where sudo_logsrvd in its default config would have relayed. Narrow (SAN-less certs are non-conforming for…"
   },
   {
    "id": "TLS-019",
    "status": "PARTIAL",
    "severity": "informational",
-   "go_source": "internal/relay/session.go:970-972",
+   "go_source": "internal/logsrvclient/client.go (buildTLSConfig)",
    "notes": "none — no upstream that C's comparator would accept is refused by Go's, and vice versa, for any well-formed certificate."
   },
   {
    "id": "TLS-020",
    "status": "PARTIAL",
    "severity": "informational",
-   "go_source": "internal/relay/session.go:970-972",
+   "go_source": "internal/logsrvclient/client.go (buildTLSConfig)",
    "notes": "none — the C behavior this gap is measured against is off by default and non-functional when enabled."
   },
   {
    "id": "TLS-021",
    "status": "MATCH",
    "severity": "none",
-   "go_source": "internal/connection/handler.go:188-198, internal/connection…",
+   "go_source": "internal/connection/handler.go (handshakeTLS, Handle)",
    "notes": ""
   },
   {
    "id": "TLS-022",
    "status": "MATCH",
    "severity": "none",
-   "go_source": "internal/connection/handler.go:194-198, internal/connection…",
+   "go_source": "internal/connection/handler.go (handshakeTLS, serverTimeoutContext)",
    "notes": ""
   },
   {
    "id": "TLS-023",
    "status": "MATCH",
    "severity": "none",
-   "go_source": "internal/connection/handler.go:194-236, internal/connection…",
+   "go_source": "internal/connection/handler.go (handshakeTLS, Handle)",
    "notes": ""
   },
   {
    "id": "TLS-024",
    "status": "PARTIAL",
    "severity": "low",
-   "go_source": "internal/relay/session.go:959-998, internal/relay/session.g…",
+   "go_source": "internal/relay/delivery.go (attempt); internal/logsrvclient/client.go (Connect)",
    "notes": "In the default (fail-open) configuration a failed upstream TLS handshake during the flush phase is invisible to the sudo client, which already has its log_id and commit points — where C rep…"
   },
   {
@@ -2088,115 +2088,115 @@
   },
   {
    "id": "TLS-026",
-   "status": "DIVERGENT",
+   "status": "MATCH",
    "severity": "low",
-   "go_source": "internal/config/config.go:179-189",
-   "notes": "Any misspelled or pasted-from-sudo_logsrvd.conf key ('tls_skip_verifyy', 'tls_checkhost', 'tls_cacert') is accepted with no diagnostic and has no effect, so an operator who believes a secur…"
+   "go_source": "internal/config/config.go (RelayConfig, unmarshalConfig)",
+   "notes": "Unknown keys, a relay tls_checkhost included, are refused when the file is loaded."
   },
   {
    "id": "TLS-027",
    "status": "INTENTIONAL",
    "severity": "low",
-   "go_source": "internal/config/config.go:83-99; internal/relay/session.go:…",
-   "notes": "Deliberate and stricter than C: an upstream with a self-signed or private-CA certificate that sudo_logsrvd would accept is refused on every dial. Rationale at internal/config/config.go:83-9…"
+   "go_source": "internal/config/config.go (RelayConfig); internal/logsrvclient/client.go (buildTLSConfig)",
+   "notes": "Deliberate and stricter than C: an upstream certificate that does not chain to relay.tls_cacert_file (server.tls_cacert_file when that is unset), or to the system trust store when neither is set, is refused on every dial. tls_skip_verify: true turns verification off."
   },
   {
    "id": "TLS-028",
    "status": "MATCH",
    "severity": "none",
-   "go_source": "internal/relay/session.go:965-972",
+   "go_source": "internal/logsrvclient/client.go (buildTLSConfig)",
    "notes": "The Go relay client has no custom verify callback, so the C type-confusion has no analogue: the stdlib verifies the upstream chain and hostname by default, and only tls_skip_verify (default false) turns that off. Upstream fixed the C bug in 1633d1178 by installing the peer_info callback for relay contexts."
   },
   {
    "id": "TLS-029",
    "status": "ABSENT",
    "severity": "low",
-   "go_source": "internal/relay/session.go:930-957, internal/relay/session.g…",
+   "go_source": "internal/logsrvclient/client.go (Connect, ReadAck); internal/relay/delivery.go (attempt)",
    "notes": "A persistent upstream certificate rejection is invisible to sudo — the client reports success while transcripts accumulate in relay_cache_directory. Bounded by the require_upstream opt-in,…"
   },
   {
    "id": "TLS-030",
-   "status": "MATCH",
-   "severity": "none",
-   "go_source": "internal/connection/handler.go:181-183, internal/protocol/p…",
-   "notes": ""
+   "status": "INTENTIONAL",
+   "severity": "informational",
+   "go_source": "internal/connection/close.go (closeConnection, Sever); internal/protocol/processor.go (Close)",
+   "notes": "The server ends a TLS session with close_notify only when the exchange is stored, when it has said why it is closing, or when the client ended it first; every other close is beneath TLS, so a client or relay cannot take a cut connection for success."
   },
   {
    "id": "TLS-031",
    "status": "PARTIAL",
    "severity": "informational",
-   "go_source": "internal/server/server.go:100-103, internal/relay/session.g…",
+   "go_source": "internal/server/tlsparams.go (buildTLSConfig); internal/logsrvclient/client.go (buildTLSConfig)",
    "notes": "An SNI-routing or SNI-enforcing upstream sees a server_name it would not see from sudo_logsrvd. No protocol contract is broken and neither side depends on resumption."
   },
   {
    "id": "TLS-032",
    "status": "MATCH",
    "severity": "none",
-   "go_source": "cmd/sudosrv/main.go:54-73, cmd/sudosrv/main.go:103-144",
+   "go_source": "cmd/sudosrv/main.go (main, runApplication)",
    "notes": ""
   },
   {
    "id": "TLS-033",
    "status": "PARTIAL",
    "severity": "low",
-   "go_source": "internal/config/config.go:171-172, internal/storage/session…",
-   "notes": "Local transcripts are group-readable (0640) where C writes 0600 — harmless in the shipped posture, since the daemon runs as root and group=root, and ValidatePermissions blocks world-readabl…"
+   "go_source": "internal/config/config.go (defaultConfig, DeriveIologModes); packaging/systemd/sudosrv.service",
+   "notes": "The daemon sets no umask of its own (the packaged unit sets UMask=0027). By default transcripts, relay journals and the event logfile are created 0600 and their directories 0700, so nothing is wider than under C's umask 077. A group-readable iolog_mode is honoured as in C."
   },
   {
    "id": "TLS-034",
    "status": "ABSENT",
    "severity": "low",
-   "go_source": "internal/config/config.go:104-112, internal/storage/session…",
+   "go_source": "internal/config/config.go (LocalStorageConfig); internal/storage/session.go (createSessionDir)",
    "notes": "Operator-visible: log ownership cannot be decoupled from the daemon's credentials, so a root-run server writes root-owned transcripts with no supported way to hand them to a dedicated sudor…"
   },
   {
    "id": "TLS-035",
    "status": "PARTIAL",
    "severity": "low",
-   "go_source": "internal/server/server.go:61-63, internal/server/server.go:…",
+   "go_source": "internal/config/config.go (defaultConfig); internal/server/server.go (acceptLoop)",
    "notes": "Above 10000 concurrent sessions a client sees a TCP connect followed by an abrupt close with no protocol-level explanation, where sudo_logsrvd would have served it. Being stricter than the…"
   },
   {
    "id": "TLS-036",
    "status": "PARTIAL",
    "severity": "low",
-   "go_source": "internal/protocol/processor.go:20, internal/protocol/proces…",
+   "go_source": "internal/protocol/processor.go (MaxMessageSize, readMessage, writeMessage)",
    "notes": "A non-conforming client sees an abrupt EOF and reports a generic 'lost connection to log server' instead of C's specific reason. Diagnostic quality only — no conforming client approaches 2…"
   },
   {
    "id": "TLS-037",
    "status": "MATCH",
    "severity": "none",
-   "go_source": "internal/storage/session.go:173-180, internal/storage/sessi…",
+   "go_source": "internal/storage/session.go (sanitizePathComponent, expandIologTemplate)",
    "notes": ""
   },
   {
    "id": "TLS-038",
-   "status": "PARTIAL",
-   "severity": "low",
-   "go_source": "internal/storage/session.go:150-171, internal/storage/sessi…",
-   "notes": "A symlink pre-planted at $log_directory/seq is followed and overwritten by a root-run daemon, where C refuses it. Reachable only if log_directory or a parent is writable by another user, wh…"
+   "status": "MATCH",
+   "severity": "none",
+   "go_source": "internal/storage/sessionfile.go (openFileAt, openSessionRoot); internal/storage/session.go (openSeqFile)",
+   "notes": "The session directory is held as an os.Root and every session file is opened relative to it, refusing symlinks, FIFOs and other non-regular files; a symlink in place of the directory is refused. Unlike C, a symlink above the session directory is refused when it leads out of log_directory (or out of the literal part of an iolog_dir elsewhere) or is absolute."
   },
   {
    "id": "TLS-039",
    "status": "PARTIAL",
-   "severity": "low",
-   "go_source": "internal/config/config.go:179-189, internal/config/config.g…",
-   "notes": "Typos and pasted foreign keys are accepted silently and never take effect, where C fails the whole read. Values that do have setters are validated at least as strictly as C."
+   "severity": "informational",
+   "go_source": "internal/config/config.go (unmarshalConfig)",
+   "notes": "Unknown sections, unknown keys and unparseable values are fatal. Unlike C, names are matched case-sensitively, so a key in the wrong case is refused."
   },
   {
    "id": "TLS-040",
    "status": "ABSENT",
    "severity": "informational",
-   "go_source": "cmd/sudosrv/main.go:76-84",
+   "go_source": "cmd/sudosrv/main.go (parseCommandLineFlags)",
    "notes": "none in production — only the built-in way to exercise a client's RestartMessage/resume path against this server is missing."
   },
   {
    "id": "TLS-041",
    "status": "PARTIAL",
    "severity": "low",
-   "go_source": "internal/server/server.go:78, internal/server/server.go:104…",
-   "notes": "One listener instead of two, IPv4-mapped peers accepted on the v6 socket, and IPv4 clients logged as remote_addr \"[::ffff:10.0.0.1]:port\" rather than \"10.0.0.1:port\" — which will not match…"
+   "go_source": "internal/server/server.go (listenTCP); internal/server/listeners.go (listenerSet)",
+   "notes": "One listener per configured address: with an empty host one dual-stack socket serves both families, where C binds one IPv4 and one IPv6 socket."
   },
   {
    "id": "PROD-001",
@@ -2242,10 +2242,10 @@
   },
   {
    "id": "PROD-007",
-   "status": "DIVERGENT",
+   "status": "MATCH",
    "severity": "low",
-   "go_source": "internal/logshell/relay.go:271-274",
-   "notes": "relayOutput writes the user's terminal BEFORE calling rec.TTYOut, so a blocked outer-terminal write is measured into the following chunk's delay; C logs at read time (exec_pty.c:432). Bounded skew within a record, never a displacement onto another record. Note the asymmetry: relayInput records first (relay.go:245-246)."
+   "go_source": "internal/logshell/relay.go (relayOutput, relayInput)",
+   "notes": "Input and output are recorded as soon as they are read, before they are forwarded."
   },
   {
    "id": "PROD-008",

@@ -803,28 +803,14 @@ func (r *Recorder) WinSize(s WinSize) error {
 	})
 }
 
-// Exit sends the ExitMessage and waits for a commit point covering the whole
-// session.
+// Exit sends the ExitMessage and waits until the server has the whole session.
 //
-// Waiting matters: a commit point is the server's statement that everything up
-// to that elapsed time is durable. Returning without one would let logsh exit,
-// and sshd tear the connection down, while the transcript was still only in the
-// server's memory.
-//
-// KNOWN RESIDUAL GAP, and it is small but real. The server emits a commit point
-// on the first I/O event and every ACK_FREQUENCY after, then one more after
-// processing the exit. When no time passes between the last output and the exit
-// -- a shell that prints once and returns -- the interim commit point already
-// covers the full elapsed clock, so it is indistinguishable from the final one
-// by the only field the protocol gives us. Exit can therefore return on the
-// interim one.
-//
-// What that costs is bounded: the TRANSCRIPT is durable either way, because the
-// commit point that was accepted covers all of the I/O. Only the exit metadata
-// -- exit_value, run_time, signal -- may be lost, and only if the daemon dies in
-// the sub-millisecond window between the two. Closing it properly means draining
-// server messages concurrently for the whole session, the way sudo's event loop
-// does, which is a lot of machinery for that window in a login shell.
+// Waiting matters: returning early would let logsh exit, and sshd tear the
+// connection down, while the session was still only in the server's memory. A
+// commit point says that everything up to an elapsed time is durable, and the
+// ExitMessage adds no time, so one that covers the session does not show that
+// the exit was stored. The sink therefore also waits for the server to close the
+// connection without a refusal (see awaitStored).
 func (r *Recorder) Exit(ctx context.Context, code int, signal string, coreDumped bool) error {
 	r.mu.Lock()
 	if r.sent {
@@ -847,7 +833,10 @@ func (r *Recorder) Exit(ctx context.Context, code int, signal string, coreDumped
 	r.mu.Lock()
 	elapsed := r.elapsed
 	r.mu.Unlock()
-	err := r.sink.Finish(ctx, elapsed)
+	// What ends ctx here is the certificate running out, which ends the shell
+	// and not the record of it: the session is still closed and delivered,
+	// within the bounds delivery always has.
+	err := r.sink.Finish(context.WithoutCancel(ctx), elapsed)
 	// Delivery that failed leaves the record whole. A journal that may not be
 	// on disk does not.
 	if errors.Is(err, ErrRecordNotDurable) {

@@ -35,7 +35,7 @@ override_dh_auto_configure:
 
 override_dh_auto_build:
 	# Build the application
-	go build -ldflags="-s -w $(VERSION_X)" -o sudosrv ./cmd/sudosrv
+	go build -trimpath -ldflags="-s -w $(VERSION_X)" -o sudosrv ./cmd/sudosrv
 	# logsh is always CGO-free (set globally above): it is a login shell, so a
 	# dynamic linker that cannot resolve it prevents login rather than degrading
 	# it. See LOGSH_ENV in the Makefile.
@@ -52,7 +52,7 @@ override_dh_auto_install:
 	# machine by shipping THAT MACHINE'S local config -- debug log level and all
 	# -- to every user, as a conffile they then had to fight on upgrade. The
 	# packaged default is a tracked file shared with the other two formats.
-	install -D -m 0644 packaging/config/sudosrv.yaml \
+	install -D -m 0640 packaging/config/sudosrv.yaml \
 		$(CURDIR)/debian/sudosrv/etc/sudosrv/config.yaml
 
 	# Install systemd service (the one shared copy, not the RPM's tree)
@@ -87,6 +87,16 @@ override_dh_auto_install:
 	install -D -m 0644 docs/logsh-forcecommand.md \
 		$(CURDIR)/debian/logsh/usr/share/doc/logsh/logsh-forcecommand.md
 
+	# Delivery of the journals sessions left in the spool. One source file for
+	# all formats; the paths in its Exec lines are this format's.
+	install -d $(CURDIR)/debian/logsh/usr/lib/systemd/system
+	sed -e '/^Exec/s|@SBINDIR@|/usr/sbin|' -e '/^Exec/s|@LIBEXECDIR@|/usr/libexec/logsh|' \
+		packaging/systemd/logsh-deliver.service \
+		> $(CURDIR)/debian/logsh/usr/lib/systemd/system/logsh-deliver.service
+	chmod 0644 $(CURDIR)/debian/logsh/usr/lib/systemd/system/logsh-deliver.service
+	install -m 0644 packaging/systemd/logsh-deliver.timer \
+		$(CURDIR)/debian/logsh/usr/lib/systemd/system/logsh-deliver.timer
+
 	# The symlinks and the /etc/shells entries are deliberately NOT shipped as
 	# package files. /etc/shells is a shared file no package owns, so it has to
 	# be edited by script either way, and splitting ownership -- dpkg for the
@@ -106,6 +116,22 @@ override_dh_auto_install:
 # For the same reason they must NOT be removed in the clean target: dpkg-
 # buildpackage runs `debian/rules clean` first, so deleting them there would
 # put the sysusers file back out of scope before the binary target plans.
+
+# dh_fixperms makes every file world-readable. The configuration may hold
+# api.auth_token; sudosrv.postinst gives it the service group.
+override_dh_fixperms:
+	dh_fixperms
+	if [ -f debian/sudosrv/etc/sudosrv/config.yaml ]; then \
+		chmod 0640 debian/sudosrv/etc/sudosrv/config.yaml; \
+	fi
+
+# sudosrv gets debhelper's defaults. For logsh only the timer is enabled and
+# started: the service is a oneshot the timer runs, and a maintainer script that
+# started or stopped it would deliver in the middle of apt, or cut a delivery
+# off.
+override_dh_installsystemd:
+	dh_installsystemd -psudosrv
+	dh_installsystemd -plogsh logsh-deliver.timer
 
 override_dh_auto_test:
 	# Run tests

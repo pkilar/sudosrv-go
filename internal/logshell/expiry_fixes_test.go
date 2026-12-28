@@ -266,7 +266,9 @@ func eventOnlyAccept() *pb.ClientMessage {
 	return &pb.ClientMessage{Type: &pb.ClientMessage_AcceptMsg{AcceptMsg: &pb.AcceptMessage{ExpectIobufs: false}}}
 }
 
-func TestOpenSinkIgnoresUnmarkedDeadline(t *testing.T) {
+// The context a session was opened under bounds beginning it, and nothing
+// after that.
+func TestStreamOutlivesTheContextItWasOpenedUnder(t *testing.T) {
 	srv := newMockServer(t)
 	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
 	defer cancel()
@@ -287,37 +289,4 @@ func TestOpenSinkIgnoresUnmarkedDeadline(t *testing.T) {
 		t.Fatalf("Finish: %v", err)
 	}
 	waitForExit(t, srv)
-	stream := streamSinkOf(t, sink)
-	if stream.lifetime != nil {
-		t.Fatal("an unmarked caller deadline became the sink lifetime")
-	}
-}
-
-func TestOpenSinkAdoptsMarkedLifetime(t *testing.T) {
-	srv := newMockServer(t)
-	ctx, cancel := context.WithCancel(context.WithValue(t.Context(), recordingLifetimeKey{}, true))
-	defer cancel()
-	sink, err := OpenSink(ctx, testConfig(srv.addr))
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer func() { _ = sink.Close() }()
-	stream := streamSinkOf(t, sink)
-	if stream.lifetime != ctx {
-		t.Fatal("a recordingLifetimeKey context was not adopted as the sink lifetime")
-	}
-}
-
-// streamSinkOf unwraps the stream sink OpenSink returns behind its buffer.
-func streamSinkOf(t *testing.T, sink Sink) *streamSink {
-	t.Helper()
-	buffered, ok := sink.(*bufferedSink)
-	if !ok {
-		t.Fatalf("OpenSink returned %T, want *bufferedSink", sink)
-	}
-	stream, ok := buffered.inner.(*streamSink)
-	if !ok {
-		t.Fatalf("buffered sink wraps %T, want *streamSink", buffered.inner)
-	}
-	return stream
 }

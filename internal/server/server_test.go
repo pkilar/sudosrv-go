@@ -255,7 +255,7 @@ func TestStart_APIBindFailure(t *testing.T) {
 		},
 		API: config.APIConfig{
 			ListenAddress: pre.Addr().String(),
-			AuthToken:     "secret",
+			AuthToken:     testToken,
 		},
 	})
 	defer shutdown(srv)
@@ -291,7 +291,7 @@ func TestStart_APITLSFailure(t *testing.T) {
 		},
 		API: config.APIConfig{
 			ListenAddress: "127.0.0.1:0",
-			AuthToken:     "secret",
+			AuthToken:     testToken,
 			TLSCertFile:   "/nonexistent/api.crt",
 			TLSKeyFile:    "/nonexistent/api.key",
 		},

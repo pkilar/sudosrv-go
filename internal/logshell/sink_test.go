@@ -24,10 +24,9 @@ import (
 func TestBoundedStreamSinkReleasesStalledRecording(t *testing.T) {
 	local, remote := net.Pipe()
 	defer func() { _ = local.Close(); _ = remote.Close() }()
-	ctx, cancel := context.WithTimeout(t.Context(), 50*time.Millisecond)
-	defer cancel()
 	sink := newBufferedSink(&streamSink{
-		proc: protocol.NewProcessorWithCloser(local, local, local), lifetime: ctx,
+		proc: protocol.NewProcessorWithCloser(local, local, local),
+		cfg:  logsrvclient.Config{ResponseTimeout: 50 * time.Millisecond},
 	})
 	defer func() { _ = sink.Close() }()
 	if err := sink.Send(acceptFor(t)); err != nil {
@@ -38,11 +37,11 @@ func TestBoundedStreamSinkReleasesStalledRecording(t *testing.T) {
 	select {
 	case err := <-done:
 		if !errors.Is(err, context.DeadlineExceeded) {
-			t.Fatalf("Finish error = %v, want recording deadline", err)
+			t.Fatalf("Finish error = %v, want the response timeout", err)
 		}
 	case <-time.After(2 * time.Second):
 		_ = local.Close()
-		t.Fatal("recording drain remained blocked after deadline")
+		t.Fatal("recording drain remained blocked after the response timeout")
 	}
 }
 
@@ -628,10 +627,9 @@ func TestGarbageAfterAValidExitIsNotSilentlyDropped(t *testing.T) {
 // TestExitWaitsForTheFinalCommitPoint pins what waiting for an acknowledgement
 // is actually FOR.
 //
-// The server emits a commit point on the first I/O event of a session and every
-// ACK_FREQUENCY after (internal/storage writeIoEntry), so by the time a client
-// sends its ExitMessage an interim one is very likely already sitting on the
-// socket. Returning on the first commit point seen therefore returns BEFORE the
+// The server emits commit points on a timer while the session runs
+// (ACK_FREQUENCY), so by the time a client sends its ExitMessage an interim one
+// may already be sitting on the socket. Returning on the first commit point seen therefore returns BEFORE the
 // exit has been processed -- the caller concludes the session is durable, logsh
 // exits, sshd tears the connection down, and the exit record may never be
 // written.

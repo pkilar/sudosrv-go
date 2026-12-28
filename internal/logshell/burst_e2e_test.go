@@ -4,7 +4,8 @@ package logshell
 
 import (
 	"bytes"
-	"fmt"
+	"errors"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"strings"
@@ -12,32 +13,34 @@ import (
 	"time"
 )
 
-// minBurstMsgsPerSec is the throughput a legitimate terminal burst must be
-// delivered at. It is deliberately far below what the server allows and far
-// above what it used to: the per-connection limit was 100 messages/sec, which
-// is under what an ordinary session produces, because a pty hands over output
-// in small reads. This floor fails at the old limit by more than an order of
-// magnitude while leaving a slow CI machine plenty of room.
-const minBurstMsgsPerSec = 1000.0
-
-// minBurstMessages is the point below which the throughput figure stops meaning
-// anything, because a session that short is dominated by connect and handshake
-// rather than by delivery.
+// minBurstMessages is the point below which the comparison stops meaning
+// anything: a throttle costs a session that short too little to tell apart from
+// the noise of connect and handshake.
 //
 // How many messages a given volume of output turns into is NOT a property of
 // this code: it depends on how the kernel coalesces the shell's writes before
 // our read drains them, which varies with machine speed and load. The same
 // command measured 3426 messages on a developer laptop and 418 on a CI runner,
 // an eight-fold spread. That is why the burst below is sized so that even
-// heavy coalescing clears this bar by an order of magnitude, rather than the
+// heavy coalescing clears this bar with room to spare, rather than the
 // bar being tuned to whatever one machine happened to produce.
 const minBurstMessages = 300
+
+// maxBurstCostPerMessage is the most each message of a burst may add to a
+// session. It separates a throttle from a busy machine: the old limit of 100
+// messages per second cost every message 10ms, while delivery without one takes
+// a fraction of a millisecond.
+const maxBurstCostPerMessage = 5 * time.Millisecond
+
+// burstAttempts is how often the burst may be measured. Load makes one
+// measurement slow; a throttle makes all of them slow.
+const burstAttempts = 3
 
 // TestBurstOfOutputIsNotThrottled guards the defect that made recordings lie.
 //
 // `seq 1 200000` is ~1.3MB and is over in about a second, but it reaches the
-// server as thousands of separate ttyout buffers. Throttled to 100/sec that
-// took minutes, and the cost was not merely slowness:
+// server as hundreds or thousands of separate ttyout buffers. Throttled to
+// 100/sec that took far longer, and the cost was not merely slowness:
 //
 //   - logsh writes the user's terminal BEFORE recording, so the session still
 //     looked instant to the person being recorded while delivery fell behind.
@@ -48,62 +51,86 @@ const minBurstMessages = 300
 //   - Logout blocked until the backlog drained, because the exit waits for the
 //     server to commit the session.
 //
-// The assertion is throughput rather than wall clock so it does not become a
-// timing-sensitive flake on a loaded machine.
+// What the burst costs is compared with a session that has no output, measured
+// in the same run, so that neither the machine's speed nor its load decides the
+// result.
 func TestBurstOfOutputIsNotThrottled(t *testing.T) {
 	if testing.Short() {
 		t.Skip("builds and runs the daemon")
 	}
 	addr, logDir := startSudosrv(t)
-	_, slave := outerTerminal(t)
 
 	cfg := DefaultConfig()
 	cfg.Server.LogServers = []string{addr}
 	cfg.LogTTYOut = true
 
-	var userSaw bytes.Buffer
-	inv := Invocation{Name: "lbash", LoginShell: true,
-		Args: []string{"-c", "seq 1 200000"}}
-
-	started := time.Now()
-	if _, err := RunRecorded(t.Context(), RunSpec{
-		Config:     cfg,
-		Invocation: inv,
-		ShellPath:  "/bin/sh",
-		EnvShell:   "/bin/sh",
-	}, TerminalIO{In: slave, Out: &userSaw}); err != nil {
-		t.Fatalf("RunRecorded: %v", err)
-	}
-	elapsed := time.Since(started)
-
-	session := findSessionDir(t, logDir)
-	timing, err := os.ReadFile(filepath.Join(session, "timing"))
-	if err != nil {
-		t.Fatal(err)
+	session := func(script string) time.Duration {
+		t.Helper()
+		_, slave := outerTerminal(t)
+		var userSaw bytes.Buffer
+		started := time.Now()
+		if _, err := RunRecorded(t.Context(), RunSpec{
+			Config:     cfg,
+			Invocation: Invocation{Name: "lbash", LoginShell: true, Args: []string{"-c", script}},
+			ShellPath:  "/bin/sh",
+			EnvShell:   "/bin/sh",
+		}, TerminalIO{In: slave, Out: &userSaw}); err != nil {
+			t.Fatalf("RunRecorded(%q): %v", script, err)
+		}
+		return time.Since(started)
 	}
 
-	var messages int
-	for line := range strings.SplitSeq(strings.TrimSpace(string(timing)), "\n") {
-		var marker, size int
-		var delay float64
-		if _, err := fmt.Sscanf(line, "%d %f %d", &marker, &delay, &size); err == nil {
-			messages++
+	for attempt := 1; ; attempt++ {
+		baseline := session("true")
+		earlier := timingEvents(t, logDir)
+		elapsed := session("seq 1 200000")
+
+		var messages int
+		for path, n := range timingEvents(t, logDir) {
+			if _, ok := earlier[path]; !ok {
+				messages += n
+			}
+		}
+		// If the burst ever stops arriving as many small buffers this test
+		// would still pass, but it would no longer be testing throttling -- so
+		// say so rather than reporting a silent success.
+		if messages < minBurstMessages {
+			t.Fatalf("the burst produced only %d messages, below the %d needed for the "+
+				"comparison to mean anything; this no longer exercises per-message "+
+				"throttling", messages, minBurstMessages)
+		}
+
+		cost, limit := elapsed-baseline, time.Duration(messages)*maxBurstCostPerMessage
+		t.Logf("%d messages added %v to a session of %v, limit %v", messages,
+			cost.Round(time.Millisecond), baseline.Round(time.Millisecond), limit)
+		if cost < limit {
+			return
+		}
+		if attempt == burstAttempts {
+			t.Fatalf("%d messages added %v to the session, want under %v: a legitimate "+
+				"terminal burst is being throttled, which distorts the recorded timing "+
+				"and delays logout", messages, cost.Round(time.Millisecond), limit)
 		}
 	}
-	// If the burst ever stops arriving as many small buffers this test still
-	// passes, but it would no longer be testing throttling -- so say so rather
-	// than reporting a silent success.
-	if messages < minBurstMessages {
-		t.Fatalf("the burst produced only %d messages, below the %d needed for the "+
-			"throughput figure to mean anything; this no longer exercises per-message "+
-			"throttling and the floor below would prove nothing", messages, minBurstMessages)
-	}
+}
 
-	rate := float64(messages) / elapsed.Seconds()
-	t.Logf("%d messages in %v (%.0f msg/sec)", messages, elapsed.Round(time.Millisecond), rate)
-	if rate < minBurstMsgsPerSec {
-		t.Errorf("delivered %.0f msg/sec, want at least %.0f: a legitimate terminal "+
-			"burst is being throttled, which distorts the recorded timing and "+
-			"delays logout", rate, minBurstMsgsPerSec)
+// timingEvents counts the events in each session's timing file under root.
+func timingEvents(t *testing.T, root string) map[string]int {
+	t.Helper()
+	events := map[string]int{}
+	err := filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
+		if errors.Is(err, fs.ErrNotExist) && path == root {
+			return nil
+		}
+		if err != nil || d.Name() != "timing" {
+			return err
+		}
+		timing, err := os.ReadFile(path)
+		events[path] = strings.Count(string(timing), "\n")
+		return err
+	})
+	if err != nil {
+		t.Fatalf("reading the timing files under %s: %v", root, err)
 	}
+	return events
 }

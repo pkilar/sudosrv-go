@@ -80,7 +80,7 @@ func claimNewSession(root *os.Root, perm os.FileMode, createTiming bool) (_ *wri
 
 	// A directory named by a template may be a re-used one, holding a completed
 	// session whose timing file is read-only.
-	before, statErr := root.Stat(fileTiming)
+	before, statErr := statFileAt(root, fileTiming)
 	switch {
 	case errors.Is(statErr, fs.ErrNotExist):
 		if !createTiming {
@@ -98,7 +98,7 @@ func claimNewSession(root *os.Root, perm os.FileMode, createTiming bool) (_ *wri
 	if statErr == nil && before.Mode().Perm()&0200 == 0 {
 		// openSessionFileAt had to add the write bit. Put the completion marker
 		// back; the session truncates the file, if at all, only after this.
-		if err := root.Chmod(fileTiming, before.Mode().Perm()); err != nil {
+		if err := timing.Chmod(before.Mode().Perm()); err != nil {
 			return nil, errors.Join(fmt.Errorf("failed to restore timing file mode: %w", err), timing.Close())
 		}
 	}

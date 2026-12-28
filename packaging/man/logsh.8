@@ -113,6 +113,11 @@ A certificate names a person in the record only when one of the CA keys in the
 file set by
 .I trusted_user_ca_keys
 signed it and it is valid when the session starts.
+.B logsh
+does not check revocation;
+.BR sshd (8)
+refuses a revoked certificate at login through
+.BR RevokedKeys .
 Otherwise, and without the setting, the session is recorded as
 .B publickey\-cert\-unverified
 and attributed to nobody.
@@ -140,12 +145,62 @@ document, an empty file, or a
 that is absent or has no value makes it unusable, and sessions are then refused.
 To record nobody on purpose, write
 .BR "record_users: []" .
+.PP
+With
+.B command_log.enabled
+logsh traces the session with
+.BR ptrace (2)
+and writes a syslog record for each program executed. It is best effort, not a
+control. The kernel withholds the privilege of a set-id or file-capability
+program from a traced process, and the top-level setting
+.B command_log_setid
+chooses what gives way, for accounts other than root.
+With
+.BR release ,
+the default, the tracer lets go just before such a program is executed, so that
+.BR sudo (8)
+and
+.BR su (1)
+work. The record says that the process was let go, not that the program ran, and
+what that process and its children run from then on is not in the log unless a
+later record shows it. A session in which anything was let go ends with a
+summary record.
+With
+.B deny
+nothing is let go: such programs run without privilege, so
+.BR sudo (8),
+.BR su (1),
+.BR passwd (1)
+and the like fail for recorded users. Set
+.B command_log.required
+with it, or a session in which tracing cannot start runs with no command log and
+working set-id programs.
 .SH OPTIONS
 These are accepted only when the binary is invoked under its own name.
 .TP
 .B \-validate
 Parse and validate the configuration and exit. Reports unsafe permissions,
-unresolvable shells, and settings that would leave a session unrecorded.
+unresolvable shells, and settings that would leave a session unrecorded. Where
+.I sshd_config
+forces
+.BR logsh\-entry ,
+or the configuration has a
+.I force_command
+section, it also names each account in
+.I record_users
+whose shell (zsh, csh, tcsh, fish, and possibly bash) runs a startup file of
+the account's before the forced command reaches logsh.
+An account whose own
+.I authorized_keys
+forces
+.B logsh\-entry
+is named too, when the file can be read (run as root).
+An account allowed to use
+.BR chsh (1)
+can go back to such a shell.
+With the command log on, says which
+.B command_log_setid
+is in force.
 .TP
 .B \-selftest
 Check that this host can actually run logsh: the configuration loads, the
@@ -158,15 +213,30 @@ Send the journals that sessions left in
 to the log server, and exit: those parked as
 .IR *.undelivered ,
 and those of a logsh that ended without finishing them. A journal is removed only
-once the server has acknowledged it. Run it as root from a timer or cron; the
-exit status is not 0 if a journal could not be delivered or was not reached.
+once the server has acknowledged it and then closed the connection without
+refusing it. Run it as root: the packaged
+.B logsh\-deliver.service
+does, started by
+.B logsh\-deliver.timer
+five minutes after boot and every five minutes after that (on distributions
+whose package does not enable it, run
+.BR "systemctl enable \-\-now logsh\-deliver.timer" ).
+The exit status is not 0 if a journal could not be delivered or was not reached.
 Each journal has
 .I server.delivery_journal_timeout
 (10m), and no new one is started after
 .I server.delivery_run_timeout
-(1h). A journal that root does not own is refused unless it names its owner as
-the submitting uid. SIGTERM and SIGINT interrupt the delivery in progress. The configuration file must pass the
-same ownership check as for a session.
+(1h), except that a run which has tried no journal
+marked as too slow by then still tries one. A journal that root does not own is refused unless it names its owner as
+the submitting uid. Journals that a run has not run out of time on are tried
+first, then those it has, each owner's in turn and the longest waiting first. SIGTERM and SIGINT
+interrupt the delivery in progress. The configuration file must pass the same
+ownership check as for a session.
+.PP
+Nothing is journalled into, or delivered from, a
+.I server.journal_directory
+that another account could change the journals in or put another directory in
+the place of. Such a session is streamed to a log server instead.
 .TP
 .BI \-config " path"
 Configuration file to read. Default:
@@ -208,6 +278,48 @@ shell names resolve, and no
 .I force_command
 route applies. Without the marker such sessions are refused.
 .SH NOTES
+The log server is verified against
+.I server.ca_bundle
+alone when it is set, and otherwise against the system trust store.
+.B SSL_CERT_FILE
+and
+.B SSL_CERT_DIR
+are ignored: they come from the recorded user's environment. The user's shell
+still gets them.
+.PP
+A session whose environment sets
+.BR GODEBUG ,
+.BR GOGC ,
+.BR GOMAXPROCS ,
+.BR GOMEMLIMIT ,
+.BR GOTRACEBACK ,
+.BR HOSTALIASES ,
+.B LOCALDOMAIN
+or
+.B RES_OPTIONS
+starts logsh a second time without them, so that the recorded user does not
+configure the recorder. The user's shell and commands get them unchanged.
+.PP
+A journal is forced to disk when its session begins, within ten seconds of
+anything written to it, and when the session ends. One that cannot be is a
+recording failure, and is kept as
+.IR *.journal.incomplete .
+So is the journal of a session with I/O whose logsh was killed.
+Delivery never sends either one:
+read it with
+.BR wiredump (8),
+keep a copy as evidence, then remove it from the spool.
+Do not rename it to have it sent.
+.PP
+logsh clears its dumpable flag at startup, so that another process of the
+recorded user cannot trace it or read it through
+.IR /proc .
+This raises the cost of tampering and is no boundary: that user can still kill or
+stop the recorder and replace its journal. A logsh without
+.B CAP_SYS_PTRACE
+that is started inside a recorded session therefore cannot verify the recorder,
+and records the session again.
+.PP
 A session with no terminal, such as
 .B "ssh host bash"
 or

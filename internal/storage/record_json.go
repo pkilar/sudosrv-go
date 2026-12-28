@@ -17,15 +17,17 @@ import (
 // and the session path are built from the bytes as they were sent. Backslashes
 // are written as six-character unicode escapes: sudoreplay 1.9.17p2 misreads a
 // doubled backslash (fixed in sudo commit b41891f9c) and then neither lists nor
-// replays the session.
+// replays the session. In log.json the line and paragraph separators are
+// written as themselves, for the same reader (see writeLineSeparatorsRaw).
 
-// encodeLogJSON returns meta as the content of a log.json.
-func encodeLogJSON(meta map[string]any) ([]byte, error) {
+// EncodeLogJSON returns meta as the content of a log.json. Records written
+// outside this package use it too, so that all are read alike.
+func EncodeLogJSON(meta map[string]any) ([]byte, error) {
 	data, err := json.MarshalIndent(eventlog.EscapeInvalidUTF8Map(meta), "", "  ")
 	if err != nil {
 		return nil, err
 	}
-	return append(spellOutBackslashes(data), '\n'), nil
+	return append(spellOutBackslashes(writeLineSeparatorsRaw(data)), '\n'), nil
 }
 
 // encodeEventLine returns record as one line of events.jsonl.

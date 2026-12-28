@@ -27,12 +27,26 @@ const (
 	// primeWarmUp is how much terminal output ahead of the last answered line
 	// is replayed first, to settle what the rolling tail holds there.
 	primeWarmUp = 4 << 10
+
+	// primeRecords and primeBytes bound the records of the TTY streams kept
+	// while timing is read, by their number and by the stream data they cover.
+	// The budget reaches no further: each record it pays for costs at least
+	// the tail searched with it, and that much of each stream.
+	primeRecords = 2 * primeBudget / tailWindowSize
+	primeBytes   = 2 * primeBudget
+
+	// primeRetries is how many times a replay that ran out of work is started
+	// again from further back.
+	primeRetries = 3
 )
 
-// primeLimits bounds one priming of a filter.
+// primeLimits bounds one priming of a filter. records and bytes, if zero, are
+// primeRecords and primeBytes.
 type primeLimits struct {
-	budget int64
-	warmUp int64
+	budget  int64
+	warmUp  int64
+	records int
+	bytes   int64
 }
 
 // primeResult says how much of a recording priming the filter took.
@@ -54,11 +68,12 @@ type ttyRecord struct {
 // Output arms the filter and a newline in input disarms it, so only what
 // follows the last newline in the recorded input decides whether it is armed,
 // together with the rolling tail of output at that point. Just that much of the
-// two streams is read and searched, so neither grows with the length of the
-// recording; only timing is read whole, as it is to find the resume point.
-// A prompt stays armed however much output follows it, so where more than the
-// budget allows has followed the last newline, the filter is armed without
-// looking.
+// two streams is read and searched, and timing is read as a stream of which the
+// latest records are kept, so neither the reading nor the memory grows with the
+// length of the recording. A prompt stays armed however much output follows it,
+// so where more than the budget allows has followed the last newline, the
+// filter is armed without looking, and allows for every tail it may have held
+// at the resume point, for a prompt split across it.
 //
 // If the recording cannot be read, f is left armed. Masking a line that was not
 // a password is the safe failure.
@@ -73,11 +88,11 @@ func (f *PasswordFilter) primeWithin(ctx context.Context, root *os.Root, end int
 		}
 	}()
 
-	records, err := ttyRecords(ctx, root, end)
+	recording, err := ttyRecords(ctx, root, end, limits)
 	if err != nil {
 		return res, err
 	}
-	r := &primeReplay{ctx: ctx, filter: f, records: records, budget: limits.budget}
+	r := &primeReplay{ctx: ctx, filter: f, ttyRecording: recording, budget: limits.budget}
 	defer func() {
 		res.read = r.read
 		retErr = errors.Join(retErr, r.close())
@@ -101,101 +116,157 @@ func (f *PasswordFilter) primeWithin(ctx context.Context, root *os.Root, end int
 		}
 	}
 
-	// Arm, and replay only the end of the recording for the tail that the
-	// resumed output will be searched with.
+	// Arm, with what the resumed output may be searched with. It is read
+	// whatever the budget: an empty tail would miss a prompt split across the
+	// resume point once a newline had disarmed the filter.
 	res.capped = true
 	f.arm()
-	r.budget = limits.budget
-	start := r.startBefore(len(r.records), limits.warmUp)
-	if r.cost(start) > r.budget {
-		return res, nil
-	}
-	states, err := r.run(start, -1)
-	if err != nil || states == nil {
+	window, err := r.window(r.outEnd)
+	if err != nil {
 		return res, err
 	}
-	longest := slices.MaxFunc(states, func(a, b *PasswordFilter) int { return len(a.tail) - len(b.tail) })
-	f.adopt(true, longest.tail)
+	f.armForAnyTail(window)
 	return res, nil
 }
 
 // settle replays from far enough back that only one state is left at the end,
-// and returns it; nil if the budget does not stretch that far.
+// and returns it; nil if the budget or the records kept do not stretch that
+// far.
 func (r *primeReplay) settle(newline int, warmUp int64) (*PasswordFilter, error) {
 	// Without a newline nothing has disarmed the filter, so the replay has to
-	// cover the whole recording.
+	// cover the whole recording, which statesAt refuses to take for one that
+	// output records have been left out of.
 	anchor := max(newline, 0)
-	for {
-		start := r.startBefore(anchor, warmUp)
-		if r.cost(start) > r.budget {
-			return nil, nil
-		}
+	start := r.startBefore(anchor, warmUp)
+	for retries := 0; r.cost(start) <= r.budget; {
 		states, err := r.run(start, newline)
-		if err != nil || states == nil {
+		switch {
+		case err != nil:
 			return nil, err
-		}
-		if len(states) == 1 {
+		case len(states) == 1:
 			return states[0], nil
+		case states != nil && start > 0:
+			// The tail at the start still shows: go further back.
+			warmUp = max(2*warmUp, 1)
+			start = r.startBefore(anchor, warmUp)
+		case start == 0 || retries == primeRetries:
+			return nil, nil
+		default:
+			retries++
+			start = r.earlier(start)
 		}
-		// The tail at the start still shows: go further back.
-		warmUp = max(2*warmUp, 1)
 	}
+	return nil, nil
 }
 
-// ttyRecords reads from the first end bytes of the timing file where each
-// record of the two TTY streams lies. No stream data is read.
-func ttyRecords(ctx context.Context, root *os.Root, end int64) (_ []ttyRecord, retErr error) {
-	timing, err := root.Open(fileTiming)
+// earlier returns where to replay from after running out of work at start. Many
+// short records ahead of a long one make as many states, each searching all of
+// the long one. Just behind a long record there are only two, which the budget
+// always pays for; and states from a window of short records further back agree
+// before the long one is reached.
+func (r *primeReplay) earlier(start int) int {
+	var output int64
+	for i := start - 1; i >= 0; i-- {
+		rec := r.records[i]
+		if rec.input {
+			continue
+		}
+		if rec.size >= tailWindowSize && output > 0 {
+			return i + 1
+		}
+		output += rec.size
+		if output >= 2*tailWindowSize {
+			return i
+		}
+	}
+	return 0
+}
+
+// ttyRecording is what priming keeps of timing: the latest records of the two
+// TTY streams, and where each stream ends.
+type ttyRecording struct {
+	records       []ttyRecord
+	partial       bool // older records were left out
+	inEnd, outEnd int64
+}
+
+// ttyRecords reads the first end bytes of the timing file as a stream and keeps
+// the latest records of the two TTY streams, up to the limits, and at least
+// one. No stream data is read.
+func ttyRecords(ctx context.Context, root *os.Root, end int64, limits primeLimits) (_ ttyRecording, retErr error) {
+	var rec ttyRecording
+	timing, err := openFileAt(root, fileTiming, os.O_RDONLY, 0)
 	if err != nil {
-		return nil, err
+		return rec, err
 	}
 	defer func() { retErr = errors.Join(retErr, timing.Close()) }()
 
+	maxRecords, maxBytes := limits.records, limits.bytes
+	if maxRecords == 0 {
+		maxRecords = primeRecords
+	}
+	if maxBytes == 0 {
+		maxBytes = primeBytes
+	}
 	var (
-		records       []ttyRecord
-		inOff, outOff int64
+		kept []ttyRecord // those from head on are retained
+		head int
+		held uint64 // stream data they cover
 	)
 	lines := bufio.NewScanner(io.LimitReader(timing, end))
 	for n := 0; lines.Scan(); n++ {
 		if n%4096 == 0 && ctx.Err() != nil {
-			return nil, ctx.Err()
+			return rec, ctx.Err()
 		}
 		fields := strings.Fields(lines.Text())
 		if len(fields) < 2 {
-			return nil, fmt.Errorf("malformed timing record %q", lines.Text())
+			return rec, fmt.Errorf("malformed timing record %q", lines.Text())
 		}
 		marker, err := strconv.Atoi(fields[0])
 		if err != nil {
-			return nil, fmt.Errorf("bad timing marker %q: %w", fields[0], err)
+			return rec, fmt.Errorf("bad timing marker %q: %w", fields[0], err)
 		}
 		if marker != IO_EVENT_TTYIN && marker != IO_EVENT_TTYOUT {
 			continue
 		}
 		if len(fields) < 3 {
-			return nil, fmt.Errorf("I/O timing record missing byte count: %q", lines.Text())
+			return rec, fmt.Errorf("I/O timing record missing byte count: %q", lines.Text())
 		}
 		size, err := strconv.ParseInt(fields[2], 10, 64)
 		if err != nil {
-			return nil, fmt.Errorf("bad timing byte count %q: %w", fields[2], err)
+			return rec, fmt.Errorf("bad timing byte count %q: %w", fields[2], err)
 		}
-		off := &outOff
+		off := &rec.outEnd
 		if marker == IO_EVENT_TTYIN {
-			off = &inOff
+			off = &rec.inEnd
 		}
 		if size < 0 || size > math.MaxInt64-*off {
-			return nil, fmt.Errorf("bad timing byte count %q", fields[2])
+			return rec, fmt.Errorf("bad timing byte count %q", fields[2])
 		}
-		records = append(records, ttyRecord{input: marker == IO_EVENT_TTYIN, off: *off, size: size})
+		kept = append(kept, ttyRecord{input: marker == IO_EVENT_TTYIN, off: *off, size: size})
 		*off += size
+		held += uint64(size)
+		for len(kept)-head > 1 && (len(kept)-head > maxRecords || held > uint64(maxBytes)) {
+			held -= uint64(kept[head].size)
+			head++
+			rec.partial = true
+		}
+		// Moved down once as many are dead as alive, which keeps the slice
+		// within a small multiple of what is retained.
+		if head > len(kept)-head {
+			kept = kept[:copy(kept, kept[head:])]
+			head = 0
+		}
 	}
-	return records, lines.Err()
+	rec.records = kept[head:]
+	return rec, lines.Err()
 }
 
 // primeReplay reads the parts of a recording that priming a filter needs.
 type primeReplay struct {
+	ttyRecording
 	ctx     context.Context
 	filter  *PasswordFilter // for its patterns
-	records []ttyRecord
 	in, out *os.File
 	buf     []byte
 	budget  int64 // what may still be searched
@@ -205,24 +276,16 @@ type primeReplay struct {
 // open opens the streams that have records, and checks that they hold what
 // timing says they do before any of the counts is relied on.
 func (r *primeReplay) open(root *os.Root) error {
-	var inEnd, outEnd int64
-	for _, rec := range r.records {
-		if rec.input {
-			inEnd = rec.off + rec.size
-		} else {
-			outEnd = rec.off + rec.size
-		}
-	}
 	for _, stream := range []struct {
 		name string
 		end  int64
 		file **os.File
-	}{{"ttyin", inEnd, &r.in}, {"ttyout", outEnd, &r.out}} {
+	}{{"ttyin", r.inEnd, &r.in}, {"ttyout", r.outEnd, &r.out}} {
 		if stream.end == 0 {
 			// A session need not have any input.
 			continue
 		}
-		file, err := root.Open(stream.name)
+		file, err := openFileAt(root, stream.name, os.O_RDONLY, 0)
 		if err != nil {
 			return err
 		}
@@ -252,6 +315,11 @@ func (r *primeReplay) close() error {
 func (r *primeReplay) data(file *os.File, off, size int64) ([]byte, error) {
 	if size == 0 {
 		return nil, nil
+	}
+	// What a restart replays is within its budget, far below this. A size
+	// that is not is refused rather than cut down to an int.
+	if size < 0 || size > math.MaxInt32 {
+		return nil, fmt.Errorf("read %d bytes at %d of %s: not the size of a record", size, off, file.Name())
 	}
 	r.buf = slices.Grow(r.buf[:0], int(size))[:size]
 	if _, err := file.ReadAt(r.buf, off); err != nil {
@@ -327,7 +395,7 @@ func (r *primeReplay) cost(start int) int64 {
 // are merged.
 func (r *primeReplay) run(start, newline int) ([]*PasswordFilter, error) {
 	states, err := r.statesAt(start)
-	if err != nil {
+	if err != nil || states == nil {
 		return nil, err
 	}
 	// Every state searches every record, so that is bounded too.
@@ -345,7 +413,9 @@ func (r *primeReplay) run(start, newline int) ([]*PasswordFilter, error) {
 		if rec.input {
 			continue
 		}
-		if rec.size > work {
+		// Before any of it is read or searched: many states and a long record
+		// would spend all the work and settle nothing.
+		if rec.size > work/int64(len(states)) {
 			return nil, nil
 		}
 		data, err := r.data(r.out, rec.off, rec.size)
@@ -364,14 +434,15 @@ func (r *primeReplay) run(start, newline int) ([]*PasswordFilter, error) {
 	return mergeStates(states), nil
 }
 
-// statesAt returns the states to replay the record at start from. Whether input
-// is being masked is not among what differs: a newline later in the replay
-// settles that, or there is nothing before start.
+// statesAt returns the states to replay the record at start from; nil if the
+// record boundaries they need are among those left out. Whether input is being
+// masked is not among what differs: a newline later in the replay settles that,
+// or there is nothing before start.
 func (r *primeReplay) statesAt(start int) ([]*PasswordFilter, error) {
-	var at int64 // output recorded before start
-	for i := start - 1; i >= 0; i-- {
-		if rec := r.records[i]; !rec.input {
-			at = rec.off + rec.size
+	at := r.outEnd // output recorded before start
+	for _, rec := range r.records[start:] {
+		if !rec.input {
+			at = rec.off
 			break
 		}
 	}
@@ -379,24 +450,37 @@ func (r *primeReplay) statesAt(start int) ([]*PasswordFilter, error) {
 	if at == 0 {
 		return states, nil
 	}
-	from := max(at-tailWindowSize, 0)
-	window, err := r.data(r.out, from, at-from)
+	window, err := r.window(at)
 	if err != nil {
 		return nil, err
 	}
-	window = bytes.Clone(window)
+	// The whole window: no prompt matched within it.
 	states = append(states, r.filter.withTail(window))
-	for i := start - 1; i >= 0; i-- {
+	from := at - int64(len(window))
+	reached := false
+	for i := start - 1; i >= 0 && !reached; i-- {
 		rec := r.records[i]
 		if rec.input {
 			continue
 		}
 		if rec.off <= from {
-			break
+			reached = true
+			continue
 		}
 		states = append(states, r.filter.withTail(window[rec.off-from:]))
 	}
+	if !reached && r.partial {
+		return nil, nil
+	}
 	return mergeStates(states), nil
+}
+
+// window returns a copy of the output that ends at at, as much of it as the
+// rolling tail holds.
+func (r *primeReplay) window(at int64) ([]byte, error) {
+	from := max(at-tailWindowSize, 0)
+	data, err := r.data(r.out, from, at-from)
+	return bytes.Clone(data), err
 }
 
 // mergeStates drops the states that are the same as an earlier one.
@@ -429,7 +513,25 @@ func (f *PasswordFilter) adopt(filtering bool, tail []byte) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.isFiltering = filtering
-	f.tail = append(f.tail[:0], tail...)
+	f.tail, f.others = append(f.tail[:0], tail...), nil
+}
+
+// armForAnyTail arms the filter where the state at the resume point could not be
+// settled. window is the output that ends there. The rolling tail held some end
+// of it, depending on where a prompt last showed, and no one of them serves for
+// the rest: a tail that is too long can put a word character in front of a
+// prompt that a pattern wants at a word boundary, and one that is too short can
+// lack the start of a prompt. So each is allowed for, which masks at least what
+// the filter would have.
+func (f *PasswordFilter) armForAnyTail(window []byte) {
+	tails := make([][]byte, 0, len(window)+1)
+	for i := range len(window) + 1 {
+		tails = append(tails, bytes.Clone(window[i:]))
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.isFiltering = true
+	f.hold(tails)
 }
 
 // arm starts masking input, as a password prompt does.

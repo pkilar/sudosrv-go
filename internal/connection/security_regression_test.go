@@ -217,10 +217,12 @@ func TestExitBeforeAcceptEndsConnectionWithoutSession(t *testing.T) {
 	if err := cp.WriteClientMessage(secExit()); err != nil {
 		t.Fatalf("write ExitMessage: %v", err)
 	}
-	// The current server hangs up without a reply; a commit_point or log_id
-	// would mean it believed there was a session.
-	if resp, err := cp.ReadServerMessage(); err == nil && resp.GetError() == "" {
-		t.Fatalf("ExitMessage before Accept was answered with %T", resp.Type)
+	resp, err := cp.ReadServerMessage()
+	if err != nil {
+		t.Fatalf("no error reply to ExitMessage before Accept: %v", err)
+	}
+	if got := resp.GetError(); got != "state machine error" {
+		t.Fatalf("reply = %T %q, want the error \"state machine error\"", resp.Type, got)
 	}
 	requireDone(t, done, "handler kept reading after an ExitMessage with no session")
 	if n := s.created.Load(); n != 0 {

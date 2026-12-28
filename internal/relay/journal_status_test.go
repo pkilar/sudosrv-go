@@ -268,7 +268,7 @@ func TestFailedJournalIsCountedAndReported(t *testing.T) {
 	logs := recordLogs(t)
 	s := interruptedSession(t)
 	injectFaults(s, &faultyFile{syncErr: syscall.EIO})
-	if _, err := s.HandleClientMessage(secTtyout("lost")); err == nil {
+	if _, err := storeAndCommit(s, secTtyout("lost")); err == nil {
 		t.Fatal("a failing fsync was not reported")
 	}
 	requireCounts(t, JournalCounts{Failed: 1})

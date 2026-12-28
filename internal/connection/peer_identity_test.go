@@ -188,8 +188,7 @@ func openInterrupted(t *testing.T, lh *liveHandler) string {
 	if logID == "" {
 		t.Fatal("no log_id reply")
 	}
-	lh.send(t, ttyoutOf(&pb.TimeSpec{TvSec: 1}, "BEFORE"))
-	if got := lh.reply(t); got.GetCommitPoint() == nil {
+	if got := commitAfter(t, lh, ttyoutOf(&pb.TimeSpec{TvSec: 1}, "BEFORE")); got.GetCommitPoint() == nil {
 		t.Fatalf("reply = %v, want a commit_point", got)
 	}
 	lh.hangUp(t)
@@ -445,8 +444,7 @@ func TestRestartNeedsTheCertificateThatOpenedTheSession(t *testing.T) {
 						t.Fatalf("log_id = %q, want %q", got, logID)
 					}
 				}
-				lh.send(t, ttyoutOf(&pb.TimeSpec{TvSec: 1}, "AFTER"))
-				if got := lh.reply(t); got.GetCommitPoint() == nil {
+				if got := commitAfter(t, lh, ttyoutOf(&pb.TimeSpec{TvSec: 1}, "AFTER")); got.GetCommitPoint() == nil {
 					t.Fatalf("reply = %v, want a commit_point", got)
 				}
 				address := lh.conn.LocalAddr().String()
@@ -496,8 +494,7 @@ func TestRefusedRestartLeavesTheSessionToItsOwner(t *testing.T) {
 			if mode == "local" {
 				owner.reply(t) // log_id
 			}
-			owner.send(t, ttyoutOf(&pb.TimeSpec{TvSec: 1}, "AFTER"))
-			if got := owner.reply(t); got.GetCommitPoint() == nil {
+			if got := commitAfter(t, owner, ttyoutOf(&pb.TimeSpec{TvSec: 1}, "AFTER")); got.GetCommitPoint() == nil {
 				t.Fatalf("reply = %v, want a commit_point", got)
 			}
 			owner.hangUp(t)
@@ -576,8 +573,7 @@ func TestRestartWithoutAUsableClientRecord(t *testing.T) {
 				}
 			}
 			if tc.accepted {
-				lh.send(t, ttyoutOf(&pb.TimeSpec{TvSec: 1}, "AFTER"))
-				if got := lh.reply(t); got.GetCommitPoint() == nil {
+				if got := commitAfter(t, lh, ttyoutOf(&pb.TimeSpec{TvSec: 1}, "AFTER")); got.GetCommitPoint() == nil {
 					t.Fatalf("reply = %v, want a commit_point", got)
 				}
 				lh.hangUp(t)
@@ -653,7 +649,9 @@ func TestSubCommandSubmitHostMustMatchTheCertificate(t *testing.T) {
 	cert := ca.issue(t, "web1", "web1")
 	for _, mode := range []string{"local", "relay"} {
 		for _, resumed := range []bool{false, true} {
-			for host, accepted := range map[string]bool{"web1": true, "db1": false} {
+			// The refused name is looked for in all that is stored, so it must not
+			// be one that the UUIDs there can spell, as "db1" can.
+			for host, accepted := range map[string]bool{"web1": true, "other-host": false} {
 				name := mode + "/" + map[bool]string{false: "new", true: "resumed"}[resumed] + "/" + host
 				t.Run(name, func(t *testing.T) {
 					dir := t.TempDir()
@@ -663,8 +661,7 @@ func TestSubCommandSubmitHostMustMatchTheCertificate(t *testing.T) {
 					lh.send(t, acceptOf(&pb.TimeSpec{TvSec: 1}, true, validInfo()))
 					logID := lh.reply(t).GetLogId()
 					if resumed {
-						lh.send(t, ttyoutOf(&pb.TimeSpec{TvSec: 1}, "x"))
-						lh.reply(t)
+						commitAfter(t, lh, ttyoutOf(&pb.TimeSpec{TvSec: 1}, "x"))
 						lh.hangUp(t)
 						lh, _ = dialHandler(t, cfg, ca, mutualLink(cert))
 						lh.send(t, restartFrom(logID, 1))
@@ -680,13 +677,18 @@ func TestSubCommandSubmitHostMustMatchTheCertificate(t *testing.T) {
 						}
 						lh.expectClosed(t)
 						lh.expectReturned(t)
-						if strings.Contains(allStored(t, dir), "db1") {
+						if strings.Contains(allStored(t, dir), host) {
 							t.Error("the refused sub-command was stored")
 						}
 						return
 					}
-					lh.send(t, ttyoutOf(&pb.TimeSpec{TvSec: 1}, "y"))
-					if reply := lh.reply(t); reply.GetError() != "" {
+					// A local session answers a sub-command accept with its log_id.
+					if mode == "local" {
+						if reply := lh.reply(t); reply.GetLogId() == "" {
+							t.Fatalf("reply to the sub-command = %v, want the log_id", reply)
+						}
+					}
+					if reply := commitAfter(t, lh, ttyoutOf(&pb.TimeSpec{TvSec: 1}, "y")); reply.GetCommitPoint() == nil {
 						t.Fatalf("reply = %v", reply)
 					}
 					lh.hangUp(t)

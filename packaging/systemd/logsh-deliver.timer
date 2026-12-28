@@ -1,0 +1,13 @@
+# Runs logsh-deliver.service. Installed verbatim by all three packaging formats.
+[Unit]
+Description=Deliver logsh journals left in the spool
+Documentation=man:logsh(8)
+
+[Timer]
+OnBootSec=5min
+OnUnitActiveSec=5min
+# A host that was down catches up through OnBootSec.
+RandomizedDelaySec=1min
+
+[Install]
+WantedBy=timers.target

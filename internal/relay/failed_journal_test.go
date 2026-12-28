@@ -42,11 +42,17 @@ func interruptedSession(t *testing.T) *Session {
 			t.Fatalf("output: %v", err)
 		}
 	}
-	// The next I/O message is due a commit point, and so an fsync.
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.lastCommitTime = s.lastCommitTime.Add(-2 * commitPointInterval)
 	return s
+}
+
+// storeAndCommit journals msg and then makes it durable, as the handler does for
+// a record it is about to acknowledge.
+func storeAndCommit(s *Session, msg *pb.ClientMessage) (*pb.ServerMessage, error) {
+	resp, err := s.HandleClientMessage(msg)
+	if err == nil {
+		err = s.Commit()
+	}
+	return resp, err
 }
 
 func requireFailedRestartRefused(t *testing.T, s *Session) {
@@ -110,7 +116,7 @@ func TestFailedJournalCannotBeResumed(t *testing.T) {
 			s := interruptedSession(t)
 			f := fault
 			injectFaults(s, &f)
-			if resp, err := s.HandleClientMessage(secTtyout("lost")); resp != nil || err == nil {
+			if resp, err := storeAndCommit(s, secTtyout("lost")); resp != nil || err == nil {
 				t.Fatalf("failing message: resp=%v err=%v", resp, err)
 			}
 			// Parked before the error is reported, not when the session ends.
@@ -160,12 +166,21 @@ func TestJournalFailingAsItIsSealedCannotBeResumed(t *testing.T) {
 
 func TestFailedJournalThatCannotBeParkedIsStillRefused(t *testing.T) {
 	s := interruptedSession(t)
-	// A directory in the way makes the rename fail.
-	if err := os.MkdirAll(filepath.Join(s.cacheFileName+FailedSuffix, "in-the-way"), 0o700); err != nil {
-		t.Fatalf("mkdir: %v", err)
+	// A directory that takes no new name makes the rename fail.
+	if os.Geteuid() == 0 {
+		t.Skip("root renames in a read-only directory")
 	}
+	dir := filepath.Dir(s.cacheFileName)
+	if err := os.Chmod(dir, 0o500); err != nil {
+		t.Fatalf("chmod: %v", err)
+	}
+	t.Cleanup(func() {
+		if err := os.Chmod(dir, 0o700); err != nil {
+			t.Errorf("chmod: %v", err)
+		}
+	})
 	injectFaults(s, &faultyFile{syncErr: syscall.EIO})
-	if _, err := s.HandleClientMessage(secTtyout("lost")); !errors.Is(err, syscall.EIO) {
+	if _, err := storeAndCommit(s, secTtyout("lost")); !errors.Is(err, syscall.EIO) {
 		t.Fatalf("failing message: %v, want EIO", err)
 	}
 	_ = s.Close()
