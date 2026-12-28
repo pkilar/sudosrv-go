@@ -316,6 +316,11 @@ func (r *primeReplay) data(file *os.File, off, size int64) ([]byte, error) {
 	if size == 0 {
 		return nil, nil
 	}
+	// What a restart replays is within its budget, far below this. A size
+	// that is not is refused rather than cut down to an int.
+	if size < 0 || size > math.MaxInt32 {
+		return nil, fmt.Errorf("read %d bytes at %d of %s: not the size of a record", size, off, file.Name())
+	}
 	r.buf = slices.Grow(r.buf[:0], int(size))[:size]
 	if _, err := file.ReadAt(r.buf, off); err != nil {
 		return nil, fmt.Errorf("read %d bytes at %d of %s: %w", size, off, file.Name(), err)

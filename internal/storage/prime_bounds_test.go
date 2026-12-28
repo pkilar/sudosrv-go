@@ -5,6 +5,7 @@ package storage
 import (
 	"bytes"
 	"fmt"
+	"math"
 	"math/rand/v2"
 	"os"
 	"path/filepath"
@@ -272,5 +273,29 @@ func TestPrimingAgreesWithRecordsLeftOut(t *testing.T) {
 	}
 	if exact < 10 || gaveUp < 10 {
 		t.Errorf("weak cases: %d exact, %d gave up", exact, gaveUp)
+	}
+}
+
+// A size that no record has is refused before it is made a length: where an int
+// has 32 bits the conversion would cut it down, and a negative one is no length
+// at all.
+func TestReplayRefusesASizeNoRecordHas(t *testing.T) {
+	file, err := os.Create(filepath.Join(t.TempDir(), "ttyout"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = file.Close() })
+	if _, err := file.WriteString("output"); err != nil {
+		t.Fatal(err)
+	}
+	r := &primeReplay{}
+	for _, size := range []int64{-1, math.MaxInt32 + 1, math.MaxInt64} {
+		// The refusal itself, not the read failing for want of that much data.
+		if _, err := r.data(file, 0, size); err == nil || !strings.Contains(err.Error(), "not the size of a record") {
+			t.Errorf("data(%d): %v, want it refused as no size of a record", size, err)
+		}
+	}
+	if data, err := r.data(file, 0, 6); err != nil || string(data) != "output" {
+		t.Errorf("data(6) = %q, %v", data, err)
 	}
 }
