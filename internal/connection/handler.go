@@ -5,7 +5,6 @@ package connection
 import (
 	"context"
 	"crypto/tls"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -1126,7 +1125,7 @@ func (h *Handler) handleReject(rejectMsg *pb.RejectMessage) (*pb.ServerMessage, 
 		eventRecord[k] = v
 	}
 
-	data, err := json.MarshalIndent(eventlog.EscapeInvalidUTF8Map(eventRecord), "", "  ")
+	data, err := storage.EncodeLogJSON(eventRecord)
 	if err != nil {
 		return nil, fmt.Errorf("%w: %w", errRejectNotStored, err)
 	}

@@ -759,6 +759,9 @@ would lead a session somewhere else:
   A file must be a regular file: a FIFO, socket or device in its place is
   refused. `log.json` and `events.jsonl` left in a re-used directory are
   replaced, not opened.
+- A reject record's directory follows the same rules, and a record already in
+  it is never replaced. The client is told `error logging reject event` when
+  one is refused.
 
 ### Default Session Layout
 

@@ -758,7 +758,7 @@ func (s *EventSession) finalize(exitMsg *pb.ExitMessage) error {
 }
 
 func (s *EventSession) updateLogJSON() (err error) {
-	data, err := encodeLogJSON(s.logMeta)
+	data, err := EncodeLogJSON(s.logMeta)
 	if err != nil {
 		return fmt.Errorf("failed to encode JSON for event log.json: %w", err)
 	}
@@ -1721,7 +1721,7 @@ func (s *Session) ensureStreamFile(streamName string) error {
 // It works until Close releases s.root, which outlives the session's other
 // files so that the exit can be recorded after they have closed cleanly.
 func (s *Session) updateLogJSON() (err error) {
-	data, err := encodeLogJSON(s.logMeta)
+	data, err := EncodeLogJSON(s.logMeta)
 	if err != nil {
 		return fmt.Errorf("failed to encode JSON for log.json: %w", err)
 	}

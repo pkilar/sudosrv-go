@@ -20,8 +20,9 @@ import (
 // replays the session. In log.json the line and paragraph separators are
 // written as themselves, for the same reader (see writeLineSeparatorsRaw).
 
-// encodeLogJSON returns meta as the content of a log.json.
-func encodeLogJSON(meta map[string]any) ([]byte, error) {
+// EncodeLogJSON returns meta as the content of a log.json. Records written
+// outside this package use it too, so that all are read alike.
+func EncodeLogJSON(meta map[string]any) ([]byte, error) {
 	data, err := json.MarshalIndent(eventlog.EscapeInvalidUTF8Map(meta), "", "  ")
 	if err != nil {
 		return nil, err
