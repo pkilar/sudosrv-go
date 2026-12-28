@@ -42,6 +42,16 @@ type delivery struct {
 	due      time.Time // when the next one is, while waiting for it
 }
 
+// cancelled returns why the delivery is to end, or nil. It asks watch as well as
+// ctx: the pool acts on the cancellation of watch as soon as that is seen there,
+// which can be before it has reached the contexts derived from it.
+func (d *delivery) cancelled() error {
+	if err := d.ctx.Err(); err != nil {
+		return err
+	}
+	return d.watch.Err()
+}
+
 // report passes the outcome of the first attempt on.
 func (d *delivery) report(err error) {
 	if d.firstTry != nil {

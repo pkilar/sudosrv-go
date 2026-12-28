@@ -58,7 +58,7 @@ func WaitDeliveries() { deliveries.wait() }
 // add queues d for an attempt at once. It takes over the journal.
 func (p *deliveryPool) add(d *delivery) {
 	p.mu.Lock()
-	cancelled := d.ctx.Err() != nil
+	cancelled := d.cancelled() != nil
 	if !cancelled && !d.exhausted() {
 		p.watchLocked(d.watch)
 		p.ready = append(p.ready, d)
@@ -70,7 +70,7 @@ func (p *deliveryPool) add(d *delivery) {
 	if !cancelled {
 		logExhausted(d)
 	}
-	d.finish(d.ctx.Err())
+	d.finish(d.cancelled())
 }
 
 // watchLocked arranges for the cancellation of ctx to purge the queues.
@@ -159,13 +159,13 @@ func (p *deliveryPool) delayLocked(d *delivery) {
 
 // try makes one attempt at d, then gives the journal up or queues it again.
 func (p *deliveryPool) try(d *delivery) {
-	retry, err := false, d.ctx.Err()
+	retry, err := false, d.cancelled()
 	if err == nil {
 		retry, err = d.attempt()
 		d.attempts++
 	}
 	switch {
-	case !retry, d.ctx.Err() != nil:
+	case !retry, d.cancelled() != nil:
 	case d.exhausted():
 		logExhausted(d)
 	default:
@@ -174,7 +174,7 @@ func (p *deliveryPool) try(d *delivery) {
 		d.report(err)
 		p.mu.Lock()
 		// Asked under the lock: a purge for a later cancellation sees it.
-		if d.ctx.Err() == nil {
+		if d.cancelled() == nil {
 			d.due = time.Now().Add(wait)
 			p.delayLocked(d)
 			p.dispatchLocked()
@@ -195,7 +195,7 @@ func logExhausted(d *delivery) {
 func (p *deliveryPool) purge() {
 	var dropped []*delivery
 	cancelled := func(d *delivery) bool {
-		if d.ctx.Err() == nil {
+		if d.cancelled() == nil {
 			return false
 		}
 		dropped = append(dropped, d)
@@ -212,7 +212,7 @@ func (p *deliveryPool) purge() {
 		slog.Info("Relay deliveries cancelled; their journals stay in the cache", "count", len(dropped))
 	}
 	for _, d := range dropped {
-		d.finish(d.ctx.Err())
+		d.finish(d.cancelled())
 	}
 
 	p.mu.Lock()
