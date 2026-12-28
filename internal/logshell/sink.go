@@ -336,8 +336,8 @@ func (s *streamSink) Finish(ctx context.Context, elapsed time.Duration) error {
 	if s.expectAck {
 		return awaitStored(ctx, s.proc, s.cfg, elapsed)
 	}
-	// Nothing acknowledges an event-only session, but a server that would not
-	// have it says so before it closes.
+	// Nothing acknowledges an event-only session. A server that will not have it
+	// may say so before it closes; a close without an error is taken as stored.
 	err := logsrvclient.AwaitClose(ctx, s.proc, s.cfg)
 	if !errors.Is(err, logsrvclient.ErrServerShuttingDown) {
 		return err
@@ -882,8 +882,13 @@ func transmitJournal(ctx context.Context, journal io.Reader, client logsrvclient
 // awaitStored waits until the server has a whole I/O session. The commit point
 // that covers the session counts its elapsed time, which an ExitMessage adds
 // none of, so it does not show that the exit was stored: a server can commit the
-// transcript and then shut down or die. One that stored the exit closes the
-// connection, and one that could not says so first.
+// transcript and then shut down or die.
+//
+// A close without an error after that commit point is taken to mean the exit is
+// stored, and it is all there is to go by: nothing in the protocol acknowledges
+// an exit. A server that could not store it may send an error first, which fails
+// the delivery here. sudo_logsrvd told to stop need not, and a server that read
+// the exit and died before storing it cannot: that loss is not seen.
 func awaitStored(ctx context.Context, proc protocol.Processor, cfg logsrvclient.Config, elapsed time.Duration) error {
 	if err := logsrvclient.ReadCommitAtLeast(ctx, proc, cfg, elapsed); err != nil {
 		return err

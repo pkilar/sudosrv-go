@@ -526,21 +526,45 @@ for a session skipped by `nested_sessions: skip`, or for one that runs
 unrecorded because recording was unavailable (`fail_closed: false`, the
 break-glass marker, or a configuration that cannot be loaded).
 
-Known ways a command runs without a record:
+**What the command log does not show.** A line says what the tracer saw. A
+command can be missing, and a session can be arranged so that it is, so no line
+is not evidence that nothing ran.
+
+Whatever `command_log_setid` is:
 
 - a program started with `clone(CLONE_UNTRACED)` is never traced;
-- a job left in the background when the session's shell exits is released, and
+- a job left in the background when the session's shell exits is let go, and
   what it runs afterwards is not logged;
-- under `command_log_setid: release`, what a setuid, setgid or
-  file-capability program and its children run (see below);
-- a path swapped between two system setuid programs while the tracer lets go:
-  the record names the other one, and says that it may (see below);
-- what a shell runs at once after a failed `exec` of a setuid program, if it
-  is a job of a shell with job control, or if another process of the user
-  continues the shell with `SIGCONT`: the record says so (see below);
-- a scheduler or service manager asked to run something (`systemd-run`, `at`,
-  `cron`, a `tmux` server started elsewhere) runs it outside the session;
-- killing `logsh`, which the session user is allowed to do, ends the tracing.
+- what a scheduler or service manager is asked to run (`systemd-run`, `at`,
+  `cron`, a `tmux` server started elsewhere) runs outside the session;
+- killing `logsh`, which the session user is allowed to do, ends the tracing;
+- where tracing cannot start there are no commands at all, only a record that
+  says so, unless `command_log.required` refuses the session.
+
+Under `release`, the default, the tracer also lets a process go before it
+executes a set-id program. From there on the log does not have, unless a later
+line shows it:
+
+- what the set-id program and its children run;
+- if the session's own shell was let go, anything that shell does afterwards;
+- if the `exec` failed, what the process runs before it is traced again. A job of
+  a shell with job control, and a process continued with `SIGCONT`, run on
+  meanwhile, and a thread that stays busy is told from one still in `execve` only
+  after up to two seconds;
+- processes it started meanwhile that have ended before they are looked for, or
+  that fork and exit faster than they are found.
+
+Each of these comes after a `FOLLOW=let go ...` line for the process concerned,
+and a session in which anything was let go ends with an `EVENT=summary` line,
+unless `logsh` itself is killed first. A `MISSED=` line is written where the
+tracer sees that something got away, which is not everywhere.
+
+A line can also name the wrong program: a path swapped between two set-id
+programs while the tracer lets go has the record name the other one, and it then
+says that it may (`UNSURE=`, see below, with its limits).
+
+Under `deny` nothing is let go, so none of the second list applies. The set-id
+programs themselves do not work.
 
 ### Set-id programs: `command_log_setid`
 
@@ -624,7 +648,8 @@ Taking a process back is best effort. The processes it started meanwhile are
 looked for, each recorded with `MISSED=started while its parent was not traced`;
 the recorder adopts orphans (`PR_SET_CHILD_SUBREAPER`) so that one whose parent
 has gone can still be found. Where one has already ended, or new ones keep
-appearing for a second, a record says so.
+appearing for a second, a record says so. One that had ended and been waited for
+by then leaves no sign.
 
 Until the tracer has attached again the shell runs nothing: it is stopped as
 `execve` returns. That stop is not used on a process that is a job of a shell
@@ -767,10 +792,20 @@ packaged and `make` builds are static and ignore them.
   streamed session has no journal, and the failure is reported instead. A server
   therefore has to close the connection once it has stored the exit, as
   `sudosrv` and `sudo_logsrvd` do (over TLS, with `close_notify`).
+- **A close is not an acknowledgement.** The protocol has none for an exit, or
+  for a metadata-only session, and a server does not always send an error before
+  it closes: `sudo_logsrvd` told to stop closes a metadata-only connection at
+  once, and over plain TCP the connection of a server that crashed closes like
+  any other. A close without an error, after the covering commit point where
+  there is one, is taken as stored. A server that reads the last message and dies
+  before storing it cannot be told from one that stored it. That is a limit of
+  the protocol.
 - **`server shutting down` is not a refusal.** The journal stays and is sent
-  again. A server that said so after committing the I/O may then hold the
-  session twice. A streamed session is offered once more where it can be: at its
-  start, or a metadata-only one as a whole.
+  again, whole. A server that had already stored some or all of it then holds
+  that twice: the I/O it had committed, or a metadata-only record in full.
+  Nothing is lost by it. A streamed session is offered once more where it can be:
+  at its start, or a metadata-only one as a whole, which can duplicate it in the
+  same way.
 
 ### Hangups and termination signals
 
@@ -878,6 +913,27 @@ What this cannot see:
   out-of-memory killer, a power failure): see
   [incomplete journals](#what-to-do-with-an-incomplete-journal).
 
+#### A spool that fills up
+
+A session during which the spool fills is handled as above, and its journal
+often ends up `*.journal.incomplete`: the alert and the exit record need room of
+their own, and a full filesystem may have none. **Such a journal is never
+delivered**, by the timer or by hand, although the session up to that point is in
+it. (Where both still fit, or room has been made before the session ends, it is
+delivered as usual, and the alert in it says that it has a gap.)
+
+Watch the free space on the spool, and for:
+
+- the `crit` alert `session record is incomplete and is not delivered; journal
+  kept at ...` (or `may be incomplete`, where it could not be synced);
+- the `waiting for a person` count that every `logsh -deliver-spool` run prints.
+  Such journals do not make the run or its unit fail.
+
+Then free space first, without removing journals you have not copied: while the
+spool is full no new session can be journalled, and each is streamed to a server
+instead or, where none can be reached, handled by `fail_closed`. After that see
+[what to do with an `.incomplete` journal](#what-to-do-with-an-incomplete-journal).
+
 #### File size limits
 
 The limit on file size (`ulimit -f`) is one the user can set before `logsh`
@@ -902,7 +958,7 @@ tell them apart:
 | `.indeterminate` | Transmitted, but no acknowledgement came back, the delivery was cut off part way, or the file grew while it was sent. **Do not blindly replay.** The server may already hold it, and the protocol carries no idempotency key, so a second attempt can store the same transcript under a different log id. Reconcile against the server first. |
 | `.incomplete` | The journal could not be completed: a gap that nothing marks, no exit record, or a failed sync. **Never delivered automatically**; read it with `wiredump` and decide. |
 | `.corrupt` | Failed to parse — truncated, bad framing, a record holding no message (the zeros a crash can leave), or no opening AcceptMessage. Never replayable; kept because whatever survived is still evidence. |
-| `.rejected` | The server parsed it and refused, so there is no point retrying. One that refused at the start stored nothing. One that refused at the end may hold the transcript without the exit. |
+| `.rejected` | The server answered with an error, and **it is not retried**, although the fault may be a passing one of the server's. One that refused at the start stored nothing. One that refused at the end may hold the transcript without the exit. See [below](#what-to-do-with-a-rejected-journal). |
 
 A journal is named `logsh-<uuid>.v2.journal` followed by these suffixes. Where
 something else already has the name a journal is due, it takes one with 32 hex
@@ -931,6 +987,28 @@ privileged session, so:
 Do not rename it to have it sent. One with no exit record is set aside again, and
 one set aside for a gap or a failed sync may be sent and stored as if it were
 whole.
+
+#### What to do with a `.rejected` journal
+
+A delivery takes any error from the server as final, apart from `server shutting
+down`. It cannot tell a session the server will never accept from a passing fault
+of the server's, a full disk on the log server for one: both park the journal.
+
+1. Find the reason, which the server's log has, and put it right.
+2. Look at what the server already holds. One that refused at the end of a
+   session may have the transcript, and sending the journal again then stores it
+   a second time.
+3. Give the journal the name that delivery looks for, replacing nothing and
+   keeping its owner:
+
+   ```sh
+   cd /var/spool/logsh
+   mv -n logsh-<uuid>.v2.journal.rejected logsh-<uuid>.v2.journal.undelivered
+   ```
+
+   A name with random digits keeps them: only the `.rejected` at the end changes.
+
+The next run sends it; `logsh -deliver-spool` does so at once.
 
 ### Delivering what sessions left behind
 
