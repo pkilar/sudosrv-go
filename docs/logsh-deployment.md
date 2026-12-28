@@ -531,12 +531,11 @@ Known ways a command runs without a record:
 - a job left in the background when the session's shell exits is released, and
   what it runs afterwards is not logged;
 - anything run by a setuid, setgid or file-capability program (see below);
-- a path swapped from a setuid program to another one in the instant between
-  the tracer letting go and the kernel opening it: that program runs untraced,
-  under a record naming the setuid one;
+- a path swapped between two system setuid programs while the tracer lets go:
+  the record names the other one, and says that it may (see below);
 - what a shell runs at once after a failed `exec` of a setuid program, if it
   is a job of a shell with job control, or if another process of the user
-  continues the shell with `SIGCONT` (see below);
+  continues the shell with `SIGCONT`: the record says so (see below);
 - a scheduler or service manager asked to run something (`systemd-run`, `at`,
   `cron`, a `tmux` server started elsewhere) runs it outside the session;
 - killing `logsh`, which the session user is allowed to do, ends the tracing.
@@ -555,19 +554,49 @@ An argument list too long to record whole is cut at 1024 arguments and 32 KiB
 an argument: the record then has a `CUT=` field with the true count and length,
 and a `...[truncated` mark where something is missing.
 
-An `exec` can fail after the tracer has let go, with an oversized environment
-for one, and bash with `shopt -s execfail` carries on. The tracer finds that
-out, attaches again, writes a record with `EXEC=failed` and logs a warning.
-Until it has attached again the shell runs nothing: it is stopped as `execve`
-returns. That stop is not used on a process that is a job of a shell with job
-control, which would see its job stop. Such a job in its own process group is
-only watched, so the commands it runs right away can be missed. The stop also
-does not hold against the user: any other process of the same user can send
-`SIGCONT` while the shell is held, or before it stops, and what the shell then
-runs before the tracer has attached again is not logged. Where the tracer cannot attach again
-(a process that has lost its parent, under Yama `ptrace_scope` 1) or cannot
-tell what happened, the record says that it is not known whether the program ran
-and that the command log of the process ends there.
+The tracer lets go only for a file that root owns and that grants privilege: a
+set-user-ID or set-group-ID bit, or file capabilities, on a filesystem not
+mounted `nosuid`. A set-id file that a user made, with a subordinate group from
+`/etc/subgid` for one, is traced like any other program and recorded with
+`PRIVILEGE=lost`. So is a set-id program that a distribution gives to another
+system account (`at` on Debian is owned by `daemon`): **it does not get its
+privilege in a session with the command log.**
+
+**What the record of a released program is worth.** The tracer has to decide
+before the `exec`, from the path, and the program it lets go cannot be looked
+at afterwards. It resolves the path as the process will, `/proc/self` and
+symbolic links included. Nothing stops the path from being changed before the
+kernel reads it, and that needs no race: a filesystem the user serves (FUSE)
+can answer the tracer and the kernel differently, and a symbolic link can be
+swapped. Where someone other than root could have changed what the path leads
+to, or the process had other threads that could rewrite it, the record has an
+`UNSURE=` field: the program is named from the path alone, and what ran may be
+another. A program run by its own path in a system directory has none.
+
+**When the program did not run after all.** An `exec` can fail after the tracer
+has let go, with an oversized environment for one, and bash with
+`shopt -s execfail` carries on. The tracer compares the program image before and
+after. If it is the same one, the record has `EXEC=failed`. If another program
+runs without any new privilege, the record names that one, with `EXEC=not the
+... that was asked for`. In both cases the tracer attaches again, logs a warning,
+and takes up the processes started meanwhile, each recorded with `MISSED=started
+while its parent was not traced`. The recorder adopts orphans
+(`PR_SET_CHILD_SUBREAPER`) so that one whose parent has gone can still be found.
+
+Until the tracer has attached again the shell runs nothing: it is stopped as
+`execve` returns. That stop is not used on a process that is a job of a shell
+with job control, which would see its job stop, and it does not hold against the
+user, whose other processes can send `SIGCONT`. **In both cases commands run
+right after a failed `exec` are not logged if they are over before the tracer
+looks**, and the record has `MISSED=what it ran before it was traced again may
+not be logged`. Processes still running are attached to and named, without what
+they ran before. A user who sends `SIGCONT` and `SIGSTOP` in step with a second
+failing `exec` may get past the check that sets the mark.
+
+Where the tracer cannot tell what happened, because the program was over before
+it looked, or cannot attach again, the record says that it is not known whether
+the program ran and that the command log of the process ends there.
+
 Log what `sudo` runs with `sudo`'s own logging. To do this the tracer stops
 shells, and every new process until it executes something, at each system call.
 One case is not caught: a program other than a shell or a wrapper such as
@@ -933,8 +962,10 @@ them to this:
 
 What this does not do: `submituid` is the only thing tied to the file. An account
 chooses the rest of what its own journals say, `submituser`, `runuser` and
-`command` included. Join on `submituid` for sessions delivered from a shared
-spool, or keep the spool root's by using a local relay. A journal of a session
+`command` included. For sessions delivered from a shared spool, join on the
+`submituid` in the session's `log.json`: `sudosrv`'s event-log lines carry
+`submituser` and not `submituid`. Or keep the spool root's by using a local
+relay. A journal of a session
 under `sudo -u` to an account other than root, whose `sudo` `logsh` could verify,
 would be refused for naming the escalating user; an unprivileged `logsh` cannot
 verify `sudo`, so none is expected.

@@ -222,6 +222,15 @@ func (c *CommandLog) Exec(e ExecEvent) {
 	if e.Failed != "" {
 		field(&b, "EXEC", "failed, "+e.Failed+": it did not run, and tracing resumed")
 	}
+	if e.Instead != "" {
+		field(&b, "EXEC", "not the "+e.Instead+" that was asked for: this ran in its place")
+	}
+	if e.Unsure != "" {
+		field(&b, "UNSURE", e.Unsure)
+	}
+	if e.Missed != "" {
+		field(&b, "MISSED", e.Missed)
+	}
 	if e.Cut != "" {
 		field(&b, "CUT", e.Cut)
 	}

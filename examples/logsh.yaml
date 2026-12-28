@@ -237,8 +237,10 @@ nested_sessions: record
 # commands run from scripts, from subshells and from inside editors, at these
 # costs:
 #
-#   * sudo, su and other setuid programs are released from the tracer as they
-#     start, so that they keep working. What they run is not logged.
+#   * sudo, su and other setuid programs that root installed are released from
+#     the tracer as they start, so that they keep working. What they run is not
+#     logged. A set-id program owned by another account (at on Debian) is not
+#     released and runs WITHOUT its privilege.
 #   * For users other than root, shells are stopped at every system call to do
 #     that: shell loops that read line by line get much slower.
 #   * strace and gdb DO NOT WORK inside a recorded session. A process can have

@@ -57,6 +57,10 @@ func TestCommandsBeforeTheTracerAttachesAgain(t *testing.T) {
 			if run.outcome.ExitCode != 0 || len(run.failed()) != 1 {
 				t.Fatalf("exit %d, failed execs %+v: %s", run.outcome.ExitCode, run.failed(), run.output)
 			}
+			// Only a process found still held is known to have run nothing.
+			if got := run.failed()[0].Missed; (got == "") != (tc.seen) {
+				t.Errorf("the record of the failed exec says %q may be missing", got)
+			}
 			if !run.ran(later) {
 				t.Errorf("tracing did not resume: %+v", run.events)
 			}

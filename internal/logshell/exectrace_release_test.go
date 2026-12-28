@@ -154,24 +154,40 @@ func TestReleasedJobIsNotSeenStopped(t *testing.T) {
 	}
 }
 
-// Yama lets an unprivileged tracer attach to its descendants only, so a process
-// that has lost its parent cannot be taken back. The record says what is not
-// known, and does not claim that the program ran.
-func TestFailedPrivilegedExecThatCannotBeTracedAgain(t *testing.T) {
-	su, bash := lookSetuidSu(t), bashPath(t)
-	if scope, err := os.ReadFile("/proc/sys/kernel/yama/ptrace_scope"); err != nil || strings.TrimSpace(string(scope)) != "1" {
-		t.Skipf("needs kernel.yama.ptrace_scope 1: %q, %v", scope, err)
+// refuseReseize makes the kernel appear to refuse to attach again, after the
+// first allowed times.
+func refuseReseize(t *testing.T, allowed int) {
+	t.Helper()
+	prev := reseize
+	reseize = func(tid int) error {
+		if allowed > 0 {
+			allowed--
+			return prev(tid)
+		}
+		return syscall.EPERM
 	}
+	t.Cleanup(func() { reseize = prev })
+}
+
+// A process whose parent has gone stays the recorder's to trace, so it is taken
+// back like any other. Where the kernel refuses, the record says that what became
+// of the exec is not known, also when the tracer stops meanwhile.
+func TestFailedPrivilegedExecOfAnOrphan(t *testing.T) {
+	su, bash := lookSetuidSu(t), bashPath(t)
 	orphan := scriptFile(t, "sleep 0.2; "+failingExec(su)+"sleep 3")
 	for name, tc := range map[string]struct {
-		wait string
-		want string
+		wait    string
+		refused bool
+		want    string
 	}{
-		"while the session goes on": {"sleep 3", "whether it ran is not known"},
-		// Nothing may be left unreported when the tracer stops.
-		"as the session ends": {"sleep 0.4", "setuid program"},
+		"taken back":                                {"sleep 3", false, "setuid program"},
+		"refused while the session goes on":         {"sleep 3", true, "whether it ran is not known"},
+		"the session ends before it is looked into": {"sleep 0.4", true, ""},
 	} {
 		t.Run(name, func(t *testing.T) {
+			if tc.refused {
+				refuseReseize(t, 0)
+			}
 			// The inner shell exits at once, which orphans its job.
 			run := runTraced(t, exec.Command(bash, "-c",
 				bash+" -c '"+bash+" "+orphan+" >/dev/null 2>&1 &'; "+tc.wait))
@@ -184,11 +200,23 @@ func TestFailedPrivilegedExecThatCannotBeTracedAgain(t *testing.T) {
 			if len(about) != 1 || !strings.Contains(about[0].Unfollowed+about[0].Failed, tc.want) {
 				t.Fatalf("records of su = %+v", about)
 			}
+			if (about[0].Failed == "") != tc.refused && tc.want != "" {
+				t.Errorf("records of su = %+v", about)
+			}
 			if strings.Contains(about[0].Unfollowed, "replaced the session's shell") {
 				t.Errorf("the session's shell was not replaced: %q", about[0].Unfollowed)
 			}
 		})
 	}
+}
+
+func imageNow(t *testing.T, pid int) image {
+	t.Helper()
+	img, err := imageOf(pid, strconv.IntSize/8)
+	if err != nil {
+		t.Skipf("cannot read the image of a child: %v", err)
+	}
+	return img
 }
 
 // startSleeper is a process that stays in one system call.
@@ -218,27 +246,30 @@ func startSleeper(t *testing.T) (*exec.Cmd, uint64) {
 func TestWhatBecameOfAReleasedExec(t *testing.T) {
 	cmd, sleeping := startSleeper(t)
 	pid := cmd.Process.Pid
-	exe, err := os.Readlink("/proc/" + strconv.Itoa(pid) + "/exe")
-	if err != nil {
-		t.Fatal(err)
-	}
+	before := imageNow(t, pid)
 	// seen is a release of the sleeper that has found nothing changed.
 	seen := func() releasedExec {
-		return releasedExec{tid: pid, pid: pid, exe: exe, creds: credentials(pid), target: "/elsewhere",
-			abi: execABI{execve: sleeping + 1000, execveat: sleeping + 1001}, deadline: time.Now().Add(time.Hour)}
+		return releasedExec{tid: pid, pid: pid, before: before, creds: credentials(pid), target: "/elsewhere",
+			abi: execABI{execve: sleeping + 1000, execveat: sleeping + 1001, word: strconv.IntSize / 8}, deadline: time.Now().Add(time.Hour)}
 	}
 	for name, tc := range map[string]struct {
 		change func(*releasedExec)
 		want   execResult
 	}{
-		"in another call":     {func(*releasedExec) {}, execFailed},
-		"other credentials":   {func(r *releasedExec) { r.creds = "0" }, execRan},
-		"the target runs":     {func(r *releasedExec) { r.target, r.exe = exe, "/before" }, execRan},
-		"target ran before":   {func(r *releasedExec) { r.target = exe }, execFailed},
-		"no such process":     {func(r *releasedExec) { r.pid, r.tid = 1<<30, 1<<30 }, execRan},
-		"the thread has gone": {func(r *releasedExec) { r.tid = 1 << 30 }, execRan},
+		"in another call":         {func(*releasedExec) {}, execFailed},
+		"other credentials":       {func(r *releasedExec) { r.creds = "0" }, execRan},
+		"another file runs":       {func(r *releasedExec) { r.before.ino++ }, execOther},
+		"the same file run again": {func(r *releasedExec) { r.before.random[0] ^= 1 }, execOther},
+		"nothing to compare with": {func(r *releasedExec) { r.before.readable = false }, execUnknown},
+		"no such process":         {func(r *releasedExec) { r.pid, r.tid = 1<<30, 1<<30 }, execUnknown},
+		// A thread that execs takes over the process id.
+		"the thread has gone": {func(r *releasedExec) { r.tid = 1 << 30 }, execFailed},
 		"still in execve":     {func(r *releasedExec) { r.abi.execve = sleeping }, execPending},
 		"still in execveat":   {func(r *releasedExec) { r.abi.execveat = sleeping }, execPending},
+		"a new image, still in execve": {func(r *releasedExec) {
+			r.before.ino++
+			r.abi.execve = sleeping
+		}, execPending},
 		"in execve too long": {func(r *releasedExec) {
 			r.abi.execve, r.deadline = sleeping, time.Now().Add(-time.Second)
 		}, execUnknown},
@@ -264,6 +295,20 @@ func TestWhatBecameOfAReleasedExec(t *testing.T) {
 	if got := r.result(); got != execFailed {
 		t.Errorf("stopped on the way out of execve: result = %d, want %d", got, execFailed)
 	}
+
+	// Stopped, held and in execve is where it was let go to stop. Children's
+	// work it did not have then says it has run since.
+	r.held, r.reaped = true, reapedWork(pid)
+	if nr, ok := currentSyscall(pid); ok {
+		r.abi.execve = nr
+		if !r.heldThrough() {
+			t.Error("a process still stopped in execve is not held through")
+		}
+		r.reaped = "another"
+		if r.heldThrough() {
+			t.Error("held through, though it waited for a child since")
+		}
+	}
 }
 
 // An exec still unsettled when the tracer stops is never recorded as traced
@@ -271,10 +316,7 @@ func TestWhatBecameOfAReleasedExec(t *testing.T) {
 func TestExecAbandonedByTheTracer(t *testing.T) {
 	cmd, sleeping := startSleeper(t)
 	pid := cmd.Process.Pid
-	exe, err := os.Readlink("/proc/" + strconv.Itoa(pid) + "/exe")
-	if err != nil {
-		t.Fatal(err)
-	}
+	before := imageNow(t, pid)
 	stateIs := func(want string) {
 		t.Helper()
 		for deadline := time.Now().Add(5 * time.Second); !strings.HasPrefix(procStatus(pid, "State"), want); {
@@ -285,8 +327,8 @@ func TestExecAbandonedByTheTracer(t *testing.T) {
 		}
 	}
 	release := func() *releasedExec {
-		return &releasedExec{tid: pid, pid: pid, exe: exe, creds: credentials(pid), target: "/elsewhere",
-			privilege: "setuid", abi: execABI{execve: sleeping, execveat: sleeping}, held: true,
+		return &releasedExec{tid: pid, pid: pid, before: before, creds: credentials(pid), target: "/elsewhere",
+			privilege: "setuid", abi: execABI{execve: sleeping, execveat: sleeping, word: strconv.IntSize / 8}, held: true,
 			deadline: time.Now().Add(100 * time.Millisecond)}
 	}
 
@@ -304,6 +346,7 @@ func TestExecAbandonedByTheTracer(t *testing.T) {
 	// fresh process: the stop changed the call the first one is in.
 	cmd, sleeping = startSleeper(t)
 	pid = cmd.Process.Pid
+	before = imageNow(t, pid)
 	started := time.Now()
 	got = release().abandoned(true)
 	if waited := time.Since(started); waited < 100*time.Millisecond || waited > releaseDeadline {
