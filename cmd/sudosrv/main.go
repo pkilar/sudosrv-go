@@ -219,27 +219,14 @@ func setupStructuredLogging(cfg *config.Config, logLevelOverride string) (*slog.
 	logLevel := new(slog.LevelVar)
 	logLevel.Set(parsedLevel)
 
-	// Configure handler options with enhanced formatting
-	handlerOpts := &slog.HandlerOptions{
-		Level:     logLevel,
-		AddSource: parsedLevel <= slog.LevelDebug, // Add source info for debug level
-		ReplaceAttr: func(_ []string, a slog.Attr) slog.Attr {
-			if a.Key == slog.TimeKey {
-				if t, ok := a.Value.Any().(time.Time); ok {
-					a.Value = slog.StringValue(t.Format(time.RFC3339))
-				}
-			}
-			return a
-		},
-	}
-
 	// Create and set the logger
-	logger := slog.New(slog.NewJSONHandler(os.Stdout, handlerOpts))
+	addSource := parsedLevel <= slog.LevelDebug // Add source info for debug level
+	logger := slog.New(newLogHandler(os.Stdout, logLevel, addSource))
 	slog.SetDefault(logger)
 
 	slog.Info("Structured logging initialized",
 		"level", parsedLevel.String(),
-		"source_enabled", handlerOpts.AddSource)
+		"source_enabled", addSource)
 
 	return logLevel, nil
 }
