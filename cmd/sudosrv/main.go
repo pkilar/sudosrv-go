@@ -66,11 +66,22 @@ type CommandLineFlags struct {
 	LogLevel   *string
 	DryRun     *bool
 	Validate   *bool
+
+	// signals is what main catches SIGHUP with. Nil, for a caller other than
+	// main, has runApplication catch it itself.
+	signals *server.Signals
 }
 
 func main() {
+	// Before anything else, flags and configuration included: the default
+	// action of SIGHUP kills the process, and logrotate and "systemctl reload"
+	// send it without asking whether startup has finished. A reload asked for
+	// now runs once the server is up.
+	signals := catchReload()
+
 	// Parse command-line flags with enhanced options
 	flags := parseCommandLineFlags()
+	flags.signals = signals
 
 	// Handle version and help flags early
 	if *flags.Version {
@@ -87,6 +98,13 @@ func main() {
 	if err := runApplication(flags); err != nil {
 		handleApplicationError(err)
 	}
+}
+
+// catchReload returns signals that already catch SIGHUP.
+func catchReload() *server.Signals {
+	signals := server.NewSignals()
+	signals.CatchReload()
+	return signals
 }
 
 // parseCommandLineFlags sets up and parses all command-line flags
@@ -118,12 +136,15 @@ func parseCommandLineFlags() *CommandLineFlags {
 
 // runApplication contains the main application logic with proper error handling
 func runApplication(flags *CommandLineFlags) error {
-	// Catch SIGHUP before anything else: its default action would kill a
-	// daemon that is still starting. A reload asked for now runs once startup
-	// is complete. The report-only modes are left to the default.
-	signals := server.NewSignals()
-	if !*flags.Validate && !*flags.DryRun {
-		signals.CatchReload()
+	// The report-only modes leave SIGHUP its default action.
+	signals := flags.signals
+	switch reportOnly := *flags.Validate || *flags.DryRun; {
+	case signals == nil && reportOnly:
+		signals = server.NewSignals()
+	case signals == nil:
+		signals = catchReload()
+	case reportOnly:
+		signals.Release()
 	}
 
 	// Load and validate configuration
