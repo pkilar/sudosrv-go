@@ -932,8 +932,10 @@ func claimRecovered(ctx context.Context, filePath string, cfg *config.RelayConfi
 		slog.Error("Could not claim orphaned file for flushing", "path", filePath, "error", err)
 		return nil, fmt.Errorf("could not claim orphaned file %s: %w", filePath, err)
 	}
+	unfinished := unfinishedIO(filePath)
 	claim.unlock()
-	return &delivery{ctx: ctx, watch: ctx, config: cfg, path: filePath, claim: claim, recovered: true}, nil
+	return &delivery{ctx: ctx, watch: ctx, config: cfg, path: filePath, claim: claim,
+		recovered: true, unfinished: unfinished}, nil
 }
 
 // FlushOrphanedFile makes one attempt to send a single orphaned file upstream,

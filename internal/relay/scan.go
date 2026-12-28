@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"os"
 )
 
 // failureRecorder keeps the error its reader failed with, so that a journal that
@@ -62,4 +63,17 @@ func scanJournal(journal io.Reader) (shape journalShape, damage, err error) {
 			shape.lastIO = record
 		}
 	}
+}
+
+// unfinishedIO reports whether the journal at path records an I/O session with
+// no ExitMessage, whose delivery waits for the upstream's commit points to
+// settle. One that cannot be read is not: its delivery attempt reports why.
+func unfinishedIO(path string) bool {
+	f, err := os.Open(path)
+	if err != nil {
+		return false
+	}
+	defer func() { _ = f.Close() }()
+	shape, _, err := scanJournal(f)
+	return err == nil && !shape.ended && shape.lastIO > 0
 }

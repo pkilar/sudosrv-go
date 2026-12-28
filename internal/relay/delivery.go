@@ -30,6 +30,9 @@ type delivery struct {
 	// FlushingSuffix during an attempt, and is tried at least once whatever
 	// reconnect_attempts says.
 	recovered bool
+	// unfinished marks an I/O session with no ExitMessage, of which only
+	// maxUnfinishedDeliveries are delivered at once.
+	unfinished bool
 	// done is called once, when the pool is through with the journal.
 	done func()
 	// firstTry, if set, receives the outcome of the first attempt.

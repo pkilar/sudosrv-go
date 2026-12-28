@@ -493,7 +493,10 @@ The journal is what the server's acknowledgements rest on:
 Journals are delivered at most eight at a time, so an outage, or the backlog
 that follows it, does not open a connection per session. A finished session
 queues its journal, which is sent at once while fewer than eight deliveries are
-under way. One that fails is queued again after an exponential backoff with
+under way. No more than four of the eight are of unfinished sessions (below),
+each of which keeps its place while it waits for commit points, so a burst of
+abandoned sessions does not hold back finished ones; the rest of the burst waits
+its turn. One that fails is queued again after an exponential backoff with
 jitter, from about a second up to `max_reconnect_interval`, for as long as
 `reconnect_attempts` allows. An upstream that is slow to answer therefore delays
 the journals behind it; `journals_waiting` shows how many there are. Orphan
