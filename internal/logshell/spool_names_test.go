@@ -471,8 +471,14 @@ func asRootOfManyAccounts(t *testing.T) bool {
 	}
 	needUserNamespace(t)
 	unshare := []string{"--map-auto", "--map-root-user"}
-	if out, err := exec.CommandContext(t.Context(), "unshare", append(unshare, "true")...).CombinedOutput(); err != nil {
-		t.Skipf("needs a user namespace with several accounts (unshare --map-auto): %v: %s", err, out)
+	// Giving a file away is what the test does there, and where AppArmor
+	// restricts user namespaces unshare succeeds yet leaves no capability.
+	probe := filepath.Join(t.TempDir(), "probe")
+	if err := os.WriteFile(probe, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if out, err := exec.CommandContext(t.Context(), "unshare", append(unshare, "chown", "1", probe)...).CombinedOutput(); err != nil {
+		t.Skipf("needs a user namespace that can give a file to another account (unshare --map-auto, chown): %v: %s", err, out)
 	}
 	cmd := exec.CommandContext(t.Context(), "unshare", append(unshare, os.Args[0], "-test.run=^"+t.Name()+"$", "-test.v")...)
 	cmd.Env = append(os.Environ(), child+"=1", "GORACE=atexit_sleep_ms=0")
