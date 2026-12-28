@@ -613,6 +613,22 @@ journal for another attempt, so the upstream can receive such a session twice. A
 TLS terminator in front of the upstream that drops connections without
 `close_notify` makes every such journal stay and be resent.
 
+With `reconnect_attempts: -1`, the default, an upstream or a TLS-terminating
+proxy that never closes cleanly receives a new copy of such a session on every
+attempt, without end. If `times_sent` in the `WARN` keeps growing while the
+upstream holds the session, fix the proxy so that it passes the upstream's
+`close_notify` through, or point `upstream_host` at the server itself.
+
+**When this server closes cleanly.** A relay or `logsh` sending to this server
+takes its `close_notify` for the statement that the exchange is stored, and
+anyone on the network path can end their stream after any record without holding
+a key. The server therefore sends `close_notify` only after it has stored the
+`ExitMessage`, a reject or an alert outside a session; after an error message
+that says why it is closing, the shutdown one included; or when the client ended
+the TLS session first. Every other connection, such as one whose stream simply
+stopped, timed out or could not be read, is closed without it, and the sender
+keeps its journal.
+
 One limit remains, because the protocol has no acknowledgement for these
 sessions: an upstream that receives a record and then fails or dies before
 storing it, yet closes the connection normally, cannot be detected. Nor does the
@@ -774,7 +790,10 @@ offers them.
 With `use_tls` off and an `upstream_host` that is not `localhost` or a loopback
 address, the daemon warns at startup and on reload: transcripts, passwords
 included, cross the network unencrypted, and whoever answers can acknowledge
-them.
+them. A plaintext connection also has no authentic close, so the rule that a
+clean close means stored holds over TLS only: a plaintext upstream link is
+trusted by definition, and anyone on it can make the relay delete a session the
+upstream never received.
 
 **The relay trusts its upstream.** A journal is deleted on the upstream's word:
 its commit points, or a clean close, say a session is stored, and nothing in the

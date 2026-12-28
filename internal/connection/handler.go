@@ -62,6 +62,10 @@ type Handler struct {
 	// reportedIncomplete is set once the event log has been told that the
 	// session's transcript could not be stored.
 	reportedIncomplete bool
+	// answered says that the client may take the end of the TLS session for the
+	// end of its exchange, without which the connection is only severed. A
+	// finished exchange needs no other mark. See close.go.
+	answered bool
 	// finishedLinger is how long a finished connection is still read, so that
 	// such a message gets its error. Replaced in tests.
 	finishedLinger time.Duration
@@ -267,8 +271,11 @@ func (h *Handler) Handle() {
 				}
 				metrics.Global.DecrementActiveSessions()
 			}
-			// Failures are logged there.
-			_ = h.closeSession()
+			// Failures are logged there. What could not be closed may not be
+			// stored, so nothing but a message already sent says it is.
+			if h.closeSession() != nil {
+				h.answered, h.finished = false, false
+			}
 			// At shutdown the process exits once the handlers have returned, so
 			// stay until the session's background work has stopped too. At any
 			// other time it carries on without the connection.
@@ -276,7 +283,8 @@ func (h *Handler) Handle() {
 				background.Wait()
 			}
 		}
-		if err := h.processor.Close(); err != nil {
+		// A panic leaves neither mark set on anything it cut short.
+		if err := h.closeConnection(h.answered || h.finished); err != nil {
 			level := slog.LevelError
 			if peerGone(err) {
 				level = slog.LevelDebug
@@ -373,14 +381,18 @@ func (h *Handler) Handle() {
 			select {
 			case <-h.ctx.Done():
 				slog.Info("Connection handler stopping due to context cancellation during read", "remote_addr", h.conn.RemoteAddr())
-				// A client that ended its stream has had everything it sent
-				// read, so this close answers it.
-				if !errors.Is(err, io.EOF) {
+				// A client whose stream has ended is not told of the shutdown,
+				// which would say nothing of what it sent. Only one that
+				// ended the TLS session itself is answered by the close.
+				if errors.Is(err, io.EOF) {
+					h.answered = h.clientEndedSession(err)
+				} else {
 					h.announceShutdown(nil)
 				}
 				return
 			default:
 				slog.Debug("Failed to read client message", "error", err, "remote_addr", h.conn.RemoteAddr())
+				h.answered = h.clientEndedSession(err)
 				return
 			}
 		}
@@ -430,7 +442,7 @@ func (h *Handler) Handle() {
 				return
 			}
 			errMsg := &pb.ServerMessage{Type: &pb.ServerMessage_Error{Error: errText}}
-			_ = h.writeServerMessage(errMsg)
+			h.answered = h.writeServerMessage(errMsg) == nil
 			return
 		}
 
@@ -452,6 +464,7 @@ func (h *Handler) Handle() {
 			// connection once the error is written (logsrvd/logsrvd.c,
 			// server_msg_cb). Nothing sent after a refusal may be processed.
 			if _, refused := serverMsg.Type.(*pb.ServerMessage_Error); refused {
+				h.answered = true
 				return
 			}
 		}
@@ -474,6 +487,7 @@ func (h *Handler) Handle() {
 		if _, isExit := clientMsg.Type.(*pb.ClientMessage_ExitMsg); isExit {
 			slog.Debug("ExitMessage processed; closing connection",
 				"remote_addr", h.conn.RemoteAddr())
+			h.answered = true
 			return
 		}
 	}
@@ -498,7 +512,9 @@ func (h *Handler) announceShutdown(unstored *pb.ClientMessage) {
 	msg := &pb.ServerMessage{Type: &pb.ServerMessage_Error{Error: logsrvclient.ShutdownReason}}
 	if err := h.writeServerMessage(msg); err != nil {
 		slog.Debug("Failed to tell the client of the shutdown", "error", err, "remote_addr", h.conn.RemoteAddr())
+		return
 	}
+	h.answered = true
 }
 
 // serverTimeoutContext derives a context bounded by server_timeout. A
@@ -729,7 +745,8 @@ func (h *Handler) dispatchMessage(clientMsg *pb.ClientMessage) (*pb.ServerMessag
 			if err != nil {
 				return nil, fmt.Errorf("%w: %w", errAlertNotStored, err)
 			}
-			h.finished = true
+			// A refusal is not a stored record: only its message answers.
+			h.finished = resp.GetError() == ""
 			return resp, nil
 		}
 		h.finished = true
@@ -738,7 +755,7 @@ func (h *Handler) dispatchMessage(clientMsg *pb.ClientMessage) (*pb.ServerMessag
 	case *pb.ClientMessage_RejectMsg:
 		slog.Info("Received RejectMessage", "reason", eventlog.EscapeInvalidUTF8(event.RejectMsg.Reason), "remote_addr", h.conn.RemoteAddr())
 		resp, err := h.handleReject(event.RejectMsg)
-		h.finished = err == nil
+		h.finished = err == nil && resp.GetError() == ""
 		return resp, err
 
 	case *pb.ClientMessage_RestartMsg:

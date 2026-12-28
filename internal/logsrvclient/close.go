@@ -28,8 +28,8 @@ type upstreamConn struct {
 	// endedEarly records that the server had already ended its side of the
 	// connection when a message was written to it.
 	endedEarly atomic.Bool
-	// accepted records that an AcceptMessage has been written, and complete
-	// that the message ending the exchange has: an ExitMessage, or a
+	// accepted records that a session has been opened, by an AcceptMessage or a
+	// RestartMessage, and complete that the message ending the exchange has: an ExitMessage, or a
 	// RejectMessage with no session open.
 	accepted, complete atomic.Bool
 	// records counts the messages written, which the wait for the server to
@@ -52,7 +52,8 @@ func (u *upstreamConn) note(msg *pb.ClientMessage) {
 	u.noteEndedEarly()
 	u.records.Add(1)
 	switch msg.GetType().(type) {
-	case *pb.ClientMessage_AcceptMsg:
+	case *pb.ClientMessage_AcceptMsg, *pb.ClientMessage_RestartMsg:
+		// Either opens a session, in which a reject is a sub-command's.
 		u.accepted.Store(true)
 	case *pb.ClientMessage_ExitMsg:
 		u.complete.Store(true)

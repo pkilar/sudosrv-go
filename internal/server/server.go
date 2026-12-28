@@ -387,7 +387,9 @@ func recoverConnection(conn net.Conn) {
 	if err := conn.SetDeadline(time.Now().Add(time.Second)); err != nil {
 		slog.Debug("Failed to set close deadline after panic", "error", err, "remote_addr", conn.RemoteAddr())
 	}
-	if err := conn.Close(); err != nil && !errors.Is(err, net.ErrClosed) {
+	// Severed, not closed: a panic has answered nothing, and the end of the TLS
+	// session would say otherwise.
+	if err := connection.Sever(conn); err != nil && !errors.Is(err, net.ErrClosed) {
 		slog.Warn("Failed to close connection after panic", "error", err, "remote_addr", conn.RemoteAddr())
 	}
 }

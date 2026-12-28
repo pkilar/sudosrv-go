@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"compress/gzip"
 	"crypto/tls"
+	"errors"
 	"io"
 	"io/fs"
 	"math/rand/v2"
@@ -14,6 +15,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -23,6 +25,34 @@ import (
 	"sudosrv/internal/relay"
 	pb "sudosrv/pkg/sudosrv_proto"
 )
+
+// endListener puts beneath TLS what the server puts there: a record of whether
+// the peer's stream has ended, without which the handler cannot tell that a
+// client ended its TLS session, and severs an unfinished exchange.
+type endListener struct{ net.Listener }
+
+func (l endListener) Accept() (net.Conn, error) {
+	conn, err := l.Listener.Accept()
+	if err != nil {
+		return nil, err
+	}
+	return &endConn{Conn: conn}, nil
+}
+
+type endConn struct {
+	net.Conn
+	ended atomic.Bool
+}
+
+func (c *endConn) Read(p []byte) (int, error) {
+	n, err := c.Conn.Read(p)
+	if errors.Is(err, io.EOF) {
+		c.ended.Store(true)
+	}
+	return n, err
+}
+
+func (c *endConn) StreamEnded() bool { return c.ended.Load() }
 
 // localUpstream runs this project's own server in local mode. served receives
 // once for each connection the server has finished with.
@@ -44,7 +74,7 @@ func localUpstream(t *testing.T, compress bool, serverTLS *tls.Config) (addr, lo
 		t.Fatalf("listen: %v", err)
 	}
 	if serverTLS != nil {
-		ln = tls.NewListener(ln, serverTLS)
+		ln = tls.NewListener(endListener{ln}, serverTLS)
 	}
 	done := make(chan struct{}, 8)
 	var wg sync.WaitGroup
