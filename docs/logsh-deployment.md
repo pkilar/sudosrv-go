@@ -146,6 +146,66 @@ holds the host credentials and the spool as root instead.
 Leave `server.journal_directory` empty in that topology: the relay already
 spools.
 
+### What the loopback relay does not authenticate
+
+**The loopback relay port is plaintext and unauthenticated: any local user can
+submit sessions under any identity (forwarded upstream with the host's
+credentials), or bind the port while the relay is down and swallow other users'
+transcripts.** `submituser`, `runuser` and `command` in a session that came
+through the relay are what the sender wrote.
+
+logsh cannot authenticate itself to the relay: it presents no client
+certificate, and could not keep one from the account it records. Two measures
+narrow the exposure today.
+
+**Make logsh verify the relay.** Serve TLS on loopback only, with a certificate
+from a private CA whose subject alternative name is `IP:127.0.0.1`, and a key
+that only the relay's account can read:
+
+```yaml
+# the relay: /etc/sudosrv/config.yaml
+server:
+  mode: relay
+  listen_address: ""                      # no plaintext listener
+  listen_address_tls: "127.0.0.1:30344"
+  tls_cert_file: /etc/sudosrv/loopback.crt
+  tls_key_file: /etc/sudosrv/loopback.key
+
+# /etc/logsh/logsh.yaml
+server:
+  log_servers: ["127.0.0.1:30344(tls)"]
+  ca_bundle: /etc/logsh/loopback-ca.pem   # readable by every recorded account
+```
+
+A program that takes the port while the relay is down then has no certificate
+logsh accepts: the session is handled as [unrecordable](#failure-behaviour)
+instead of being handed to it. This does nothing about who may submit, and the
+port can still be held to keep the relay off it.
+
+**Let only the accounts that must reach the relay connect to it.** With
+nftables, matching the connecting socket's uid (here `root` and uids 1001 and
+1002):
+
+```
+table inet logsh_relay {
+    chain output {
+        type filter hook output priority filter; policy accept;
+        ip daddr 127.0.0.1 tcp dport 30344 meta skuid != { 0, 1001, 1002 } reject with tcp reset
+    }
+}
+```
+
+List every account in `record_users`: one that is left out cannot reach the
+relay, so under `fail_closed` it cannot log in. To also stop another account
+binding the port, use one below 1024, which needs the
+`CAP_NET_BIND_SERVICE` drop-in described in `sudosrv.service`.
+
+**What remains.** The accounts that are let through, which are the recorded ones
+themselves, can still connect with a program of their own and submit sessions
+under any identity. Closing that needs a recorder under another uid. Where the
+identity on a record must be trustworthy, confirm it against evidence the
+account cannot write, such as `sshd`'s authentication log or kernel audit.
+
 ---
 
 ## Upgrading from 0.3.x
