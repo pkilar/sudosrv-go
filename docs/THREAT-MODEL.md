@@ -127,8 +127,8 @@ documentation. (These are distinct from the conformance IDs in `docs/logsrvd-ref
 ## 6. Executive summary
 
 <!-- status:begin -->
-71 threats were registered by the audit. Their state now: 23 fixed, 6 partly fixed, 34 open, 3 open by design
-(these need a design change or a deployment control, not a patch) and 5 accepted for compatibility with the C
+71 threats were registered by the audit. Their state now: 40 fixed, 14 partly fixed, 12 open, 2 open by design
+(these need a design change or a deployment control, not a patch) and 3 accepted for compatibility with the C
 server. The Status column of the register in section 7 is current. The takeaways below and sections 8 and 9
 describe the code as it was audited, so that each fix can be read against the fault it closes; the protections
 that were checked and hold are listed in section 10.
@@ -136,9 +136,9 @@ that were checked and hold are listed in section 10.
 | Severity | Registered | Fixed | Partly fixed | Open | Open (design) | Accepted |
 |---|---|---|---|---|---|---|
 | Critical | 2 | 2 | 0 | 0 | 0 | 0 |
-| High | 23 | 18 | 3 | 0 | 2 | 0 |
-| Medium | 28 | 3 | 2 | 21 | 1 | 1 |
-| Low | 18 | 0 | 1 | 13 | 0 | 4 |
+| High | 23 | 19 | 2 | 0 | 2 | 0 |
+| Medium | 28 | 16 | 11 | 1 | 0 | 0 |
+| Low | 18 | 3 | 1 | 11 | 0 | 3 |
 <!-- status:end -->
 
 What an operator should take from the audit (as found; the Status column says what has changed since):
@@ -516,7 +516,7 @@ The "regression test" column reflects the suite after this review, which added t
 10. `SRV-2`, `SRV-3`: reloads that take effect completely or not at all.
 11. `LSH-1` to `LSH-5`: recording that does not stop while the shell runs.
 
-**P2: next cycle**
+**P2: next cycle** (done, except item 13, which stays a design item)
 
 12. Remaining Medium rows; `CONN-8` identity binding (store peer identity, optional host-name rule).
 13. `LSH-6`, `LSH-7`: a privileged recorder daemon with peer credentials. This is a design change; decide it
