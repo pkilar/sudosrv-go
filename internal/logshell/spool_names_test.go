@@ -469,6 +469,7 @@ func asRootOfManyAccounts(t *testing.T) bool {
 		t.Cleanup(func() { spoolHostOwner = prev })
 		return true
 	}
+	needUserNamespace(t)
 	unshare := []string{"--map-auto", "--map-root-user"}
 	if out, err := exec.CommandContext(t.Context(), "unshare", append(unshare, "true")...).CombinedOutput(); err != nil {
 		t.Skipf("needs a user namespace with several accounts (unshare --map-auto): %v: %s", err, out)

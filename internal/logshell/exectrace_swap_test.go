@@ -469,6 +469,7 @@ func TestASetIDFileTheUserMadeIsTraced(t *testing.T) {
 		t.Fatal(err)
 	}
 	writeFileMode(t, own, string(program), 0o700)
+	needUserNamespace(t)
 	if out, err := exec.Command("unshare", "--map-auto", "--map-root-user", "sh", "-c",
 		`chgrp 1 "$1" && chmod 2755 "$1"`, "sh", own).CombinedOutput(); err != nil {
 		t.Skipf("needs a subordinate gid: %v: %s", err, out)
