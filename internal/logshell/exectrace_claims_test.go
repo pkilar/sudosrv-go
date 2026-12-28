@@ -94,6 +94,8 @@ static void run(const char *word) {
 // one that does not say it ran.
 func sudoRecords(t *testing.T, r tracedRun, path string) (letGo, failed, other []ExecEvent) {
 	t.Helper()
+	// What path leads to: where sudo is sudo-rs it is a link.
+	path = resolved(t, path)
 	for _, e := range r.events {
 		switch {
 		case strings.Contains(e.Instead, path):
