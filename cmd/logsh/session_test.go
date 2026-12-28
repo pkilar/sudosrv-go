@@ -22,13 +22,18 @@ import (
 	"sudosrv/internal/logshell"
 )
 
+// An invalid certificate policy is refused before anything else is decided:
+// fail_closed, record_users and nesting must not be able to let it run.
 func TestRunSessionCertificateExpiryPolicy(t *testing.T) {
-	for _, mode := range []string{"excluded", "nested-skip", "fail-open", "expired-fail-open", "malformed-fail-open"} {
+	for _, mode := range []string{"excluded", "nested-skip", "fail-open",
+		"expired-fail-open", "expired-fail-closed", "expired-excluded", "expired-nested-skip", "malformed-fail-open"} {
 		t.Run(mode, func(t *testing.T) {
 			ctx, cancel := context.WithTimeout(t.Context(), 8*time.Second)
 			defer cancel()
 			cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestRunSessionExpiryHelper$")
 			cmd.Env = append(os.Environ(), "LOGSH_EXPIRY_HELPER="+mode)
+			// A child that outlives a failed refusal must not hold the pipe open.
+			cmd.WaitDelay = time.Second
 			out, err := cmd.CombinedOutput()
 			if ctx.Err() != nil {
 				t.Fatalf("session did not terminate: %v, output: %s", ctx.Err(), out)
@@ -43,6 +48,15 @@ func TestRunSessionCertificateExpiryPolicy(t *testing.T) {
 			if refused {
 				if code != exitRefused || strings.Contains(string(out), "CHILD-RAN") {
 					t.Fatalf("invalid policy ran or was not refused: code=%d output=%s", code, out)
+				}
+				// Without this, a fail-closed refusal for an unreachable server
+				// would look the same as the certificate refusal.
+				why := "SSH certificate has expired"
+				if strings.HasPrefix(mode, "malformed-") {
+					why = "must have an empty value"
+				}
+				if !strings.Contains(string(out), why) {
+					t.Fatalf("refused for the wrong reason, want %q: %s", why, out)
 				}
 			} else if code != 137 || !strings.Contains(string(out), "CHILD-RAN") {
 				t.Fatalf("session did not run then expire: code=%d output=%s", code, out)
@@ -62,10 +76,10 @@ func TestRunSessionExpiryHelper(t *testing.T) {
 	cfg.Server.LogServers = []string{"127.0.0.1:0"}
 	cfg.Server.JournalDirectory = ""
 	nesting := logshell.Nesting{Kind: logshell.NestedNone}
-	if mode == "excluded" {
+	if strings.HasSuffix(mode, "excluded") {
 		cfg.RecordUsers = nil
 	}
-	if mode == "nested-skip" {
+	if strings.HasSuffix(mode, "nested-skip") {
 		nesting.Kind = logshell.NestedLogsh
 	}
 	if strings.Contains(mode, "fail-open") {
@@ -75,7 +89,7 @@ func TestRunSessionExpiryHelper(t *testing.T) {
 		Method: logshell.AuthMethodCert, ValidBefore: uint64(time.Now().Unix() + 2),
 		Extensions: map[string]string{logshell.TerminateOnCertExpiryExtension: ""},
 	}
-	if mode == "expired-fail-open" {
+	if strings.HasPrefix(mode, "expired-") {
 		auth.ValidBefore = uint64(time.Now().Unix())
 	}
 	if mode == "malformed-fail-open" {

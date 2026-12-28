@@ -139,7 +139,9 @@ type LogFileConfig struct {
 
 // ServerConfig holds server-specific settings.
 type ServerConfig struct {
-	Mode             string `yaml:"mode"` // "local" or "relay"
+	Mode string `yaml:"mode"` // "local" or "relay"
+	// ListenAddress is the plaintext listener. It defaults to 127.0.0.1:30343
+	// only when the file sets neither address key; "" disables it.
 	ListenAddress    string `yaml:"listen_address"`
 	ListenAddressTLS string `yaml:"listen_address_tls"`
 	TLSCertFile      string `yaml:"tls_cert_file"`
@@ -375,6 +377,8 @@ func LoadConfigRequired(path string) (*Config, error) {
 // LoadConfig calls this first, then yaml.Unmarshal merges user values on top.
 // yaml.v3 only overwrites fields that appear in the YAML, so any field the
 // user omits keeps its default — including PasswordFilter, IologDir, etc.
+// ListenAddress is the exception: applyListenerChoice withdraws it from a file
+// that sets listen_address_tls without it.
 // applyZeroValueDefaults is a defensive second pass that re-applies the few
 // numeric defaults a user could accidentally zero out (e.g., idle_timeout: 0).
 func defaultConfig() *Config {
@@ -497,6 +501,10 @@ func unmarshalConfig(data []byte, config *Config) error {
 		}
 	}
 
+	if err := applyListenerChoice(data, config); err != nil {
+		return err
+	}
+
 	// Re-apply defaults for zero-valued fields that yaml may have cleared
 	// when a section is partially specified in the config file.
 	applyZeroValueDefaults(config)
@@ -507,6 +515,29 @@ func unmarshalConfig(data []byte, config *Config) error {
 	// -validate and -dry-run print what will actually be used, not what was typed.
 	resolveRelayTLSInheritance(config)
 
+	return nil
+}
+
+// applyListenerChoice withdraws the built-in plaintext listener from a file that
+// made its own choice about listeners. The default exists so that a file naming
+// none still serves somewhere safe; keeping it next to listen_address_tls would
+// open an unauthenticated port nobody asked for, past tls_check_peer.
+//
+// What counts is whether a key is PRESENT, not what it holds. yaml.v3 leaves the
+// destination untouched for a null value, so "listen_address:" would otherwise
+// keep the default.
+func applyListenerChoice(data []byte, cfg *Config) error {
+	var file struct {
+		Server map[string]any `yaml:"server"`
+	}
+	if err := yaml.Unmarshal(data, &file); err != nil {
+		return fmt.Errorf("failed to read the listener keys from config YAML: %w", err)
+	}
+	plaintext, plaintextSet := file.Server["listen_address"]
+	_, tlsSet := file.Server["listen_address_tls"]
+	if (plaintextSet && plaintext == nil) || (!plaintextSet && tlsSet) {
+		cfg.Server.ListenAddress = ""
+	}
 	return nil
 }
 
@@ -633,6 +664,20 @@ func Validate(cfg *Config) error {
 	if cfg.Server.TLSCheckPeer && cfg.Server.ListenAddressTLS == "" {
 		return fmt.Errorf("server.tls_check_peer requires a TLS listener; set listen_address_tls")
 	}
+	// The plaintext listener asks for no certificate at all, so next to
+	// tls_check_peer it is a way round it. From the network that is refused; on
+	// loopback it is how a local client without a certificate connects, and it
+	// is only reported.
+	if cfg.Server.TLSCheckPeer && cfg.Server.ListenAddress != "" {
+		if !isLoopbackListenAddress(cfg.Server.ListenAddress) {
+			return fmt.Errorf("server.tls_check_peer is set but server.listen_address %q is a plaintext "+
+				"listener that is not on loopback, so any client could skip the certificate check: "+
+				"remove listen_address or bind it to 127.0.0.1", cfg.Server.ListenAddress)
+		}
+		slog.Warn("server.tls_check_peer does not cover the plaintext listener: "+
+			"local users can submit logs without a client certificate",
+			"listen_address", cfg.Server.ListenAddress)
+	}
 	// A half-configured key pair can never produce a usable certificate. Failing
 	// here beats failing at every upstream handshake with the relay cache growing
 	// behind it. Conformance: docs/logsrvd-reference/ TLS-025, CONF-045.
@@ -727,7 +772,7 @@ func Validate(cfg *Config) error {
 // isLoopbackListenAddress reports whether a listen address string is bound to
 // a loopback interface. An empty host (":8080"), a wildcard address, or an
 // unparsable host is treated as NOT loopback, so the caller errs on the side
-// of warning.
+// of warning or refusing.
 func isLoopbackListenAddress(addr string) bool {
 	host, _, err := net.SplitHostPort(addr)
 	if err != nil || host == "" {
@@ -872,7 +917,7 @@ func ParseLogLevel(levelStr string) (slog.Level, error) {
 /*
 server:
   mode: "local"  # or "relay"
-  listen_address: "0.0.0.0:30343"
+  listen_address: "127.0.0.1:30343"  # plaintext; leave out for a TLS-only server
   listen_address_tls: "0.0.0.0:30344"
   tls_cert_file: "server.crt"
   tls_key_file: "server.key"

@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
 	"strings"
@@ -206,8 +207,8 @@ func TestStorageSession(t *testing.T) {
 			t.Fatalf("HandleClientMessage(Accept) failed: %v", err)
 		}
 
-		// The old default path uses the first 6 chars of the log ID.
-		sessDir := filepath.Join(tmpDir, "a1/b2/c3")
+		// The default path fans out on the first 6 chars of the UUID and ends in the whole UUID.
+		sessDir := UUIDHierarchyPath(tmpDir, sessionUUID)
 		if _, err := os.Stat(sessDir); os.IsNotExist(err) {
 			t.Fatalf("Session directory '%s' for old default path was not created", sessDir)
 		}
@@ -547,7 +548,7 @@ func TestStorageSession(t *testing.T) {
 		}
 
 		// Verify log.json contains signal and core dump info
-		sessDir := filepath.Join(tmpDir, "a1/b2/c3")
+		sessDir := UUIDHierarchyPath(tmpDir, sessionUUID)
 		logJSONPath := filepath.Join(sessDir, "log.json")
 		data, err := os.ReadFile(logJSONPath)
 		if err != nil {
@@ -606,26 +607,12 @@ func TestStorageSession(t *testing.T) {
 			t.Errorf("Expected nil response for AlertMsg, got %v", resp)
 		}
 
-		// Verify log.json contains the alert
-		sessDir := filepath.Join(tmpDir, "a1/b2/c3")
-		logJSONPath := filepath.Join(sessDir, "log.json")
-		data, err := os.ReadFile(logJSONPath)
-		if err != nil {
-			t.Fatalf("Failed to read log.json: %v", err)
+		// Verify the sidecar holds the alert
+		alerts := readEvents(t, UUIDHierarchyPath(tmpDir, sessionUUID), eventAlert)
+		if len(alerts) != 1 {
+			t.Fatalf("Expected 1 alert in events.jsonl, got %v", alerts)
 		}
-		var logMeta map[string]any
-		if err := json.Unmarshal(data, &logMeta); err != nil {
-			t.Fatalf("Failed to unmarshal log.json: %v", err)
-		}
-
-		alerts, ok := logMeta["alerts"].([]any)
-		if !ok || len(alerts) != 1 {
-			t.Fatalf("Expected 1 alert in log.json, got %v", logMeta["alerts"])
-		}
-		alert, ok := alerts[0].(map[string]any)
-		if !ok {
-			t.Fatalf("alert entry is %T, want map[string]any", alerts[0])
-		}
+		alert := alerts[0]
 		if alert["reason"] != "policy violation detected" {
 			t.Errorf("Expected alert reason 'policy violation detected', got '%v'", alert["reason"])
 		}
@@ -674,23 +661,12 @@ func TestStorageSession(t *testing.T) {
 			t.Errorf("Sub-command should return same log_id: expected %s, got %s", initialLogID, resp.GetLogId())
 		}
 
-		// Verify log.json
-		sessDir := filepath.Join(tmpDir, "a1/b2/c3")
-		data, err := os.ReadFile(filepath.Join(sessDir, "log.json"))
-		if err != nil {
-			t.Fatalf("Failed to read log.json: %v", err)
+		// Verify the sidecar
+		subCmds := readEvents(t, UUIDHierarchyPath(tmpDir, sessionUUID), eventSubCommandAccept)
+		if len(subCmds) != 1 {
+			t.Fatalf("Expected 1 sub_command, got %v", subCmds)
 		}
-		var logMeta map[string]any
-		json.Unmarshal(data, &logMeta)
-
-		subCmds, ok := logMeta["sub_commands"].([]any)
-		if !ok || len(subCmds) != 1 {
-			t.Fatalf("Expected 1 sub_command, got %v", logMeta["sub_commands"])
-		}
-		subCmd, ok := subCmds[0].(map[string]any)
-		if !ok {
-			t.Fatalf("sub_command 0: expected map[string]any, got %T", subCmds[0])
-		}
+		subCmd := subCmds[0]
 		if subCmd["event_type"] != "accept" {
 			t.Errorf("Expected event_type 'accept', got '%v'", subCmd["event_type"])
 		}
@@ -744,23 +720,12 @@ func TestStorageSession(t *testing.T) {
 			t.Errorf("Expected nil response for sub-command reject, got %v", resp)
 		}
 
-		// Verify log.json
-		sessDir := filepath.Join(tmpDir, "a1/b2/c3")
-		data, err := os.ReadFile(filepath.Join(sessDir, "log.json"))
-		if err != nil {
-			t.Fatalf("Failed to read log.json: %v", err)
+		// Verify the sidecar
+		subCmds := readEvents(t, UUIDHierarchyPath(tmpDir, sessionUUID), eventSubCommandReject)
+		if len(subCmds) != 1 {
+			t.Fatalf("Expected 1 sub_command, got %v", subCmds)
 		}
-		var logMeta map[string]any
-		json.Unmarshal(data, &logMeta)
-
-		subCmds, ok := logMeta["sub_commands"].([]any)
-		if !ok || len(subCmds) != 1 {
-			t.Fatalf("Expected 1 sub_command, got %v", logMeta["sub_commands"])
-		}
-		subCmd, ok := subCmds[0].(map[string]any)
-		if !ok {
-			t.Fatalf("sub_command 0: expected map[string]any, got %T", subCmds[0])
-		}
+		subCmd := subCmds[0]
 		if subCmd["event_type"] != "reject" {
 			t.Errorf("Expected event_type 'reject', got '%v'", subCmd["event_type"])
 		}
@@ -812,18 +777,15 @@ func TestStorageSession(t *testing.T) {
 			}
 		}
 
-		// Verify log.json has 3 sub-commands
-		sessDir := filepath.Join(tmpDir, "a1/b2/c3")
-		data, err := os.ReadFile(filepath.Join(sessDir, "log.json"))
-		if err != nil {
-			t.Fatalf("Failed to read log.json: %v", err)
-		}
-		var logMeta map[string]any
-		json.Unmarshal(data, &logMeta)
-
-		subCmds, ok := logMeta["sub_commands"].([]any)
-		if !ok || len(subCmds) != 3 {
+		// Verify the sidecar has 3 sub-commands, in order
+		subCmds := readEvents(t, UUIDHierarchyPath(tmpDir, sessionUUID), eventSubCommandAccept)
+		if len(subCmds) != 3 {
 			t.Fatalf("Expected 3 sub_commands, got %d", len(subCmds))
+		}
+		for i, subCmd := range subCmds {
+			if want := fmt.Sprintf("/bin/cmd%d", i); subCmd["command"] != want {
+				t.Errorf("sub_command %d: command = %v, want %q", i, subCmd["command"], want)
+			}
 		}
 	})
 }
@@ -914,7 +876,7 @@ func TestNoLogJSONRewriteOnIoEvents(t *testing.T) {
 
 	// Pin log.json mtime to a known past value; any subsequent write would
 	// update it to "now", detectably different even at coarse FS resolution.
-	sessDir := filepath.Join(tmpDir, "a1/b2/c3")
+	sessDir := UUIDHierarchyPath(tmpDir, sessionUUID)
 	logJSONPath := filepath.Join(sessDir, "log.json")
 	pinnedTime := time.Now().Add(-1 * time.Hour).Truncate(time.Second)
 	if err := os.Chtimes(logJSONPath, pinnedTime, pinnedTime); err != nil {
@@ -1352,7 +1314,7 @@ func TestOnDemandIoFileCreation(t *testing.T) {
 		t.Fatalf("HandleClientMessage(Accept) failed: %v", err)
 	}
 
-	sessDir := filepath.Join(tmpDir, "a1/b2/c3")
+	sessDir := UUIDHierarchyPath(tmpDir, sessionUUID)
 
 	// stdout, stderr, ttyout should exist after initialization
 	for _, name := range []string{"stdout", "stderr", "ttyout"} {
@@ -1441,7 +1403,7 @@ func TestDefaultValuesForAbsentFields(t *testing.T) {
 	}
 
 	// Read log.json and verify defaults
-	sessDir := filepath.Join(tmpDir, "a1/b2/c3")
+	sessDir := UUIDHierarchyPath(tmpDir, sessionUUID)
 	logJSONPath := filepath.Join(sessDir, "log.json")
 	data, err := os.ReadFile(logJSONPath)
 	if err != nil {
@@ -1524,7 +1486,7 @@ func TestTimingFileIntegerFormat(t *testing.T) {
 	}
 
 	// Read and verify timing file
-	sessDir := filepath.Join(tmpDir, "a1/b2/c3")
+	sessDir := UUIDHierarchyPath(tmpDir, sessionUUID)
 	timingContent, err := os.ReadFile(filepath.Join(sessDir, "timing"))
 	if err != nil {
 		t.Fatalf("Failed to read timing file: %v", err)
@@ -1605,7 +1567,7 @@ func TestPasswordFilterIgnoresNonTTYStreams(t *testing.T) {
 		t.Fatalf("HandleClientMessage(StdinBuf) failed: %v", err)
 	}
 
-	sessDir := filepath.Join(tmpDir, "a1/b2/c3")
+	sessDir := UUIDHierarchyPath(tmpDir, sessionUUID)
 	stdinContent, err := os.ReadFile(filepath.Join(sessDir, "stdin"))
 	if err != nil {
 		t.Fatalf("Failed to read stdin file: %v", err)
@@ -1656,7 +1618,7 @@ func TestPasswordFilterMasksTTYStreams(t *testing.T) {
 		t.Fatalf("HandleClientMessage(TtyinBuf) failed: %v", err)
 	}
 
-	ttyinContent, err := os.ReadFile(filepath.Join(tmpDir, "a1/b2/c3", "ttyin"))
+	ttyinContent, err := os.ReadFile(filepath.Join(UUIDHierarchyPath(tmpDir, sessionUUID), "ttyin"))
 	if err != nil {
 		t.Fatalf("Failed to read ttyin file: %v", err)
 	}
@@ -1967,27 +1929,23 @@ func TestRestartResumeSeek(t *testing.T) {
 		}
 	})
 
-	t.Run("MisalignedResumePointFallsBackToAppend", func(t *testing.T) {
+	t.Run("MisalignedResumePointIsRefused", func(t *testing.T) {
 		cfg := newCfg(t.TempDir())
 		logID, sessDir := seed(t, cfg)
+		before := snapshotDir(t, sessDir)
 
-		// Resume at 1.5s — between record boundaries; cannot align, so the
-		// session must fall back to append (never fail) rather than seek.
+		// 1.5s is between record boundaries: neither a place to seek to nor a
+		// reason to append the overlap a second time.
 		s2, err := NewRestartSession(&pb.RestartMessage{LogId: logID, ResumePoint: &pb.TimeSpec{TvSec: 1, TvNsec: 500000000}}, cfg)
-		if err != nil {
-			t.Fatalf("NewRestartSession (misaligned should still succeed): %v", err)
+		if err == nil {
+			_ = s2.Close()
+			t.Fatal("NewRestartSession accepted a resume_point between records")
 		}
-		writeTtyout(t, s2, "CCCCC")
-		if err := s2.Close(); err != nil {
-			t.Fatalf("close restart: %v", err)
+		if !errors.Is(err, errResumePointMisaligned) {
+			t.Errorf("err = %v, want errResumePointMisaligned", err)
 		}
-
-		got, err := os.ReadFile(filepath.Join(sessDir, "ttyout"))
-		if err != nil {
-			t.Fatalf("read ttyout: %v", err)
-		}
-		if string(got) != "AAAAABBBBBCCCCC" {
-			t.Errorf("ttyout = %q, want %q (misaligned resume must append, preserving prior data)", got, "AAAAABBBBBCCCCC")
+		if after := snapshotDir(t, sessDir); !maps.Equal(before, after) {
+			t.Errorf("refused restart changed the session:\nbefore: %q\nafter:  %q", before, after)
 		}
 	})
 
@@ -2084,13 +2042,10 @@ func TestRestartResumeSeek(t *testing.T) {
 					_ = s2.Close()
 					t.Fatal("NewRestartSession accepted a corrupt timing file, want a refusal")
 				}
-				// Not just "an error": a misaligned resume_point is a DIFFERENT
-				// outcome that legitimately succeeds in append mode, and this
-				// assertion would pass if corruption were ever reclassified
-				// into it.
+				// Not just "an error": corruption has to be reported as such,
+				// not as a resume_point the client got wrong.
 				if errors.Is(err, errResumePointMisaligned) {
-					t.Fatalf("corrupt timing was classified as a misaligned resume_point, "+
-						"which falls back to append instead of refusing: %v", err)
+					t.Fatalf("corrupt timing was classified as a misaligned resume_point: %v", err)
 				}
 
 				for name, want := range before {
@@ -2407,12 +2362,10 @@ func TestComputeResumeOffsetsRejectsBadByteCounts(t *testing.T) {
 			if err == nil {
 				t.Fatal("expected an error for a timing file with an unusable byte count, got nil")
 			}
-			// Which error matters: errResumePointMisaligned is the one class
-			// the restart path continues past in append mode, so an unusable
-			// byte count must not be reported as that.
+			// Which error matters: an unusable byte count is corruption, not
+			// a resume_point the client got wrong.
 			if errors.Is(err, errResumePointMisaligned) {
-				t.Fatalf("unusable byte count reported as a misaligned resume_point, "+
-					"which falls back to append instead of refusing: %v", err)
+				t.Fatalf("unusable byte count reported as a misaligned resume_point: %v", err)
 			}
 		})
 	}

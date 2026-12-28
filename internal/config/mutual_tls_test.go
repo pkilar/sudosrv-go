@@ -112,9 +112,10 @@ func TestMutualTLSValidation(t *testing.T) {
 		if err != nil {
 			t.Fatalf("LoadConfig: %v", err)
 		}
-		if err := Validate(cfg); err == nil {
-			t.Error("tls_check_peer was accepted with no TLS listener configured; it would " +
-				"silently have no effect")
+		err = Validate(cfg)
+		if err == nil || !strings.Contains(err.Error(), "tls_check_peer requires a TLS listener") {
+			t.Errorf("Validate() = %v; tls_check_peer with no TLS listener must be refused, "+
+				"or it silently has no effect", err)
 		}
 	})
 

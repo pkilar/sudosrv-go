@@ -447,16 +447,12 @@ func TestRelaySession_CloseDoesNotWaitForFlush(t *testing.T) {
 	waitRelaySession(t, session, 2*time.Second)
 }
 
-// TestRelaySession_NoMessageLossUnderCloseRace asserts the invariant Codex's
-// adversarial review flagged: if HandleClientMessage returns nil error, the
-// message MUST end up durably cached. The previous Close/send synchronization
-// (separate `closed` chan signal + open data channel) could let a sender
-// commit to the buffer after the writer goroutine had already exited via the
-// closed-signal arm, silently losing audit data.
+// TestRelaySession_NoMessageLossUnderCloseRace asserts that if
+// HandleClientMessage returns a nil error, the message is in the cache file,
+// however Close interleaves with the senders.
 //
 // To exercise the race, we use a starting barrier so a wave of senders all
-// hit the channel right when Close runs, maximising the chance that a send
-// commits to the buffer concurrently with Close closing the channel. The
+// append right when Close runs. The
 // test asserts the invariant on every iteration of an inner loop so a single
 // run gives many race attempts; combine with `-race -count=N` for stress.
 func TestRelaySession_NoMessageLossUnderCloseRace(t *testing.T) {
@@ -505,9 +501,8 @@ func TestRelaySession_NoMessageLossUnderCloseRace(t *testing.T) {
 					}
 				}(i)
 			}
-			// Release the senders, then Close almost immediately. This
-			// maximises the chance that some sends are still committing
-			// when Close closes the channel.
+			// Release the senders, then Close almost immediately, so some
+			// are still waiting to append when it runs.
 			close(startBarrier)
 			if err := session.Close(); err != nil {
 				t.Fatalf("Close: %v", err)

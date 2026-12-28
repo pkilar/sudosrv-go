@@ -75,10 +75,18 @@ func TestParseServerRejectsEmptyAndHostless(t *testing.T) {
 // host -- an empty host resolves to the local system on dial, so a typo'd
 // bracket must not silently redirect a session transcript there.
 func TestParseServerRejectsMalformedBrackets(t *testing.T) {
-	for _, spec := range []string{"[]", "[", "]", "][", "]abc[", "[::1]extra"} {
+	// The last three hold a valid IP between two characters that are not both
+	// brackets: naive stripping would dial it ("[10.0.0.12" as 10.0.0.1).
+	for _, spec := range []string{"[", "]", "][", "]abc[", "[::1]extra", "[10.0.0.12", "[::1x", "x::1]"} {
 		if got, err := ParseServer(spec); err == nil {
 			t.Errorf("ParseServer(%q) = %+v, want an error", spec, got)
+		} else if !strings.Contains(err.Error(), "malformed brackets") {
+			t.Errorf("ParseServer(%q) error = %v, want it refused for malformed brackets", spec, err)
 		}
+	}
+	// Well-formed brackets around nothing are refused as not being an address.
+	if got, err := ParseServer("[]"); err == nil {
+		t.Errorf("ParseServer(\"[]\") = %+v, want an error", got)
 	}
 }
 

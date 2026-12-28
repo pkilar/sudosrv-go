@@ -7,11 +7,11 @@ import (
 	"uuid"
 )
 
-// The layout must stay byte-identical to what handler.go open-coded before, or
-// reject records from an upgraded daemon stop landing beside older sessions.
-func TestUUIDHierarchyPathMatchesTheFormerInlineLayout(t *testing.T) {
+// The layout is an aa/bb/cc fan-out over the first three bytes and a leaf that
+// carries the whole UUID; the fan-out alone is shared by unrelated sessions.
+func TestUUIDHierarchyPathCarriesTheWholeUUID(t *testing.T) {
 	u := uuid.MustParse("6bca0f12-3456-7890-abcd-ef0123456789")
-	want := filepath.Join("/var/log/x", "6b", "ca", "0f")
+	want := filepath.Join("/var/log/x", "6b", "ca", "0f", "6bca0f12-3456-7890-abcd-ef0123456789")
 	if got := UUIDHierarchyPath("/var/log/x", u); got != want {
 		t.Errorf("UUIDHierarchyPath = %q, want %q", got, want)
 	}
@@ -33,7 +33,7 @@ func TestUUIDHierarchySpreadsSessions(t *testing.T) {
 
 	seen := map[string]bool{}
 	for range sessions {
-		seen[UUIDHierarchyPath("/var/log/x", uuid.NewV4())] = true
+		seen[filepath.Dir(UUIDHierarchyPath("/var/log/x", uuid.NewV4()))] = true
 	}
 
 	// Random 24-bit prefixes give ~200 distinct paths; a timestamp-ordered UUID

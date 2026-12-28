@@ -77,6 +77,15 @@ make run CONFIG=/etc/sudosrv/config.yaml
 
 **Exit codes**: `0` success, `1` general failure, `2` configuration error, `3` server error
 
+A panic while serving a client drops only that connection; the server keeps running. It is logged at ERROR
+with its stack and the peer address, and counted as `connection_panics` in the periodic "Server metrics"
+line. Any non-zero count is a bug worth reporting.
+
+In local mode each rejected command is stored as a `log.json` in a new directory of its own under
+`log_directory`, synced to disk. The file takes that name only once all of it
+is written, so a failed write leaves no partial record. If it fails, the client is sent `error logging reject event`, the connection is
+closed and `message_errors` is incremented.
+
 ## Configuration
 
 Example `config.yaml`:
@@ -84,8 +93,8 @@ Example `config.yaml`:
 ```yaml
 server:
   mode: "local"                    # "local" or "relay"
-  listen_address: "0.0.0.0:30343"
-  # listen_address_tls: "0.0.0.0:30344"
+  listen_address: "127.0.0.1:30343" # plaintext, unauthenticated: keep on loopback
+  # listen_address_tls: "0.0.0.0:30344" # what a network-facing listener should be
   # tls_cert_file: "server.crt"
   # tls_key_file: "server.key"
   # tls_check_peer: false         # require + verify client certificates (mutual TLS)
@@ -139,6 +148,49 @@ local_storage:
 #   # tls_cert_file: "api.crt"
 #   # tls_key_file:  "api.key"
 ```
+
+### Listening on the network
+
+The plaintext listener (`listen_address`) has neither encryption nor authentication:
+whoever can reach it can submit session logs. The packaged configuration and the
+examples therefore bind it to loopback. To accept logs from other hosts, use the TLS
+listener with client certificate checking:
+
+```yaml
+server:
+  listen_address_tls: "0.0.0.0:30344"
+  tls_cert_file: "/etc/sudosrv/server.crt"
+  tls_key_file: "/etc/sudosrv/server.key"
+  tls_check_peer: true
+  tls_cacert_file: "/etc/sudosrv/ca.pem"
+```
+
+The packaged file carries the same lines, commented out.
+
+**Which listeners are opened.** `127.0.0.1:30343` is the default only for a file that
+sets neither `listen_address` nor `listen_address_tls`. As soon as either key appears,
+you get exactly what the file names: a file with only `listen_address_tls` has no
+plaintext listener, and an empty value counts as setting the key.
+
+With `tls_check_peer: true` a plaintext listener would let a client skip the
+certificate check. The configuration is therefore **refused** (at startup, on SIGHUP
+and by `-validate`/`-dry-run`) when that listener is not on loopback, meaning
+anything other than a `127.0.0.0/8` address, `::1` or `localhost`. On loopback it is
+allowed and reported with a warning, since any local user can use it.
+
+**Upgrade note: `listen_address_tls` alone.** Such a configuration used to open the
+loopback plaintext listener as well. It no longer does. If something on this host
+relies on that port, for example a local `logsh` or `sudo` sending without `(tls)`,
+add `listen_address: "127.0.0.1:30343"` explicitly. A SIGHUP applies the same rule
+and closes the port; connections already open on it are not interrupted.
+
+**Upgrading a package.** Earlier packages shipped `listen_address: "0.0.0.0:30343"`.
+The deb, rpm and Arch packages replace a configuration file that was never edited, so
+such an install listens on loopback only after the upgrade and remote sudo clients can
+no longer connect. By default sudo refuses to run a command when it cannot reach its
+log server, so change the configuration **before** upgrading: move the clients to TLS,
+or edit `/etc/sudosrv/config.yaml` (a comment recording the decision is enough) so
+that the package keeps your file. A file you have edited is never replaced.
 
 ### Configuration is parsed strictly
 
@@ -235,6 +287,31 @@ upstream's `ServerHello`, so a client there can observe an upstream outage as a
 delayed or absent greeting. Here it cannot — again matching C's `store_first`
 timing, which sends the greeting up front for the same reason.
 
+The journal is what the server's acknowledgements rest on:
+
+- Each message is written to the journal before the server goes on, and a
+  commit point is sent only after the journal and its directory entry have been
+  fsynced. A stalled cache disk therefore stalls the client.
+- A journal that cannot be opened or written refuses the command, or ends the
+  session: nothing further is accepted for it, and nothing is acknowledged that
+  is not on disk. Messages sent after the `ExitMessage` are refused.
+- A journal has one owner at a time. A lock on the file keeps out a second
+  daemon sharing the cache directory.
+
+A `RestartMessage` resumes a session from its journal, and is refused when the
+journal
+
+- still has an owner: the old connection, which the server keeps until it
+  notices it is gone, a flush in progress, or another daemon;
+- does not exist (it was delivered or parked, or the `log_id` is unknown);
+- already holds the `ExitMessage`, or cannot be parsed;
+- is asked to resume at a `resume_point` that is missing, malformed, or beyond
+  the elapsed time it holds.
+
+A panic while a journal is being forwarded does not stop the server. It is
+logged at `ERROR` with its stack, that journal stays in the cache directory, and
+orphan recovery retries it at the next start.
+
 ### A note on `require_upstream`
 
 Because relay mode is store-and-forward, an upstream outage does not stop people
@@ -242,13 +319,24 @@ using sudo — but it does mean a privileged command can run before any log serv
 has seen it, which is fail-open with respect to auditing. This is the default.
 
 `require_upstream: true` inverts that. The upstream must be reachable when the
-session is accepted, or the command is refused and the user is told why. Use it
+session is accepted, or the command is refused, the user is told why and the
+connection is closed; the event log gets an alert for it, not an accept. Use it
 where policy requires an auditable path to exist before privileged execution, and
 accept the consequence: while the upstream is down, sudo is down.
 
 This mirrors the choice `sudo_logsrvd` makes with `store_first` — its default
 relay streams upstream and refuses the command when the relay list is exhausted;
 its `store_first` mode behaves like this server's default.
+
+### Commands the server does not record
+
+Every command the server answers with an error, whatever the cause (the
+upstream check above, a full or unwritable disk, a message it will not accept),
+leaves one `alert` record in the event log, with the command's fields and a
+reason starting `session refused by log server: `. Watch for it: the command
+may still have run. sudo sends the accept of a command without I/O logging and
+does not wait for the answer, and by default it ignores log errors. The record
+follows `alert_priority`, so `none` there drops it.
 
 ### A note on relay TLS verification
 
@@ -276,6 +364,65 @@ For `iolog_dir` and `iolog_file`:
 | Host/Command | `%{hostname}`, `%{command}`, `%{command_path}` |
 | Time | `%{year}`, `%{month}`, `%{day}`, `%{hour}`, `%{minute}`, `%{second}`, `%{epoch}` |
 | Generated | `%{seq}`, `%{rand}`, `%{LIVEDIR}`, `%%` |
+
+### Default Session Layout
+
+When `iolog_dir` or `iolog_file` is unset, each session is stored in
+`<log_directory>/aa/bb/cc/<session-uuid>/`, where `aa`, `bb` and `cc` are the
+first three bytes of the UUID. That directory is always newly created: the
+server refuses a session whose directory already exists rather than writing
+into it. Reject records use the same layout, including the rule below for
+directories left by earlier releases. `sudoreplay -d <log_directory> -l`
+lists the sessions, and each is replayed by the `TSID` it prints.
+
+Earlier releases stored these sessions in `<log_directory>/aa/bb/cc/` itself.
+Those directories stay where they are and remain readable and restartable. A new
+session is never placed inside one; if its three-byte prefix is already taken it
+goes to `<log_directory>/aa/bb/<session-uuid>/`. Scripts that expire or collect
+sessions by directory depth need to allow for both depths.
+
+### Alerts, Sub-commands and Restarts
+
+In local mode the alerts, sub-command accepts and rejects, and restarts of a
+session are kept in `events.jsonl` in its directory, not in `log.json`: sudo's
+parser accepts no list of objects there, so one such entry would stop
+`sudoreplay` from listing or replaying the session. The file is created on the
+first event, only ever appended to, and holds one JSON object per line. Every
+object has a `type` (`alert`, `sub_command_accept`, `sub_command_reject` or
+`restart`) and `received_at`, the server's clock in UTC; the other fields
+describe the event. An event that cannot be written fails the message, and a
+restart that cannot be recorded is refused.
+
+Anything that read the `alerts`, `sub_commands` or `restarts` keys of
+`log.json` has to read `events.jsonl` instead. Sessions recorded by earlier
+releases keep those keys as they are, including after a restart, and
+`sudoreplay` still cannot read them.
+
+### One Writer per Session, and Restarts
+
+A session directory has exactly one writer at a time. The server holds an
+exclusive lock on the session's `timing` file while it records, so a second
+daemon, or `sudo_logsrvd` working on the same tree, is kept out as well.
+
+This applies to new sessions too. If `iolog_dir`/`iolog_file` contain nothing
+unique (`%{seq}`, `%{rand}`, `XXXXXX`), a command whose path resolves to the
+directory of a command that is still running is refused, and sudo then does not
+run it unless `ignore_iolog_errors` is set. Once the first session has ended its
+directory is re-used as before.
+
+A `RestartMessage` resumes only an interrupted session. It is refused when the
+session
+
+- still has a writer (after a network failure, until the server notices that
+  the old connection is gone through TCP keepalive or `idle_timeout`);
+- is complete: its `log.json` has an `exit_value`, or its `timing` file is
+  read-only;
+- is asked to resume at a `resume_point` that is missing, malformed, or not
+  exactly on a record boundary of the stored `timing` file.
+
+A refused restart changes nothing on disk. The `log_id` is not a secret, and
+anyone who holds it can still resume a session while it is interrupted, so
+restrict access to the event log and the management API accordingly.
 
 ## Management API
 

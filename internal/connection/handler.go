@@ -11,7 +11,6 @@ import (
 	"log/slog"
 	"net"
 	"os"
-	"path/filepath"
 	"sudosrv/internal/config"
 	"sudosrv/internal/eventlog"
 	"sudosrv/internal/metrics"
@@ -43,10 +42,23 @@ type Handler struct {
 	registry   *sessions.Registry // optional; nil when the management API is disabled
 	startedAt  time.Time          // server-side connection start time
 	isTLS      bool
+	// finished is set once a reject or alert that opened no session has been
+	// stored: C's FINISHED state, in which every further message is refused.
+	finished bool
+	// finishedLinger is how long a finished connection is still read, so that
+	// such a message gets its error. Replaced in tests.
+	finishedLinger time.Duration
 	// Rate limiting: token bucket refilled at rateRefillPerSec up to rateBurst.
 	rateTokens     float64
 	rateLastRefill time.Time
 	rateLimitMutex sync.Mutex
+	// newRecordID names the directory of a record that belongs to no session.
+	// Replaced in tests to force collisions.
+	newRecordID func() uuid.UUID
+	// createRecordDir and syncRecord are the file system steps of storing such
+	// a record. Replaced in tests to inject faults.
+	createRecordDir func(logDirectory string, id uuid.UUID, perm os.FileMode) (string, error)
+	syncRecord      func(*os.File) error
 	// sessionFactories allows for injecting mock session creators during tests.
 	sessionFactories struct {
 		newLocalStorageSession func(sessionUUID uuid.UUID, acceptMsg *pb.AcceptMessage, cfg *config.LocalStorageConfig) (SessionHandler, error)
@@ -107,6 +119,12 @@ const (
 	rateBurst        = 50000.0
 )
 
+// finishedLinger bounds how long a connection stays open after the reject or
+// alert that completed it. C closes at once, having first refused anything that
+// arrived with that message; reading briefly lets a message already on its way
+// be answered the same way. sudo itself closes as soon as it has sent.
+const finishedLinger = time.Second
+
 // SessionHandler defines the interface for handling session data (either locally or by relay).
 type SessionHandler interface {
 	HandleClientMessage(*pb.ClientMessage) (*pb.ServerMessage, error)
@@ -132,23 +150,29 @@ func NewHandler(conn net.Conn, cfg *config.Config) *Handler {
 func NewHandlerWithContext(ctx context.Context, conn net.Conn, cfg *config.Config, registry *sessions.Registry) *Handler {
 	_, isTLS := conn.(*tls.Conn)
 	h := &Handler{
-		ctx:            ctx,
-		conn:           conn,
-		config:         cfg,
-		processor:      protocol.NewProcessorWithCloser(conn, conn, conn),
-		registry:       registry,
-		startedAt:      time.Now(),
-		isTLS:          isTLS,
-		rateTokens:     rateBurst,
-		rateLastRefill: time.Now(),
+		ctx:             ctx,
+		conn:            conn,
+		config:          cfg,
+		processor:       protocol.NewProcessorWithCloser(conn, conn, conn),
+		registry:        registry,
+		startedAt:       time.Now(),
+		isTLS:           isTLS,
+		rateTokens:      rateBurst,
+		rateLastRefill:  time.Now(),
+		newRecordID:     uuid.NewV4,
+		createRecordDir: storage.CreateUUIDRecordDir,
+		syncRecord:      (*os.File).Sync,
+		finishedLinger:  finishedLinger,
 	}
 
 	// Initialize factories to point to the real session creation functions.
+	// Each passes its result through asSessionHandler: a constructor's nil
+	// pointer must never reach a SessionHandler.
 	h.sessionFactories.newLocalStorageSession = func(sessionUUID uuid.UUID, acceptMsg *pb.AcceptMessage, localCfg *config.LocalStorageConfig) (SessionHandler, error) {
-		return storage.NewSession(sessionUUID, acceptMsg, localCfg)
+		return asSessionHandler(storage.NewSession(sessionUUID, acceptMsg, localCfg))
 	}
 	h.sessionFactories.newLocalEventSession = func(sessionUUID uuid.UUID, acceptMsg *pb.AcceptMessage, localCfg *config.LocalStorageConfig) (SessionHandler, error) {
-		return storage.NewEventSession(sessionUUID, acceptMsg, localCfg)
+		return asSessionHandler(storage.NewEventSession(sessionUUID, acceptMsg, localCfg))
 	}
 	h.sessionFactories.newRelaySession = func(sessionUUID uuid.UUID, acceptMsg *pb.AcceptMessage, relayCfg *config.RelayConfig) (SessionHandler, error) {
 		// onDone is invoked from the relay's background runner goroutine
@@ -165,10 +189,10 @@ func NewHandlerWithContext(ctx context.Context, conn net.Conn, cfg *config.Confi
 			h.registry.Deregister(sid)
 			metrics.Global.DecrementActiveSessions()
 		}
-		return relay.NewSession(h.ctx, sessionUUID, acceptMsg, relayCfg, onDone)
+		return asSessionHandler(relay.NewSession(h.ctx, sessionUUID, acceptMsg, relayCfg, onDone))
 	}
 	h.sessionFactories.newLocalRestartSession = func(restartMsg *pb.RestartMessage, localCfg *config.LocalStorageConfig) (SessionHandler, error) {
-		return storage.NewRestartSession(restartMsg, localCfg)
+		return asSessionHandler(storage.NewRestartSession(restartMsg, localCfg))
 	}
 	h.sessionFactories.newRelayRestartSession = func(restartMsg *pb.RestartMessage, relayCfg *config.RelayConfig) (SessionHandler, error) {
 		// Like newRelaySession, the relay restart session self-deregisters when
@@ -181,9 +205,20 @@ func NewHandlerWithContext(ctx context.Context, conn net.Conn, cfg *config.Confi
 			}
 			metrics.Global.DecrementActiveSessions()
 		}
-		return relay.NewRestartSession(h.ctx, restartMsg, relayCfg, onDone)
+		return asSessionHandler(relay.NewRestartSession(h.ctx, restartMsg, relayCfg, onDone))
 	}
 	return h
+}
+
+// asSessionHandler converts a session constructor's result to the interface.
+// Returning the constructor's values directly would box a nil *storage.Session
+// or *relay.Session into a non-nil SessionHandler on failure, which passes every
+// `h.session != nil` check and panics on first use.
+func asSessionHandler[S SessionHandler](session S, err error) (SessionHandler, error) {
+	if err != nil {
+		return nil, err
+	}
+	return session, nil
 }
 
 // Handle runs the message processing loop for the connection.
@@ -258,8 +293,15 @@ func (h *Handler) Handle() {
 		// Conformance: docs/logsrvd-reference/ ARCH-024, ARCH-045, CONF-025 (breaking).
 		// Guarded by TestIdleReadDeadlineOptOut (this package) and
 		// TestIdleTimeoutDefaultsToDisabled (internal/config).
-		if h.config.Server.IdleTimeout > 0 {
-			if err := h.conn.SetReadDeadline(time.Now().Add(h.config.Server.IdleTimeout)); err != nil {
+		//
+		// A finished exchange has no command left to protect, so it is always
+		// bounded.
+		idle := h.config.Server.IdleTimeout
+		if h.finished {
+			idle = h.finishedLinger
+		}
+		if idle > 0 {
+			if err := h.conn.SetReadDeadline(time.Now().Add(idle)); err != nil {
 				slog.Error("Failed to set read deadline", "error", err)
 				return
 			}
@@ -300,6 +342,8 @@ func (h *Handler) Handle() {
 			errText := "Internal Server Error"
 			if _, ok := errors.AsType[*stateMachineViolation](err); ok {
 				errText = stateMachineErrorText
+			} else if errors.Is(err, errRejectNotStored) {
+				errText = errRejectNotStored.Error()
 			}
 			errMsg := &pb.ServerMessage{Type: &pb.ServerMessage_Error{Error: errText}}
 			_ = h.writeServerMessage(errMsg)
@@ -311,6 +355,12 @@ func (h *Handler) Handle() {
 		if serverMsg != nil {
 			if err := h.writeServerMessage(serverMsg); err != nil {
 				slog.Error("Failed to write server message", "error", err, "remote_addr", h.conn.RemoteAddr())
+				return
+			}
+			// An error reply ends the exchange, as in C, which closes the
+			// connection once the error is written (logsrvd/logsrvd.c,
+			// server_msg_cb). Nothing sent after a refusal may be processed.
+			if _, refused := serverMsg.Type.(*pb.ServerMessage_Error); refused {
 				return
 			}
 		}
@@ -454,8 +504,34 @@ type stateMachineViolation struct{ detail string }
 
 func (e *stateMachineViolation) Error() string { return e.detail }
 
-// processMessage contains the main state machine for the protocol.
+// processMessage runs one client message through the state machine. An
+// AcceptMessage that comes back with an error is put on record here, the one
+// place every such path passes through.
 func (h *Handler) processMessage(clientMsg *pb.ClientMessage) (*pb.ServerMessage, error) {
+	inSession := h.session != nil
+	resp, err := h.dispatchMessage(clientMsg)
+	if accept, ok := clientMsg.Type.(*pb.ClientMessage_AcceptMsg); ok {
+		switch {
+		case err != nil:
+			h.recordRefusal(accept.AcceptMsg, inSession, err.Error())
+		case resp.GetError() != "":
+			h.recordRefusal(accept.AcceptMsg, inSession, resp.GetError())
+		}
+	}
+	return resp, err
+}
+
+// dispatchMessage contains the main state machine for the protocol.
+func (h *Handler) dispatchMessage(clientMsg *pb.ClientMessage) (*pb.ServerMessage, error) {
+	// Nothing follows a reject or alert that opened no session, as in C
+	// (logsrvd/logsrvd.c, FINISHED). Without this one connection could store
+	// records without end. The state is checked before the message, as C does.
+	if h.finished {
+		return nil, &stateMachineViolation{
+			detail: fmt.Sprintf("%T received after the exchange finished", clientMsg.Type),
+		}
+	}
+
 	// Field bounds first, before the active-session branch below can hand a
 	// message straight to the store or the relay cache. Accept, Reject and
 	// Alert all arrive DURING a session as well as before one: C says so in
@@ -516,11 +592,14 @@ func (h *Handler) processMessage(clientMsg *pb.ClientMessage) (*pb.ServerMessage
 		}
 		h.emitEvent(eventlog.Alert, infoStrings(protocol.InfoMsgsToMap(event.AlertMsg.GetInfoMsgs())),
 			event.AlertMsg.GetReason())
+		h.finished = true
 		return nil, nil // No response needed for alerts
 
 	case *pb.ClientMessage_RejectMsg:
 		slog.Info("Received RejectMessage", "reason", event.RejectMsg.Reason, "remote_addr", h.conn.RemoteAddr())
-		return h.handleReject(event.RejectMsg)
+		resp, err := h.handleReject(event.RejectMsg)
+		h.finished = err == nil
+		return resp, err
 
 	case *pb.ClientMessage_RestartMsg:
 		slog.Info("Received RestartMessage", "log_id", event.RestartMsg.GetLogId(), "remote_addr", h.conn.RemoteAddr())
@@ -806,11 +885,8 @@ func (h *Handler) setOrUpdateInfoMessage(acceptMsg *pb.AcceptMessage, key, value
 // handleReject logs a rejected command event. In local mode, it persists a
 // log.json event record to disk. In relay mode, it only logs via slog.
 //
-// Errors during directory creation, JSON marshaling, or file writing are
-// logged and counted as message errors, but return (nil, nil) to avoid
-// tearing down the connection. Reject logging is best-effort — the client
-// has already been denied, so a server-side persistence failure should not
-// escalate into a protocol error.
+// A record that cannot be stored is an error: it is counted, the client is told
+// "error logging reject event" and the connection ends, as with sudo_logsrvd.
 func (h *Handler) handleReject(rejectMsg *pb.RejectMessage) (*pb.ServerMessage, error) {
 	// Emitted before the mode check: a refused command is an audit event in
 	// every mode, and only local mode writes the metadata-only log.json below.
@@ -818,20 +894,6 @@ func (h *Handler) handleReject(rejectMsg *pb.RejectMessage) (*pb.ServerMessage, 
 
 	if h.config.Server.Mode != "local" {
 		slog.Info("Reject event in non-local mode, logging only", "reason", rejectMsg.GetReason())
-		return nil, nil
-	}
-
-	// A reject record uses the same UUID hierarchy a session would, so the two
-	// land side by side. It deliberately does NOT go through
-	// storage.buildSessionPath: an iolog_dir template can reference %{command}
-	// and %{runuser}, and a rejected command has no run identity to expand them
-	// from. Sharing the layout while not sharing the templating is the point.
-	rejectUUID := uuid.NewV4()
-	rejectDir := storage.UUIDHierarchyPath(h.config.LocalStorage.LogDirectory, rejectUUID)
-
-	if err := os.MkdirAll(rejectDir, os.FileMode(h.config.LocalStorage.EffectiveDirMode())); err != nil {
-		slog.Error("Failed to create reject event directory", "error", err, "path", rejectDir)
-		metrics.Global.IncrementMessageErrors()
 		return nil, nil
 	}
 
@@ -856,16 +918,15 @@ func (h *Handler) handleReject(rejectMsg *pb.RejectMessage) (*pb.ServerMessage, 
 
 	data, err := json.MarshalIndent(eventRecord, "", "  ")
 	if err != nil {
-		slog.Error("Failed to marshal reject event", "error", err)
-		metrics.Global.IncrementMessageErrors()
-		return nil, nil
+		return nil, fmt.Errorf("%w: %w", errRejectNotStored, err)
 	}
-
-	logJSONPath := filepath.Join(rejectDir, "log.json")
-	if err := os.WriteFile(logJSONPath, data, os.FileMode(h.config.LocalStorage.EffectiveFileMode())); err != nil {
-		slog.Error("Failed to write reject event log", "error", err, "path", logJSONPath)
-		metrics.Global.IncrementMessageErrors()
-		return nil, nil
+	// A reject record shares the UUID hierarchy with sessions but deliberately
+	// not storage's iolog_dir templating: a template can reference %{command}
+	// and %{runuser}, and a rejected command has no run identity to expand them
+	// from.
+	logJSONPath, err := h.storeRejectRecord(data)
+	if err != nil {
+		return nil, fmt.Errorf("%w: %w", errRejectNotStored, err)
 	}
 
 	slog.Info("Wrote reject event log", "path", logJSONPath, "reason", rejectMsg.GetReason())
@@ -987,6 +1048,16 @@ func validateEvlogInfo(msgType string, infoMsgs []*pb.InfoMessage) error {
 	return nil
 }
 
+// refuseUnauditable is the answer to a command that require_upstream forbids.
+// Handle closes the connection after sending it.
+func (h *Handler) refuseUnauditable() *pb.ServerMessage {
+	slog.Warn("Refusing command: no auditable path to the upstream log server",
+		"remote_addr", h.conn.RemoteAddr())
+	return &pb.ServerMessage{Type: &pb.ServerMessage_Error{
+		Error: "unable to reach upstream log server; command refused (require_upstream is set)",
+	}}
+}
+
 // handleAccept sets up a session for an accepted command.
 func (h *Handler) handleAccept(acceptMsg *pb.AcceptMessage) (*pb.ServerMessage, error) {
 	// Apply the three-tier runcwd fallback logic before processing
@@ -1010,11 +1081,15 @@ func (h *Handler) handleAccept(acceptMsg *pb.AcceptMessage) (*pb.ServerMessage, 
 	// Retained so the ExitMessage, which carries no identifying fields of its
 	// own, can be logged against the command it belongs to.
 	h.acceptInfo = infoMap
-	var err error
 
 	if !acceptMsg.ExpectIobufs {
 		resp, evErr := h.handleEventOnlyAccept(sessionUUID, acceptMsg)
-		if evErr == nil {
+		// A refused session was not stored, so it is not logged as accepted;
+		// processMessage records it as an alert instead. The refusal does not
+		// mean the command will not run: sudo sends an event-only accept
+		// without waiting for an answer and by default ignores log errors
+		// (def_ignore_logfile_errors).
+		if evErr == nil && resp.GetError() == "" {
 			h.emitEvent(eventlog.Accept, infoMap, "")
 		}
 		return resp, evErr
@@ -1023,10 +1098,11 @@ func (h *Handler) handleAccept(acceptMsg *pb.AcceptMessage) (*pb.ServerMessage, 
 	// Initialize the correct session handler based on server mode
 	switch h.config.Server.Mode {
 	case "local":
-		h.session, err = h.sessionFactories.newLocalStorageSession(sessionUUID, acceptMsg, &h.config.LocalStorage)
+		session, err := h.sessionFactories.newLocalStorageSession(sessionUUID, acceptMsg, &h.config.LocalStorage)
 		if err != nil {
 			return nil, fmt.Errorf("failed to create local storage session: %w", err)
 		}
+		h.session = session
 		h.refreshLogIDFromSession()
 		h.registerSession(sessionUUID, "local", acceptMsg)
 		metrics.Global.IncrementSessions()
@@ -1035,21 +1111,18 @@ func (h *Handler) handleAccept(acceptMsg *pb.AcceptMessage) (*pb.ServerMessage, 
 			"total_sessions", metrics.Global.GetTotalSessions(), "local_sessions", metrics.Global.GetLocalSessions())
 
 	case "relay":
-		h.session, err = h.sessionFactories.newRelaySession(sessionUUID, acceptMsg, &h.config.Relay)
+		session, err := h.sessionFactories.newRelaySession(sessionUUID, acceptMsg, &h.config.Relay)
 		if err != nil {
 			// A fail-closed refusal is a policy outcome, not a server fault, so
 			// tell the client specifically why its command is being denied
 			// instead of collapsing it into "Internal Server Error". sudo relays
 			// this text to the user. Conformance: RELAY-010.
 			if errors.Is(err, relay.ErrUpstreamUnreachable) {
-				slog.Warn("Refusing command: no auditable path to the upstream log server",
-					"remote_addr", h.conn.RemoteAddr())
-				return &pb.ServerMessage{Type: &pb.ServerMessage_Error{
-					Error: "unable to reach upstream log server; command refused (require_upstream is set)",
-				}}, nil
+				return h.refuseUnauditable(), nil
 			}
 			return nil, fmt.Errorf("failed to create relay session: %w", err)
 		}
+		h.session = session
 		h.refreshLogIDFromSession()
 		h.registerSession(sessionUUID, "relay", acceptMsg)
 		metrics.Global.IncrementSessions()
@@ -1061,27 +1134,30 @@ func (h *Handler) handleAccept(acceptMsg *pb.AcceptMessage) (*pb.ServerMessage, 
 		return nil, fmt.Errorf("unknown server mode: %s", h.config.Server.Mode)
 	}
 
-	// Emitted here rather than at the top of handleAccept so TSID carries the
-	// session's real log ID, which is what ties an audit line to its transcript.
-	h.emitEvent(eventlog.Accept, infoMap, "")
-
 	// The first message to the session handler is the AcceptMessage itself
 	// to allow it to initialize and send back the initial log_id. The log_id
 	// is also captured at registerSession time via the logIDProvider getter,
 	// so we don't need to update the registry on the response.
-	return h.session.HandleClientMessage(&pb.ClientMessage{Type: &pb.ClientMessage_AcceptMsg{AcceptMsg: acceptMsg}})
+	resp, err := h.session.HandleClientMessage(&pb.ClientMessage{Type: &pb.ClientMessage_AcceptMsg{AcceptMsg: acceptMsg}})
+	// A local session creates its files on this call, so only now is it known
+	// to be stored. The event is emitted after the session exists so that TSID
+	// carries its log ID, which ties an audit line to its transcript.
+	if err == nil && resp.GetError() == "" {
+		h.emitEvent(eventlog.Accept, infoMap, "")
+	}
+	return resp, err
 }
 
 func (h *Handler) handleEventOnlyAccept(sessionUUID uuid.UUID, acceptMsg *pb.AcceptMessage) (*pb.ServerMessage, error) {
 	slog.Info("Handling event-only log (no I/O buffers expected)", "remote_addr", h.conn.RemoteAddr())
 
-	var err error
 	switch h.config.Server.Mode {
 	case "local":
-		h.session, err = h.sessionFactories.newLocalEventSession(sessionUUID, acceptMsg, &h.config.LocalStorage)
+		session, err := h.sessionFactories.newLocalEventSession(sessionUUID, acceptMsg, &h.config.LocalStorage)
 		if err != nil {
 			return nil, fmt.Errorf("failed to create local event-only session: %w", err)
 		}
+		h.session = session
 		h.refreshLogIDFromSession()
 		h.registerSession(sessionUUID, "local", acceptMsg)
 		metrics.Global.IncrementSessions()
@@ -1089,21 +1165,18 @@ func (h *Handler) handleEventOnlyAccept(sessionUUID uuid.UUID, acceptMsg *pb.Acc
 		slog.Info("Started local event-only session", "log_id", h.logID,
 			"total_sessions", metrics.Global.GetTotalSessions(), "local_sessions", metrics.Global.GetLocalSessions())
 	case "relay":
-		h.session, err = h.sessionFactories.newRelaySession(sessionUUID, acceptMsg, &h.config.Relay)
+		session, err := h.sessionFactories.newRelaySession(sessionUUID, acceptMsg, &h.config.Relay)
 		if err != nil {
 			// Same fail-closed refusal as the I/O path in handleAccept: an
 			// event-only session is still a privileged command, so tell the
 			// client why it is being denied rather than reporting a server
 			// fault. Conformance: RELAY-010.
 			if errors.Is(err, relay.ErrUpstreamUnreachable) {
-				slog.Warn("Refusing command: no auditable path to the upstream log server",
-					"remote_addr", h.conn.RemoteAddr())
-				return &pb.ServerMessage{Type: &pb.ServerMessage_Error{
-					Error: "unable to reach upstream log server; command refused (require_upstream is set)",
-				}}, nil
+				return h.refuseUnauditable(), nil
 			}
 			return nil, fmt.Errorf("failed to create relay event-only session: %w", err)
 		}
+		h.session = session
 		h.refreshLogIDFromSession()
 		h.registerSession(sessionUUID, "relay", acceptMsg)
 		metrics.Global.IncrementSessions()

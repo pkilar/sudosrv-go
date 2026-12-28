@@ -334,9 +334,10 @@ func TestInterimCommitPointDoesNotRetireTheCache(t *testing.T) {
 				_ = proc.WriteServerMessage(&pb.ServerMessage{
 					Type: &pb.ServerMessage_LogId{LogId: "id"}})
 			case *pb.ClientMessage_TtyoutBuf:
-				// Covers nothing: the elapsed clock so far is zero.
+				// One nanosecond short of the 2s the journal carries: the
+				// closest a commit point can get without covering the session.
 				_ = proc.WriteServerMessage(&pb.ServerMessage{
-					Type: &pb.ServerMessage_CommitPoint{CommitPoint: &pb.TimeSpec{}}})
+					Type: &pb.ServerMessage_CommitPoint{CommitPoint: &pb.TimeSpec{TvSec: 1, TvNsec: 999999999}}})
 			}
 			// The final commit point never comes.
 		}

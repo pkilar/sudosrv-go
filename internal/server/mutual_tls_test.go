@@ -14,6 +14,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"strings"
 	"sudosrv/internal/config"
 	"testing"
 	"time"
@@ -151,6 +152,34 @@ func dialTLS(t *testing.T, addr, serverCertPath string, certs []tls.Certificate)
 	return readErr
 }
 
+// dialTLSForcingCert handshakes presenting cert even when the server's list of
+// acceptable CAs does not name its issuer. crypto/tls would otherwise send no
+// certificate at all, and a hostile client is under no such restraint.
+func dialTLSForcingCert(t *testing.T, addr, serverCertPath string, cert tls.Certificate) error {
+	t.Helper()
+	conn, err := dialTLSConn(t, addr, &tls.Config{
+		RootCAs:    serverRoots(t, serverCertPath),
+		ServerName: "localhost",
+		GetClientCertificate: func(*tls.CertificateRequestInfo) (*tls.Certificate, error) {
+			return &cert, nil
+		},
+	})
+	if err != nil {
+		return err
+	}
+	defer conn.Close()
+	// As in dialTLS, the refusal arrives on the first read under TLS 1.3.
+	if err := conn.SetReadDeadline(time.Now().Add(2 * time.Second)); err != nil {
+		return err
+	}
+	var buf [1]byte
+	_, readErr := conn.Read(buf[:])
+	if ne, ok := errors.AsType[net.Error](readErr); ok && ne.Timeout() {
+		return nil
+	}
+	return readErr
+}
+
 // TestClientCertificateIsRequiredWhenCheckPeerIsSet is the core of mutual TLS:
 // with tls_check_peer on, a client that presents no certificate must be rejected
 // during the handshake, not merely recorded as unverified.
@@ -171,16 +200,24 @@ func TestClientCertificateIsRequiredWhenCheckPeerIsSet(t *testing.T) {
 	defer shutdown(srv)
 
 	t.Run("NoClientCertIsRejected", func(t *testing.T) {
-		if err := dialTLS(t, addr, certPath, nil); err == nil {
-			t.Error("a client presenting no certificate completed the handshake; " +
+		err := dialTLS(t, addr, certPath, nil)
+		if err == nil {
+			t.Fatal("a client presenting no certificate completed the handshake; " +
 				"tls_check_peer must reject it, or authentication is optional in practice")
+		}
+		if !strings.Contains(err.Error(), "certificate required") {
+			t.Errorf("refused for another reason: %v", err)
 		}
 	})
 
 	t.Run("CertFromAnotherCAIsRejected", func(t *testing.T) {
 		other := newCA(t, t.TempDir())
-		if err := dialTLS(t, addr, certPath, []tls.Certificate{other.issueClient(t, dir, "impostor")}); err == nil {
-			t.Error("a client certificate signed by an unconfigured CA was accepted")
+		err := dialTLSForcingCert(t, addr, certPath, other.issueClient(t, dir, "impostor"))
+		if err == nil {
+			t.Fatal("a client certificate signed by an unconfigured CA was accepted")
+		}
+		if !strings.Contains(err.Error(), "unknown certificate authority") {
+			t.Errorf("refused for another reason: %v", err)
 		}
 	})
 

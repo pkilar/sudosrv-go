@@ -28,6 +28,9 @@ type Metrics struct {
 	messagesProcessed atomic.Int64
 	messageErrors     atomic.Int64
 
+	connectionPanics atomic.Int64
+	backgroundPanics atomic.Int64
+
 	serverStartUnixNano atomic.Int64
 }
 
@@ -81,6 +84,19 @@ func (m *Metrics) IncrementMessageErrors() {
 	m.messageErrors.Add(1)
 }
 
+// IncrementConnectionPanics counts a connection dropped by a recovered panic.
+// Any non-zero value is a server bug worth reporting.
+func (m *Metrics) IncrementConnectionPanics() {
+	m.connectionPanics.Add(1)
+}
+
+// IncrementBackgroundPanics counts a background task, one that serves no
+// connection, stopped by a recovered panic. Any non-zero value is a server bug
+// worth reporting.
+func (m *Metrics) IncrementBackgroundPanics() {
+	m.backgroundPanics.Add(1)
+}
+
 // Getters for safe reading
 func (m *Metrics) GetTotalConnections() int64 {
 	return m.totalConnections.Load()
@@ -118,6 +134,14 @@ func (m *Metrics) GetMessageErrors() int64 {
 	return m.messageErrors.Load()
 }
 
+func (m *Metrics) GetConnectionPanics() int64 {
+	return m.connectionPanics.Load()
+}
+
+func (m *Metrics) GetBackgroundPanics() int64 {
+	return m.backgroundPanics.Load()
+}
+
 func (m *Metrics) GetUptime() time.Duration {
 	return time.Since(time.Unix(0, m.serverStartUnixNano.Load()))
 }
@@ -133,5 +157,7 @@ func (m *Metrics) Reset() {
 	m.relaySessions.Store(0)
 	m.messagesProcessed.Store(0)
 	m.messageErrors.Store(0)
+	m.connectionPanics.Store(0)
+	m.backgroundPanics.Store(0)
 	m.serverStartUnixNano.Store(time.Now().UnixNano())
 }

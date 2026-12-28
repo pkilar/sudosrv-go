@@ -1,6 +1,11 @@
 server:
   mode: "local"
-  listen_address: "0.0.0.0:30343"
+  # The plaintext listener has neither encryption nor authentication: keep it on
+  # loopback. A listener that faces the network should be the TLS one.
+  # 127.0.0.1:30343 is the default only when neither listen_address nor
+  # listen_address_tls is set: a file with just the TLS key has no plaintext
+  # listener. tls_check_peer is refused with a plaintext listener off loopback.
+  listen_address: "127.0.0.1:30343"
 #  listen_address_tls: "0.0.0.0:30344"
 #  tls_cert_file: "server.crt" # Required if listen_address_tls is set
 #  tls_key_file: "server.key"  # Required if listen_address_tls is set
@@ -89,7 +94,7 @@ local_storage:
 #  facility: "authpriv"     # authpriv | auth | daemon | user | local0-7
 #  accept_priority: "notice"  # "none" disables that class entirely
 #  reject_priority: "alert"
-#  alert_priority: "alert"
+#  alert_priority: "alert"  # also reports commands the server refused to record
 #  maxlen: 960              # sudo-format lines longer than this are split
 #logfile:
 #  path: "/var/log/sudo.log"

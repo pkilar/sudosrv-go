@@ -56,7 +56,9 @@ type Session struct {
 	sessionDir  string
 	// root pins sessionDir; all session file I/O is resolved relative to it.
 	// Closed by Close() after every file handle inside it. See openSessionRoot.
-	root        *os.Root
+	root *os.Root
+	// claim makes this the only writer of sessionDir until Close.
+	claim       *writerClaim
 	files       map[string]*os.File
 	gzipWriters map[string]*gzip.Writer // Gzip writers for compressed streams
 	timingFile  *os.File
@@ -68,6 +70,7 @@ type Session struct {
 	// the client's committed==elapsed equality for multi-stream sessions.
 	cumulativeDelay time.Duration
 	logMeta         map[string]any
+	events          eventSidecar    // alerts, sub-commands and restarts
 	passwordFilter  *PasswordFilter // Password filtering for security
 	lastCommitTime  time.Time       // Tracks when last commit point was sent
 	fileMux         sync.Mutex
@@ -499,18 +502,14 @@ func generateLogID(sessionUUID uuid.UUID, relativePath string) string {
 }
 
 // NewSession creates a new local storage session handler.
-func NewSession(sessionUUID uuid.UUID, acceptMsg *pb.AcceptMessage, cfg *config.LocalStorageConfig) (*Session, error) {
-	sessionDir, err := buildSessionPath(sessionUUID, cfg, acceptMsg)
-	if err != nil {
-		return nil, fmt.Errorf("failed to build session path: %w", err)
-	}
-
+func NewSession(sessionUUID uuid.UUID, acceptMsg *pb.AcceptMessage, cfg *config.LocalStorageConfig) (_ *Session, retErr error) {
 	// The directory is created before log_id is derived: an mkdtemp template
-	// makes createSessionDir return a different path than buildSessionPath
-	// produced, and log_id must name the directory that really exists. C does
-	// the same, setting evlog->iolog_path from the buffer iolog_mkpath rewrote
+	// (and the legacy-layout fallback of createUUIDSessionDir) makes the
+	// created path differ from the one buildSessionPath produced, and log_id
+	// must name the directory that really exists. C does the same, setting
+	// evlog->iolog_path from the buffer iolog_mkpath rewrote
 	// (logsrvd/iolog_writer.c:622-630).
-	sessionDir, err = createSessionDir(sessionDir, os.FileMode(cfg.EffectiveDirMode()))
+	sessionDir, err := makeSessionDir(sessionUUID, cfg, acceptMsg)
 	if err != nil {
 		return nil, fmt.Errorf("failed to create session directory: %w", err)
 	}
@@ -524,6 +523,19 @@ func NewSession(sessionUUID uuid.UUID, acceptMsg *pb.AcceptMessage, cfg *config.
 	if err != nil {
 		return nil, err
 	}
+	// Claimed before anything is written: a templated path can name the
+	// directory of a session another connection is still recording.
+	claim, err := claimNewSession(root, os.FileMode(cfg.EffectiveFileMode()), true)
+	if err != nil {
+		_ = root.Close() // constructor failed; the claim error is what matters
+		return nil, fmt.Errorf("session directory %s: %w", sessionDir, err)
+	}
+	defer func() {
+		if retErr != nil {
+			_ = claim.release() // constructor failed; retErr is what the caller needs
+			_ = root.Close()
+		}
+	}()
 
 	session := &Session{
 		logID:       logID,
@@ -531,9 +543,11 @@ func NewSession(sessionUUID uuid.UUID, acceptMsg *pb.AcceptMessage, cfg *config.
 		config:      cfg,
 		sessionDir:  sessionDir,
 		root:        root,
+		claim:       claim,
 		files:       make(map[string]*os.File),
 		gzipWriters: make(map[string]*gzip.Writer),
 		logMeta:     make(map[string]any),
+		events:      eventSidecar{root: root, perm: os.FileMode(cfg.EffectiveFileMode())},
 	}
 
 	// Initialize password filter if enabled
@@ -557,8 +571,11 @@ type EventSession struct {
 	config     *config.LocalStorageConfig
 	sessionDir string
 	// root pins sessionDir; see Session.root and openSessionRoot.
-	root      *os.Root
+	root *os.Root
+	// claim makes this the only writer of sessionDir until Close.
+	claim     *writerClaim
 	logMeta   map[string]any
+	events    eventSidecar
 	closeOnce sync.Once
 	// Live stats exposed to the management API. Same eventual-consistency
 	// contract as Session: each counter is an independent atomic and an API
@@ -574,13 +591,9 @@ var _ sessions.MetadataProvider = (*EventSession)(nil)
 // NewEventSession creates a local metadata-only session for an accepted command
 // where ExpectIobufs is false.
 func NewEventSession(sessionUUID uuid.UUID, acceptMsg *pb.AcceptMessage, cfg *config.LocalStorageConfig) (_ *EventSession, retErr error) {
-	sessionDir, err := buildSessionPath(sessionUUID, cfg, acceptMsg)
-	if err != nil {
-		return nil, fmt.Errorf("failed to build event session path: %w", err)
-	}
 	// Create the directory before deriving log_id; see NewSession for why the
 	// order matters when iolog_file is an mkdtemp template.
-	sessionDir, err = createSessionDir(sessionDir, os.FileMode(cfg.EffectiveDirMode()))
+	sessionDir, err := makeSessionDir(sessionUUID, cfg, acceptMsg)
 	if err != nil {
 		return nil, fmt.Errorf("failed to create event session directory: %w", err)
 	}
@@ -592,19 +605,29 @@ func NewEventSession(sessionUUID uuid.UUID, acceptMsg *pb.AcceptMessage, cfg *co
 		return nil, err
 	}
 	// The caller only gets a session it can Close() on the success path, so any
-	// failure below has to release the root descriptor here.
+	// failure below has to release what was acquired here.
+	var claim *writerClaim
 	defer func() {
 		if retErr != nil {
-			_ = root.Close() // constructor failed; retErr is what the caller needs
+			if claim != nil {
+				_ = claim.release() // constructor failed; retErr is what the caller needs
+			}
+			_ = root.Close()
 		}
 	}()
+	claim, err = claimNewSession(root, os.FileMode(cfg.EffectiveFileMode()), false)
+	if err != nil {
+		return nil, fmt.Errorf("event session directory %s: %w", sessionDir, err)
+	}
 
 	event := &EventSession{
 		logID:      logID,
 		config:     cfg,
 		sessionDir: sessionDir,
 		root:       root,
+		claim:      claim,
 		logMeta:    make(map[string]any),
+		events:     eventSidecar{root: root, perm: os.FileMode(cfg.EffectiveFileMode())},
 	}
 	maps.Copy(event.logMeta, protocol.InfoMsgsToMap(acceptMsg.GetInfoMsgs()))
 	event.logMeta["event_type"] = "accept"
@@ -616,6 +639,9 @@ func NewEventSession(sessionUUID uuid.UUID, acceptMsg *pb.AcceptMessage, cfg *co
 	submitTime := time.Unix(acceptMsg.SubmitTime.TvSec, int64(acceptMsg.SubmitTime.TvNsec))
 	event.logMeta["submit_time"] = submitTime.UTC().Format(time.RFC3339Nano)
 
+	if err := removeStaleEvents(root); err != nil {
+		return nil, err
+	}
 	if err := writeSessionFileAt(root, fileUUID, []byte(sessionUUID.String()+"\n"), os.FileMode(cfg.EffectiveFileMode())); err != nil {
 		return nil, fmt.Errorf("failed to write event uuid file: %w", err)
 	}
@@ -654,53 +680,34 @@ func (s *EventSession) HandleClientMessage(msg *pb.ClientMessage) (*pb.ServerMes
 		s.finalize(event.ExitMsg)
 		return nil, nil
 	case *pb.ClientMessage_AlertMsg:
-		alert := map[string]any{"reason": event.AlertMsg.GetReason()}
-		if alertTime := event.AlertMsg.GetAlertTime(); alertTime != nil {
-			alert["alert_time"] = time.Unix(alertTime.TvSec, int64(alertTime.TvNsec)).UTC().Format(time.RFC3339Nano)
-		}
-		if info := protocol.InfoMsgsToMap(event.AlertMsg.GetInfoMsgs()); len(info) > 0 {
-			alert["info"] = info
-		}
-		alerts, _ := s.logMeta["alerts"].([]any)
-		alerts = append(alerts, alert)
-		s.logMeta["alerts"] = alerts
-		return nil, s.updateLogJSON()
+		return nil, s.events.append(eventAlert, alertRecord(event.AlertMsg))
 	case *pb.ClientMessage_AcceptMsg:
-		entry := map[string]any{"event_type": "accept"}
-		if st := event.AcceptMsg.GetSubmitTime(); st != nil {
-			entry["submit_time"] = time.Unix(st.TvSec, int64(st.TvNsec)).UTC().Format(time.RFC3339Nano)
-		}
-		mergePreservingExisting(entry, protocol.InfoMsgsToMap(event.AcceptMsg.GetInfoMsgs()))
-		subCmds, _ := s.logMeta["sub_commands"].([]any)
-		subCmds = append(subCmds, entry)
-		s.logMeta["sub_commands"] = subCmds
-		return nil, s.updateLogJSON()
+		return nil, s.events.append(eventSubCommandAccept, subCommandAcceptRecord(event.AcceptMsg))
 	case *pb.ClientMessage_RejectMsg:
-		entry := map[string]any{
-			"event_type": "reject",
-			"reason":     event.RejectMsg.GetReason(),
-		}
-		if st := event.RejectMsg.GetSubmitTime(); st != nil {
-			entry["submit_time"] = time.Unix(st.TvSec, int64(st.TvNsec)).UTC().Format(time.RFC3339Nano)
-		}
-		mergePreservingExisting(entry, protocol.InfoMsgsToMap(event.RejectMsg.GetInfoMsgs()))
-		subCmds, _ := s.logMeta["sub_commands"].([]any)
-		subCmds = append(subCmds, entry)
-		s.logMeta["sub_commands"] = subCmds
-		return nil, s.updateLogJSON()
+		return nil, s.events.append(eventSubCommandReject, subCommandRejectRecord(event.RejectMsg))
 	default:
 		return nil, fmt.Errorf("event-only session received unexpected message type %T", event)
 	}
 }
 
 func (s *EventSession) Close() error {
+	var lastErr error
 	s.closeOnce.Do(func() {
+		if err := s.events.close(); err != nil {
+			slog.Error("Failed to close event sidecar", "log_id", s.logID, "error", err)
+			lastErr = err
+		}
+		if err := s.claim.release(); err != nil {
+			slog.Error("Failed to release event session directory", "log_id", s.logID, "error", err)
+			lastErr = err
+		}
 		if err := s.root.Close(); err != nil {
 			slog.Error("Failed to close event session directory handle", "log_id", s.logID, "error", err)
+			lastErr = err
 		}
 		slog.Info("Closed local event-only session", "log_id", s.logID)
 	})
-	return nil
+	return lastErr
 }
 
 func (s *EventSession) finalize(exitMsg *pb.ExitMessage) {
@@ -833,9 +840,12 @@ func createSessionDir(path string, perm os.FileMode) (string, error) {
 	return "", fmt.Errorf("failed to create unique directory for template %s after %d attempts", path, mkdtempAttempts)
 }
 
-// UUIDHierarchyPath is the default session directory for a UUID: the aa/bb/cc
-// fan-out used when no iolog_dir template is configured, which keeps any single
-// directory from accumulating every session on the host.
+// UUIDHierarchyPath is the default session directory for a UUID, used when no
+// iolog_dir/iolog_file template is configured: an aa/bb/cc fan-out over the
+// first three bytes, which keeps any single directory from accumulating every
+// session on the host, and a leaf named after the whole UUID. The fan-out
+// levels alone are only 24 bits and are shared by unrelated sessions; the leaf
+// is what makes the directory belong to one session.
 //
 // Exported because internal/connection needs the same layout for reject records
 // and previously open-coded it. Two copies of a directory layout is the kind of
@@ -851,14 +861,80 @@ func createSessionDir(path string, perm os.FileMode) (string, error) {
 // pileup this hierarchy exists to avoid. Guarded by
 // TestUUIDHierarchySpreadsSessions.
 func UUIDHierarchyPath(logDirectory string, sessionUUID uuid.UUID) string {
-	sessID := sessionUUID.String()[:6]
-	return filepath.Join(logDirectory, sessID[:2], sessID[2:4], sessID[4:6])
+	sessID := sessionUUID.String()
+	return filepath.Join(logDirectory, sessID[:2], sessID[2:4], sessID[4:6], sessID)
+}
+
+// usesUUIDHierarchy reports whether sessions are filed by UUIDHierarchyPath
+// rather than by the iolog_dir/iolog_file templates.
+func usesUUIDHierarchy(cfg *config.LocalStorageConfig) bool {
+	return cfg.IologDir == "" || cfg.IologFile == ""
+}
+
+// makeSessionDir creates the directory of a NEW session and returns the path
+// that was actually created, which is what log_id must name.
+//
+// The two layouts differ deliberately. A templated path may name a directory
+// that already exists, and is then re-used as C does (IOLOG-049). A UUID-layout
+// leaf is this server's own name for exactly one session, so finding it already
+// there means two sessions are about to share it, and the new one is refused.
+func makeSessionDir(sessionUUID uuid.UUID, cfg *config.LocalStorageConfig, acceptMsg *pb.AcceptMessage) (string, error) {
+	path, err := buildSessionPath(sessionUUID, cfg, acceptMsg)
+	if err != nil {
+		return "", fmt.Errorf("failed to build session path: %w", err)
+	}
+	perm := os.FileMode(cfg.EffectiveDirMode())
+	if usesUUIDHierarchy(cfg) {
+		return createUUIDSessionDir(path, perm)
+	}
+	return createSessionDir(path, perm)
+}
+
+// createUUIDSessionDir exclusively creates the leaf of the UUID layout.
+//
+// The layout used to end at aa/bb/cc, so an upgraded log directory holds
+// sessions AT that level. A new session is not nested inside one of those:
+// `sudoreplay -l` does not descend into a directory that has a `log` file, and
+// expiring the old session by removing its directory would take the new one
+// with it. Such a session goes one level up, to aa/bb/<uuid>.
+func createUUIDSessionDir(path string, perm os.FileMode) (string, error) {
+	parent := filepath.Dir(path)
+	occupied, err := holdsSessionRecord(parent)
+	if err != nil {
+		return "", err
+	}
+	if occupied {
+		parent = filepath.Dir(parent)
+		path = filepath.Join(parent, filepath.Base(path))
+	}
+	if err := os.MkdirAll(parent, perm); err != nil {
+		return "", err
+	}
+	if err := os.Mkdir(path, perm); err != nil {
+		return "", fmt.Errorf("session directory must be new: %w", err)
+	}
+	return path, nil
+}
+
+// holdsSessionRecord reports whether dir is itself a session or event record
+// directory.
+func holdsSessionRecord(dir string) (bool, error) {
+	for _, name := range []string{fileUUID, fileLog, fileLogJSON} {
+		_, err := os.Lstat(filepath.Join(dir, name))
+		if err == nil {
+			return true, nil
+		}
+		if !errors.Is(err, fs.ErrNotExist) {
+			return false, fmt.Errorf("failed to inspect %s: %w", dir, err)
+		}
+	}
+	return false, nil
 }
 
 // buildSessionPath constructs the full path to the log directory based on config settings.
 func buildSessionPath(sessionUUID uuid.UUID, cfg *config.LocalStorageConfig, acceptMsg *pb.AcceptMessage) (string, error) {
 	// If iolog_dir is not configured, use a simple default behavior.
-	if cfg.IologDir == "" || cfg.IologFile == "" {
+	if usesUUIDHierarchy(cfg) {
 		return UUIDHierarchyPath(cfg.LogDirectory, sessionUUID), nil
 	}
 
@@ -1309,6 +1385,9 @@ func (s *Session) initialize(acceptMsg *pb.AcceptMessage) (retErr error) {
 	// s.root refuses to traverse a symlink at any component, which is what
 	// defends against a local attacker pre-planting a symlink inside a
 	// predictable sessionDir.
+	if err := removeStaleEvents(s.root); err != nil {
+		return err
+	}
 	if err := writeSessionFileAt(s.root, fileUUID, []byte(s.sessionUUID.String()+"\n"), os.FileMode(s.config.EffectiveFileMode())); err != nil {
 		return fmt.Errorf("failed to write uuid file: %w", err)
 	}
@@ -1595,77 +1674,33 @@ func (s *Session) handleSuspend(event *pb.CommandSuspend) (*pb.ServerMessage, er
 	return nil, nil // No commit point for suspend
 }
 
-// handleAlert records a security alert in the session's log.json metadata.
+// handleAlert records a security alert in the session's event sidecar.
 func (s *Session) handleAlert(alertMsg *pb.AlertMessage) (*pb.ServerMessage, error) {
-	alert := map[string]any{
-		"reason": alertMsg.GetReason(),
+	if err := s.events.append(eventAlert, alertRecord(alertMsg)); err != nil {
+		return nil, err
 	}
-	if alertTime := alertMsg.GetAlertTime(); alertTime != nil {
-		alert["alert_time"] = time.Unix(alertTime.TvSec, int64(alertTime.TvNsec)).UTC().Format(time.RFC3339Nano)
-	}
-
-	if info := protocol.InfoMsgsToMap(alertMsg.GetInfoMsgs()); len(info) > 0 {
-		alert["info"] = info
-	}
-
-	// Append to alerts array in metadata
-	alerts, _ := s.logMeta["alerts"].([]any)
-	alerts = append(alerts, alert)
-	s.logMeta["alerts"] = alerts
-
-	if err := s.updateLogJSON(); err != nil {
-		slog.Error("Failed to update log.json after alert", "log_id", s.logID, "error", err)
-	}
-
 	slog.Info("Recorded alert in session", "log_id", s.logID, "reason", alertMsg.GetReason())
 	return nil, nil // No commit point for alerts
 }
 
-// handleSubCommandAccept records a sub-command accept event in the session metadata.
-// Sub-commands share the parent session's iolog_path, matching C sudo_logsrvd behavior.
+// handleSubCommandAccept records a sub-command accept in the session's event
+// sidecar. Sub-commands share the parent session's iolog_path, matching C
+// sudo_logsrvd behavior.
 func (s *Session) handleSubCommandAccept(acceptMsg *pb.AcceptMessage) (*pb.ServerMessage, error) {
-	entry := map[string]any{
-		"event_type": "accept",
+	if err := s.events.append(eventSubCommandAccept, subCommandAcceptRecord(acceptMsg)); err != nil {
+		return nil, err
 	}
-	if st := acceptMsg.GetSubmitTime(); st != nil {
-		entry["submit_time"] = time.Unix(st.TvSec, int64(st.TvNsec)).UTC().Format(time.RFC3339Nano)
-	}
-
-	mergePreservingExisting(entry, protocol.InfoMsgsToMap(acceptMsg.GetInfoMsgs()))
-
-	subCmds, _ := s.logMeta["sub_commands"].([]any)
-	subCmds = append(subCmds, entry)
-	s.logMeta["sub_commands"] = subCmds
-
-	if err := s.updateLogJSON(); err != nil {
-		slog.Error("Failed to update log.json after sub-command accept", "log_id", s.logID, "error", err)
-	}
-
 	slog.Info("Recorded sub-command accept", "log_id", s.logID)
 	// Return the same log_id — sub-commands share iolog_path
 	return &pb.ServerMessage{Type: &pb.ServerMessage_LogId{LogId: s.logID}}, nil
 }
 
-// handleSubCommandReject records a sub-command reject event in the session metadata.
+// handleSubCommandReject records a sub-command reject in the session's event
+// sidecar.
 func (s *Session) handleSubCommandReject(rejectMsg *pb.RejectMessage) (*pb.ServerMessage, error) {
-	entry := map[string]any{
-		"event_type": "reject",
-		"reason":     rejectMsg.GetReason(),
+	if err := s.events.append(eventSubCommandReject, subCommandRejectRecord(rejectMsg)); err != nil {
+		return nil, err
 	}
-	if st := rejectMsg.GetSubmitTime(); st != nil {
-		entry["submit_time"] = time.Unix(st.TvSec, int64(st.TvNsec)).UTC().Format(time.RFC3339Nano)
-	}
-
-	mergePreservingExisting(entry, protocol.InfoMsgsToMap(rejectMsg.GetInfoMsgs()))
-
-	subCmds, _ := s.logMeta["sub_commands"].([]any)
-	subCmds = append(subCmds, entry)
-	s.logMeta["sub_commands"] = subCmds
-
-	if err := s.updateLogJSON(); err != nil {
-		slog.Error("Failed to update log.json after sub-command reject", "log_id", s.logID, "error", err)
-	}
-
 	slog.Info("Recorded sub-command reject", "log_id", s.logID, "reason", rejectMsg.GetReason())
 	return nil, nil // No response for sub-command rejects
 }
@@ -1709,15 +1744,9 @@ func parseTimingDelay(s string) (time.Duration, error) {
 	return time.Duration(sec)*time.Second + time.Duration(nsec)*time.Nanosecond, nil
 }
 
-// errResumePointMisaligned marks the ONE class of computeResumeOffsetsAt
-// failure a caller may fall back to append mode on: the stored timing is
-// complete and parses cleanly, the client's resume_point simply does not land
-// on a record boundary. Every other failure means the timing file could not be
-// read or understood, so the offsets it would have produced are unknown -- and
-// appending to a log whose records describe something else is not a safe
-// degradation, it is a corrupt transcript with no warning attached to the
-// bytes. Callers refuse the restart on those, as C does for every iolog_seekto
-// failure (logsrvd/logsrvd_local.c:617-620, "unable to restart log").
+// errResumePointMisaligned marks a resume_point that does not land on a record
+// boundary of a timing file that was otherwise read and parsed cleanly. Like
+// every other computeResumeOffsetsAt failure it refuses the restart.
 var errResumePointMisaligned = errors.New("resume_point does not align with stored timing")
 
 // computeResumeOffsets replays the timing file to find the byte offset at which a
@@ -1726,9 +1755,8 @@ var errResumePointMisaligned = errors.New("resume_point does not align with stor
 // is accumulated and each stream's offset advanced by the record's byte count
 // until the cumulative elapsed time equals target. An exact match is required —
 // an overshoot or hitting EOF first means resume_point does not align with the
-// stored log (same condition C treats as an error) and is reported wrapped in
-// errResumePointMisaligned, which is the only failure the caller may continue
-// past. A zero target resumes at the start.
+// stored log (same condition C treats as an error) and is reported wrapping
+// errResumePointMisaligned. A zero target resumes at the start.
 func computeResumeOffsetsAt(root *os.Root, name string, target time.Duration) (int64, map[string]int64, error) {
 	streamOffsets := make(map[string]int64)
 	if target <= 0 {
@@ -1804,15 +1832,11 @@ func computeResumeOffsetsAt(root *os.Root, name string, target time.Duration) (i
 	return 0, nil, fmt.Errorf("%w: %v is beyond the end of the stored timing", errResumePointMisaligned, target)
 }
 
-// openForRestartAt opens an existing session file for a restart. When seek is
-// true it truncates to off and positions the file there, so resumed I/O
-// overwrites the post-resume_point region (matching C's iolog_seekto read->write
-// switch); otherwise it opens in append mode. Resolution through root guards
-// against a symlink swap between finalize and restart.
-func openForRestartAt(root *os.Root, name string, cfg *config.LocalStorageConfig, seek bool, off int64) (*os.File, error) {
-	if !seek {
-		return root.OpenFile(name, os.O_APPEND|os.O_WRONLY, os.FileMode(cfg.EffectiveFileMode()))
-	}
+// openForRestartAt opens an existing session file for a restart, positioned at
+// off so that resumed I/O overwrites the post-resume_point region (matching C's
+// iolog_seekto read->write switch). Resolution through root guards against a
+// symlink swap between finalize and restart.
+func openForRestartAt(root *os.Root, name string, cfg *config.LocalStorageConfig, off int64) (*os.File, error) {
 	f, err := root.OpenFile(name, os.O_WRONLY, os.FileMode(cfg.EffectiveFileMode()))
 	if err != nil {
 		return nil, err
@@ -1837,11 +1861,21 @@ func openForRestartAt(root *os.Root, name string, cfg *config.LocalStorageConfig
 	return f, nil
 }
 
-// NewRestartSession creates a session that resumes an existing log from a RestartMessage.
+// NewRestartSession creates a session that resumes an existing log from a
+// RestartMessage.
+//
+// Only an interrupted session can be resumed: one that no other writer holds
+// and that has not recorded its exit. Holding the log_id is not enough, since
+// it is visible to more than the client the session belongs to. A refused
+// restart changes nothing on disk.
 func NewRestartSession(restartMsg *pb.RestartMessage, cfg *config.LocalStorageConfig) (_ *Session, retErr error) {
 	sessionUUID, relativePath, err := DecodeLogID(restartMsg.GetLogId())
 	if err != nil {
 		return nil, fmt.Errorf("invalid log_id in RestartMessage: %w", err)
+	}
+	resumeDur, err := resumeDuration(restartMsg.GetResumePoint())
+	if err != nil {
+		return nil, fmt.Errorf("invalid RestartMessage: %w", err)
 	}
 
 	// Path safety check
@@ -1863,8 +1897,7 @@ func NewRestartSession(restartMsg *pb.RestartMessage, cfg *config.LocalStorageCo
 
 	// Verify session directory exists, then pin it. Every check and open below
 	// resolves against this descriptor, so the directory the UUID is verified in
-	// is provably the same one the resumed writes land in: a path-string swap
-	// between the checks and the opens cannot redirect them.
+	// cannot be swapped out before the streams are reopened.
 	if _, err := os.Stat(sessionDir); os.IsNotExist(err) {
 		return nil, fmt.Errorf("session directory does not exist: %s", sessionDir)
 	}
@@ -1872,13 +1905,38 @@ func NewRestartSession(restartMsg *pb.RestartMessage, cfg *config.LocalStorageCo
 	if err != nil {
 		return nil, err
 	}
-	// Released on every failure below; on success it transfers to the Session,
-	// whose Close() owns it.
+
+	var (
+		claim      *writerClaim
+		timingFile *os.File
+		files      = make(map[string]*os.File)
+	)
+	// Released on every failure below; on success all of it transfers to the
+	// Session, whose Close() owns it.
 	defer func() {
-		if retErr != nil {
-			_ = root.Close() // constructor failed; retErr is what the caller needs
+		if retErr == nil {
+			return
 		}
+		// The constructor failed and nothing was written through these
+		// handles; retErr is what the caller needs.
+		for _, f := range files {
+			_ = f.Close()
+		}
+		if timingFile != nil {
+			_ = timingFile.Close()
+		}
+		if claim != nil {
+			_ = claim.release()
+		}
+		_ = root.Close()
 	}()
+
+	// Claimed before the session is examined, so that what is examined cannot
+	// be changed by another writer afterwards.
+	claim, err = claimSessionDir(root)
+	if err != nil {
+		return nil, fmt.Errorf("cannot restart session: %w", err)
+	}
 
 	// Read and verify UUID file
 	uuidData, err := root.ReadFile(fileUUID)
@@ -1895,13 +1953,45 @@ func NewRestartSession(restartMsg *pb.RestartMessage, cfg *config.LocalStorageCo
 	if err != nil {
 		return nil, fmt.Errorf("failed to stat timing file: %w", err)
 	}
-	if timingInfo.Mode().Perm()&0200 == 0 {
-		return nil, fmt.Errorf("session already completed (timing file is read-only)")
+	if timingFinalised(timingInfo) {
+		return nil, errTimingReadOnly
 	}
 
 	// Reject compressed restarts — complexity of resuming mid-gzip-stream not worth it
 	if cfg.Compress {
 		return nil, fmt.Errorf("restart not supported for compressed sessions")
+	}
+
+	// Keep other processes out for as long as this one writes the session.
+	lockTarget, err := root.OpenFile(fileTiming, os.O_WRONLY, 0)
+	if err != nil {
+		return nil, fmt.Errorf("failed to open timing file for locking: %w", err)
+	}
+	if err := claim.lockFile(lockTarget); err != nil {
+		return nil, fmt.Errorf("cannot restart session: %w", err)
+	}
+
+	// Another process may have completed the session between the check above
+	// and the lock; from here on it cannot.
+	timingInfo, err = lockTarget.Stat()
+	if err != nil {
+		return nil, fmt.Errorf("failed to stat timing file: %w", err)
+	}
+	if timingFinalised(timingInfo) {
+		return nil, errTimingReadOnly
+	}
+
+	// Read existing log.json; the subsequent atomic rewrite goes through root.
+	// Decoded in a helper so the file handle is scoped strictly to the decode
+	// and cannot leak into later error paths.
+	logMeta, err := readLogJSONAt(root, fileLogJSON)
+	if err != nil {
+		return nil, err
+	}
+	// The exit is recorded before timing is made read-only, so it marks the
+	// session complete even if that chmod failed or never ran.
+	if _, exited := logMeta["exit_value"]; exited {
+		return nil, fmt.Errorf("session already completed (log.json records its exit)")
 	}
 
 	// Determine where to resume. C sudo's iolog_seekto (logsrvd/logsrv_util.c)
@@ -1910,87 +2000,55 @@ func NewRestartSession(restartMsg *pb.RestartMessage, cfg *config.LocalStorageCo
 	// duplicated. We do the same: compute the offsets, then seek each file to
 	// its resume position.
 	//
-	// Two failures, two answers. A resume_point that does not align with the
-	// stored timing (overshoot or past EOF — e.g. an older client that sent
-	// per-stream commit points) falls back to append mode rather than failing
-	// the restart: the stored records are intact, so the worst case is a
-	// duplicated overlap region, and a warning makes the divergence visible.
-	// That fallback is itself a deliberate divergence — C fails here too.
-	//
-	// A timing file we cannot read or parse is NOT that case. Its offsets are
-	// unknown, so appending writes new records onto a transcript whose
-	// existing records describe something else, and nothing in the resulting
-	// files says so — sudoreplay is driven by exactly the file we just failed
-	// to understand. There is no degraded mode worth having, so refuse the
-	// restart as C does for every iolog_seekto failure
-	// (logsrvd/logsrvd_local.c:617-620). Refusing also leaves every stored
-	// byte untouched, since nothing is opened for writing below.
+	// Every failure refuses the restart, as C does for every iolog_seekto
+	// failure (logsrvd/logsrvd_local.c:617-620). That includes a resume_point
+	// that is not a record boundary: appending instead would store the overlap
+	// twice, and a timing file that cannot be read or parsed leaves the offsets
+	// unknown. Nothing has been written at this point.
 	//
 	// Conformance: docs/logsrvd-reference/ IOLOG-045.
-	rp := restartMsg.GetResumePoint()
-	resumeDur := time.Duration(rp.GetTvSec())*time.Second + time.Duration(rp.GetTvNsec())*time.Nanosecond
-	timingOffset, streamOffsets, seekErr := computeResumeOffsetsAt(root, fileTiming, resumeDur)
-	if seekErr != nil && !errors.Is(seekErr, errResumePointMisaligned) {
-		return nil, fmt.Errorf("cannot restart %s: %w", restartMsg.GetLogId(), seekErr)
-	}
-	useSeek := seekErr == nil
-	if seekErr != nil && resumeDur > 0 {
-		slog.Warn("Restart resume_point does not align with stored timing; appending instead of seeking (overlap region may be duplicated)",
-			"log_id", restartMsg.GetLogId(), "resume_point", resumeDur, "error", seekErr)
+	timingOffset, streamOffsets, err := computeResumeOffsetsAt(root, fileTiming, resumeDur)
+	if err != nil {
+		return nil, fmt.Errorf("cannot restart %s: %w", restartMsg.GetLogId(), err)
 	}
 
-	// Open the timing file positioned at the resume point (or append on fallback).
-	timingFile, err := openForRestartAt(root, fileTiming, cfg, useSeek, timingOffset)
+	// Open the timing file positioned at the resume point.
+	timingFile, err = openForRestartAt(root, fileTiming, cfg, timingOffset)
 	if err != nil {
 		return nil, fmt.Errorf("failed to open timing file for restart: %w", err)
 	}
 
-	// Read existing log.json; the subsequent atomic rewrite goes through root.
-	// Decoded in a helper so the file handle is scoped strictly to the decode
-	// and cannot leak into later error paths.
-	logMeta, err := readLogJSONAt(root, fileLogJSON)
-	if err != nil {
-		timingFile.Close()
-		return nil, err
-	}
-
-	// Open existing I/O stream files at their resume offset (or append on
-	// fallback). stdin/ttyin may not exist (on-demand creation), so only open
-	// files that are present; absent streams had no pre-resume data (offset 0).
-	files := make(map[string]*os.File)
+	// Open existing I/O stream files at their resume offset. stdin/ttyin may
+	// not exist (on-demand creation), so only open files that are present; an
+	// absent stream must then have had no data before the resume point.
 	for streamName, streamInfo := range streamMap {
 		if _, statErr := root.Stat(streamInfo.filename); os.IsNotExist(statErr) {
+			if streamOffsets[streamName] > 0 {
+				return nil, fmt.Errorf("cannot restart session: timing records %s data but the file is missing", streamName)
+			}
 			continue // On-demand file not yet created, will be created on first write
 		}
-		f, err := openForRestartAt(root, streamInfo.filename, cfg, useSeek, streamOffsets[streamName])
+		f, err := openForRestartAt(root, streamInfo.filename, cfg, streamOffsets[streamName])
 		if err != nil {
-			// Clean up already opened files
-			for _, openFile := range files {
-				openFile.Close()
-			}
-			timingFile.Close()
 			return nil, fmt.Errorf("failed to open stream file %s for restart: %w", streamName, err)
 		}
 		files[streamName] = f
 	}
 
-	// Restore the cumulative elapsed clock from resume_point so commit points
-	// after the restart continue from where the prior session left off.
-	var cumulativeDelay time.Duration
-	if resumeDur > 0 {
-		cumulativeDelay = resumeDur
-	}
-
 	session := &Session{
-		logID:           restartMsg.GetLogId(),
-		sessionUUID:     sessionUUID,
-		config:          cfg,
-		sessionDir:      sessionDir,
-		root:            root,
-		files:           files,
-		gzipWriters:     make(map[string]*gzip.Writer), // empty — no compression for restart
-		cumulativeDelay: cumulativeDelay,
+		logID:       restartMsg.GetLogId(),
+		sessionUUID: sessionUUID,
+		config:      cfg,
+		sessionDir:  sessionDir,
+		root:        root,
+		claim:       claim,
+		files:       files,
+		gzipWriters: make(map[string]*gzip.Writer), // empty — no compression for restart
+		// Commit points after the restart continue from where the prior
+		// session left off.
+		cumulativeDelay: resumeDur,
 		logMeta:         logMeta,
+		events:          eventSidecar{root: root, perm: os.FileMode(cfg.EffectiveFileMode())},
 		timingFile:      timingFile,
 		isInitialized:   true, // Already initialized from existing session
 	}
@@ -2004,24 +2062,43 @@ func NewRestartSession(restartMsg *pb.RestartMessage, cfg *config.LocalStorageCo
 		session.passwordFilter = filter
 	}
 
-	// Record restart event in log.json
-	restarts, _ := logMeta["restarts"].([]any)
-	restartEntry := map[string]any{
-		"time": time.Now().UTC().Format(time.RFC3339Nano),
-	}
-	if resumePoint := restartMsg.GetResumePoint(); resumePoint != nil {
-		restartEntry["resume_point_sec"] = resumePoint.TvSec
-		restartEntry["resume_point_nsec"] = resumePoint.TvNsec
-	}
-	restarts = append(restarts, restartEntry)
-	session.logMeta["restarts"] = restarts
-
-	if err := session.updateLogJSON(); err != nil {
-		slog.Error("Failed to record restart event in log.json", "log_id", session.logID, "error", err)
+	// Last, so that only a restart which is otherwise going ahead is recorded,
+	// and refused if it cannot be.
+	if err := session.events.append(eventRestart, map[string]any{
+		"time":              time.Now().UTC().Format(time.RFC3339Nano),
+		"resume_point_sec":  restartMsg.GetResumePoint().GetTvSec(),
+		"resume_point_nsec": restartMsg.GetResumePoint().GetTvNsec(),
+	}); err != nil {
+		return nil, fmt.Errorf("cannot restart %s: %w", restartMsg.GetLogId(), err)
 	}
 
 	slog.Info("Resumed session via RestartMessage", "log_id", session.logID, "session_dir", sessionDir)
 	return session, nil
+}
+
+var errTimingReadOnly = errors.New("session already completed (timing file is read-only)")
+
+// timingFinalised reports whether a timing file carries the completion marker:
+// finalize removes its write bits.
+func timingFinalised(info fs.FileInfo) bool {
+	return info.Mode().Perm()&0200 == 0
+}
+
+// resumeDuration checks a RestartMessage's resume_point the way C does
+// (valid_timespec in logsrvd/logsrvd.c) and returns it as a duration.
+func resumeDuration(ts *pb.TimeSpec) (time.Duration, error) {
+	if ts == nil {
+		return 0, errors.New("missing resume_point")
+	}
+	sec, nsec := ts.GetTvSec(), ts.GetTvNsec()
+	if sec < 0 || nsec < 0 || nsec >= int32(time.Second) {
+		return 0, fmt.Errorf("malformed resume_point [%d, %d]", sec, nsec)
+	}
+	// Past this the conversion would wrap, and no stored session is that long.
+	if sec >= int64(math.MaxInt64/time.Second) {
+		return 0, fmt.Errorf("%w: %d seconds is beyond the end of any session", errResumePointMisaligned, sec)
+	}
+	return time.Duration(sec)*time.Second + time.Duration(nsec)*time.Nanosecond, nil
 }
 
 // finalize cleans up and closes files, marking the log as complete.
@@ -2101,10 +2178,22 @@ func (s *Session) Close() error {
 			}
 		}
 
+		if err := s.events.close(); err != nil {
+			slog.Error("Failed to close event sidecar", "log_id", s.logID, "error", err)
+			lastErr = err
+		}
+
 		// Nil out to prevent use-after-close
 		s.files = nil
 		s.gzipWriters = nil
 		s.timingFile = nil
+
+		// Only now that nothing can write through this session may another one
+		// claim the directory.
+		if err := s.claim.release(); err != nil {
+			slog.Error("Failed to release session directory", "log_id", s.logID, "error", err)
+			lastErr = err
+		}
 
 		// Release the session directory descriptor last — every file opened
 		// through it is closed by this point. The field is deliberately left
