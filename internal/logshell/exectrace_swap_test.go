@@ -3,6 +3,7 @@
 package logshell
 
 import (
+	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -70,6 +71,12 @@ func TestPathsThroughProcSelfAreResolvedAsTheTracee(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+	// Enough steps up to reach the root from wherever the temporary directory is.
+	real, err := filepath.EvalSymlinks(traceeCwd)
+	if err != nil {
+		t.Fatal(err)
+	}
+	toRoot := strings.Repeat("../", strings.Count(real, "/"))
 	t.Chdir(tracerCwd)
 	for name, command := range map[string]string{
 		"/proc/self":                  "/proc/self/cwd/x",
@@ -78,7 +85,7 @@ func TestPathsThroughProcSelfAreResolvedAsTheTracee(t *testing.T) {
 		"a link to a link to it":      "./indirect",
 		"a linked directory in it":    "./dir/cwd/x",
 		"a way back up through it":    "./dots",
-		"a relative way to /proc":     "../../../../../../../../proc/self/cwd/x",
+		"a relative way to /proc":     toRoot + "proc/self/cwd/x",
 		"an open descriptor":          "exec 7<x; /dev/fd/7",
 		"a child of a job that holds": "set -m; /proc/self/cwd/x",
 	} {
@@ -179,7 +186,49 @@ func swapped(t *testing.T, target string, script func(name string) string) trace
 	t.Cleanup(func() { releaseDecided = prev })
 	cmd := exec.Command(bash, "-c", script(name))
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
-	return runTraced(t, cmd)
+	return runTracedWithin(t, 30*time.Second, cmd)
+}
+
+// runTracedWithin is runTraced for a session that a fault in the tracer can
+// leave stopped for good: after bound it fails the test and kills the session,
+// which cmd must lead.
+func runTracedWithin(t *testing.T, bound time.Duration, cmd *exec.Cmd) tracedRun {
+	t.Helper()
+	var timer *time.Timer
+	done := make(chan struct{})
+	run := runTracedSetID(t, SetIDRelease, cmd, childStartHooks{started: func(cmd *exec.Cmd) {
+		session := cmd.Process.Pid
+		timer = time.AfterFunc(bound, func() {
+			defer close(done)
+			t.Errorf("the traced session had not ended after %v", bound)
+			killSession(t, session)
+		})
+	}})
+	if timer != nil && !timer.Stop() {
+		<-done
+	}
+	return run
+}
+
+// killSession kills every process of the session led by process leader.
+func killSession(t *testing.T, leader int) {
+	t.Helper()
+	processes, err := os.ReadDir("/proc")
+	if err != nil {
+		t.Error(err)
+		return
+	}
+	for _, p := range processes {
+		pid, err := strconv.Atoi(p.Name())
+		if err != nil {
+			continue
+		}
+		if f := statFields(pid); f != nil && f[3] == strconv.Itoa(leader) {
+			if err := syscall.Kill(pid, syscall.SIGKILL); err != nil && !errors.Is(err, syscall.ESRCH) {
+				t.Error(err)
+			}
+		}
+	}
 }
 
 // A path changed between the look and the exec has the kernel run something

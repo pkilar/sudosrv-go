@@ -45,6 +45,28 @@ func beSomebodyElse(t *testing.T) {
 	t.Cleanup(func() { spoolCaller = prev })
 }
 
+// otherUID is an account that is neither root nor the caller.
+const otherUID = 1<<31 - 7
+
+// ownedByAnother gives the file at path, itself and not what it links to, to
+// another account.
+func ownedByAnother(t *testing.T, path string) {
+	t.Helper()
+	theirs, err := os.Lstat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	prev := statOf
+	statOf = func(info fs.FileInfo) (syscall.Stat_t, bool) {
+		st, ok := prev(info)
+		if os.SameFile(info, theirs) {
+			st.Uid = otherUID
+		}
+		return st, ok
+	}
+	t.Cleanup(func() { statOf = prev })
+}
+
 // untrustedSpools are the spools in which another account could replace or
 // remove a journal, each with what has to be said about it.
 var untrustedSpools = map[string]struct {
@@ -84,6 +106,40 @@ var untrustedSpools = map[string]struct {
 		}
 		return link
 	}, "no sticky bit"},
+	// Whoever owns a directory above can rename what is in it, however tight
+	// its mode is.
+	"another account owns the directory above it": {func(t *testing.T) string {
+		dir := spoolUnder(t, 0o700)
+		ownedByAnother(t, filepath.Dir(dir))
+		return dir
+	}, "above it is owned by uid"},
+	"another account owns a directory further above it": {func(t *testing.T) string {
+		dir := spoolUnder(t, 0o700)
+		ownedByAnother(t, filepath.Dir(filepath.Dir(dir)))
+		return dir
+	}, "above it is owned by uid"},
+	"another account owns the directory above a sticky one": {func(t *testing.T) string {
+		dir := spoolUnder(t, os.ModeSticky|0o777)
+		ownedByAnother(t, filepath.Dir(dir))
+		return dir
+	}, "above it is owned by uid"},
+	"another account owns a link to it": {func(t *testing.T) string {
+		link := filepath.Join(t.TempDir(), "link")
+		if err := os.Symlink(spoolOfMode(t, 0o700), link); err != nil {
+			t.Fatal(err)
+		}
+		ownedByAnother(t, link)
+		return link
+	}, "a link that another account owns"},
+	"another account owns a link part of the way": {func(t *testing.T) string {
+		dir := spoolUnder(t, 0o700)
+		link := filepath.Join(t.TempDir(), "link")
+		if err := os.Symlink(filepath.Dir(dir), link); err != nil {
+			t.Fatal(err)
+		}
+		ownedByAnother(t, link)
+		return filepath.Join(link, filepath.Base(dir))
+	}, "a link that another account owns"},
 	"another account owns it": {func(t *testing.T) string {
 		dir := spoolOfMode(t, 0o700)
 		beSomebodyElse(t)
@@ -216,6 +272,27 @@ func TestSpoolReachedSafelyIsTrusted(t *testing.T) {
 	for _, dir := range []string{under, link, relative} {
 		if err := CheckSpoolTrust(dir); err != nil {
 			t.Errorf("CheckSpoolTrust(%s): %v", dir, err)
+		}
+	}
+}
+
+// The same files, where the account that owns them is one to be trusted.
+func TestSpoolIsTrustedWhoeverOfRootAndTheCallerOwnsTheWay(t *testing.T) {
+	dir := spoolUnder(t, 0o700)
+	link := filepath.Join(t.TempDir(), "link")
+	if err := os.Symlink(dir, link); err != nil {
+		t.Fatal(err)
+	}
+	prev := statOf
+	t.Cleanup(func() { statOf = prev })
+	for name, uid := range map[string]uint32{"root": 0, "the caller": uint32(os.Geteuid())} {
+		statOf = func(info fs.FileInfo) (syscall.Stat_t, bool) {
+			st, ok := prev(info)
+			st.Uid = uid
+			return st, ok
+		}
+		if err := CheckSpoolTrust(link); err != nil {
+			t.Errorf("owned by %s: %v", name, err)
 		}
 	}
 }

@@ -65,7 +65,7 @@ func runTraced(t *testing.T, cmd *exec.Cmd) tracedRun {
 }
 
 // runTracedSetID is runTraced under a value of command_log_setid.
-func runTracedSetID(t *testing.T, setid string, cmd *exec.Cmd) tracedRun {
+func runTracedSetID(t *testing.T, setid string, cmd *exec.Cmd, hooks ...childStartHooks) tracedRun {
 	t.Helper()
 	var out bytes.Buffer
 	cmd.Stdout, cmd.Stderr = &out, &out
@@ -75,7 +75,7 @@ func runTracedSetID(t *testing.T, setid string, cmd *exec.Cmd) tracedRun {
 		mu.Lock()
 		defer mu.Unlock()
 		run.events = append(run.events, e)
-	}, childStartHooks{exiting: func(*exec.Cmd) { run.hooked++ }})
+	}, append(hooks, childStartHooks{exiting: func(*exec.Cmd) { run.hooked++ }})...)
 	if err != nil {
 		t.Skipf("exec tracing unavailable: %v", err)
 	}

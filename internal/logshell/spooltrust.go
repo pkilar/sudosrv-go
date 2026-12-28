@@ -24,6 +24,16 @@ var (
 	spoolHostOwner = func(uid uint32) bool { return uid == 0 || outsideNamespace(uid) }
 )
 
+// statOf is what info says of its file, and a variable so that tests can say who
+// owns what is on the way to a spool.
+var statOf = func(info fs.FileInfo) (syscall.Stat_t, bool) {
+	st, ok := info.Sys().(*syscall.Stat_t)
+	if !ok {
+		return syscall.Stat_t{}, false
+	}
+	return *st, true
+}
+
 // outsideNamespace reports that uid is how this user namespace shows an owner it
 // has no uid for, which is then none of the accounts it could record. In the
 // host's own namespace every uid is mapped.
@@ -121,7 +131,7 @@ func checkWayTo(dir string) error {
 			return fmt.Errorf("spool %s: %w", dir, err)
 		}
 		if info.Mode()&fs.ModeSymlink != 0 {
-			st, ok := info.Sys().(*syscall.Stat_t)
+			st, ok := statOf(info)
 			if !ok || !trustedOwner(st.Uid) {
 				return untrustedSpool{fmt.Errorf("spool %s is reached through %s, a link that another account owns and can replace", dir, path)}
 			}
@@ -157,7 +167,7 @@ func checkAbove(dir, path string) error {
 	if err != nil {
 		return fmt.Errorf("spool %s: %w", dir, err)
 	}
-	st, ok := info.Sys().(*syscall.Stat_t)
+	st, ok := statOf(info)
 	if !ok {
 		return untrustedSpool{fmt.Errorf("spool %s: cannot determine the owner of %s above it", dir, path)}
 	}

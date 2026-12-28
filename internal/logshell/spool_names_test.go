@@ -475,7 +475,11 @@ func asRootOfManyAccounts(t *testing.T) bool {
 	}
 	cmd := exec.CommandContext(t.Context(), "unshare", append(unshare, os.Args[0], "-test.run=^"+t.Name()+"$", "-test.v")...)
 	cmd.Env = append(os.Environ(), child+"=1", "GORACE=atexit_sleep_ms=0")
-	if out, err := cmd.CombinedOutput(); err != nil || !strings.Contains(string(out), "--- PASS") {
+	out, err := cmd.CombinedOutput()
+	switch {
+	case err == nil && strings.Contains(string(out), "--- SKIP"):
+		t.Skipf("cannot run in the user namespace:\n%s", out)
+	case err != nil || !strings.Contains(string(out), "--- PASS"):
 		t.Fatalf("in user namespace: %v\n%s", err, out)
 	}
 	return false
