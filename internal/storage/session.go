@@ -1531,6 +1531,7 @@ func (s *Session) initialize(acceptMsg *pb.AcceptMessage) (retErr error) {
 	}
 
 	s.logMeta["server_log_id"] = s.logID // Add our own server-side log ID for reference
+	s.logMeta[compressedKey] = s.config.Compress
 	submitTime := time.Unix(acceptMsg.SubmitTime.TvSec, int64(acceptMsg.SubmitTime.TvNsec))
 	s.logMeta["submit_time"] = submitTime.UTC().Format(time.RFC3339Nano)
 	// `timestamp` is the session's START time and must be recorded HERE, at
@@ -2044,9 +2045,16 @@ func openForRestartAt(root *os.Root, name string, cfg *config.LocalStorageConfig
 // sudo_logsrvd wrote it: deflate, with no flags and no modification time.
 var gzipHeader = []byte{0x1f, 0x8b, 8, 0, 0, 0, 0, 0}
 
-// storedCompressed reports whether a stream file holds gzip data. Its offsets
-// in timing count uncompressed bytes, so it can be neither cut nor appended to
-// at one of them.
+// compressedKey is the member of log.json that records whether a session's
+// streams were written compressed. Sessions stored before it was recorded have
+// none. It is the server's: a client's info value can only be a string, a number
+// or a list, and a new session overwrites whatever a client sent under it.
+const compressedKey = "server_compressed"
+
+// storedCompressed reports whether a stream file starts as gzip data does. Its
+// offsets in timing count uncompressed bytes, so it can be neither cut nor
+// appended to at one of them. It is a guess, since a command's output can start
+// that way too, and is made only for a session without compressedKey.
 func storedCompressed(root *os.Root, name string) (_ bool, retErr error) {
 	f, err := root.Open(name)
 	if err != nil {
@@ -2307,6 +2315,11 @@ func NewRestartSession(ctx context.Context, restartMsg *pb.RestartMessage, cfg *
 	if err := o.mayResume(logMeta); err != nil {
 		return nil, fmt.Errorf("cannot restart %s: %w", restartMsg.GetLogId(), err)
 	}
+	// What the session was recorded with decides, not the setting now.
+	compressed, compressionRecorded := logMeta[compressedKey].(bool)
+	if compressed {
+		return nil, fmt.Errorf("restart not supported for compressed sessions: it was recorded compressed")
+	}
 	// The exit is recorded before timing is made read-only, so it marks the
 	// session complete even if that chmod failed or never ran.
 	if _, exited := logMeta["exit_value"]; exited {
@@ -2350,19 +2363,31 @@ func NewRestartSession(ctx context.Context, restartMsg *pb.RestartMessage, cfg *
 			}
 			continue // On-demand file not yet created, will be created on first write
 		}
-		compressed, err := storedCompressed(root, streamInfo.filename)
-		if err != nil {
-			return nil, fmt.Errorf("failed to examine stream file %s for restart: %w", streamName, err)
-		}
-		if compressed {
-			// Written while compression was on.
-			return nil, fmt.Errorf("restart not supported for compressed sessions: %s is compressed", streamName)
+		if !compressionRecorded {
+			compressed, err := storedCompressed(root, streamInfo.filename)
+			if err != nil {
+				return nil, fmt.Errorf("failed to examine stream file %s for restart: %w", streamName, err)
+			}
+			if compressed {
+				// Written while compression was on.
+				return nil, fmt.Errorf("restart not supported for compressed sessions: %s is compressed", streamName)
+			}
 		}
 		f, err := openForRestartAt(root, streamInfo.filename, cfg, streamOffsets[streamName])
 		if err != nil {
 			return nil, fmt.Errorf("failed to open stream file %s for restart: %w", streamName, err)
 		}
 		files[streamName] = f
+		// A stream that lost data would be written past its end, leaving a
+		// run of zero bytes that replays as part of the session.
+		info, err := f.Stat()
+		if err != nil {
+			return nil, fmt.Errorf("failed to examine stream file %s for restart: %w", streamName, err)
+		}
+		if info.Size() < streamOffsets[streamName] {
+			return nil, fmt.Errorf("cannot restart session: %s holds %d bytes, but timing records %d before the resume point",
+				streamName, info.Size(), streamOffsets[streamName])
+		}
 		cuts = append(cuts, resumeCut{name: streamInfo.filename, file: f, off: streamOffsets[streamName]})
 	}
 

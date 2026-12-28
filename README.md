@@ -802,7 +802,12 @@ session
   read-only;
 - is asked to resume at a `resume_point` that is missing, malformed, or not
   exactly on a record boundary of the stored `timing` file;
-- was recorded compressed, even if `compress` has been turned off since;
+- was recorded compressed, even if `compress` has been turned off since.
+  `log.json` says so in `server_compressed`; for a session recorded before
+  that member was written, a stream file that begins with a gzip header is
+  taken to be compressed;
+- has a stream file shorter than `timing` says it was at the resume point: data
+  has been lost, and resuming would bury the damage under new output;
 - was opened with a verified client certificate, and the client asking presents
   a different identity or none (see [Who sent a session](#who-sent-a-session),
   which applies to relay mode too).

@@ -136,21 +136,14 @@ func TestPasswordPromptSurvivesRepeatedResumes(t *testing.T) {
 	}
 }
 
+// A stream that is shorter than timing says refuses the restart outright; one
+// that can be appended to but not read does not.
 func TestResumeArmsTheFilterWhenTheRecordingCannotBeRead(t *testing.T) {
-	spoil := map[string]func(t *testing.T, dir string){
-		"output shorter than timing says": func(t *testing.T, dir string) {
-			if err := os.Truncate(filepath.Join(dir, "ttyout"), 1); err != nil {
-				t.Fatal(err)
-			}
-		},
-		"input shorter than timing says": func(t *testing.T, dir string) {
-			if err := os.Truncate(filepath.Join(dir, "ttyin"), 0); err != nil {
-				t.Fatal(err)
-			}
-		},
+	if os.Geteuid() == 0 {
+		t.Skip("root reads a file whatever its mode")
 	}
-	for name, damage := range spoil {
-		t.Run(name, func(t *testing.T) {
+	for _, stream := range []string{"ttyout", "ttyin"} {
+		t.Run(stream+" cannot be read", func(t *testing.T) {
 			cfg := filteringConfig(t)
 			s := startSession(t, cfg, createTestAcceptMessage())
 			send(t, s, out("$ "))
@@ -158,7 +151,9 @@ func TestResumeArmsTheFilterWhenTheRecordingCannotBeRead(t *testing.T) {
 			if err := s.Close(); err != nil {
 				t.Fatal(err)
 			}
-			damage(t, s.sessionDir)
+			if err := os.Chmod(filepath.Join(s.sessionDir, stream), 0o200); err != nil {
+				t.Fatal(err)
+			}
 
 			s = resumeSession(t, cfg, s.LogID(), 2)
 			if !s.passwordFilter.IsFiltering() {
