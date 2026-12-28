@@ -21,7 +21,7 @@ Every document here is pinned to a specific sudo revision, recorded in its heade
 | **Git revision** | `36f7128256a93571ec378daa5c209d6883036d31` (2026-07-19) |
 | **`git describe`** | `TAG-1125-g36f712825` |
 | **Source tree used** | `~/Devel/sudo` |
-| **Verified against** | `sudosrv` — all 320 requirements re-derived; see `git log docs/logsrvd-reference/` |
+| **Verified against** | `sudosrv` — see `git log docs/logsrvd-reference/` |
 
 If the header of an individual document disagrees with this table, that document is
 stale — it was not refreshed in the last pass. Trust the per-document header.
@@ -31,14 +31,14 @@ stale — it was not refreshed in the last pass. Trust the per-document header.
 | File | Prefix | Reqs | Covers |
 |---|---|--:|---|
 | [`01-architecture.md`](01-architecture.md) | `ARCH-` | 45 | Daemon startup, event loop, connection lifecycle, shutdown |
-| [`02-protocol.md`](02-protocol.md) | `PROTO-` | 53 | Wire framing, message semantics, state machine, `commit_point` |
-| [`03-configuration.md`](03-configuration.md) | `CONF-` | 68 | Every `sudo_logsrvd.conf` setting, default, and validation rule |
+| [`02-protocol.md`](02-protocol.md) | `PROTO-` | 54 | Wire framing, message semantics, state machine, `commit_point` |
+| [`03-configuration.md`](03-configuration.md) | `CONF-` | 69 | Every `sudo_logsrvd.conf` setting, default, and validation rule |
 | [`04-local-storage.md`](04-local-storage.md) | `IOLOG-` | 51 | On-disk I/O log format, escape expansion, sequence numbers |
 | [`05-relay.md`](05-relay.md) | `RELAY-` | 54 | Relay mode, journalling, queue, retry policy |
 | [`06-tls-and-security.md`](06-tls-and-security.md) | `TLS-` | 41 | TLS setup, peer verification, privilege posture |
 | [`07-producer.md`](07-producer.md) | `PROD-` | 8 | Producer-side delay measurement and the replay contract |
-| [`CONFORMANCE.md`](CONFORMANCE.md) | — | 320 | The matrix: requirement → Go location → verdict |
-| [`conformance-data.json`](conformance-data.json) | — | 320 | The verdicts the matrix is rendered from |
+| [`CONFORMANCE.md`](CONFORMANCE.md) | — | 322 | The matrix: requirement → Go location → verdict |
+| [`conformance-data.json`](conformance-data.json) | — | 322 | The verdicts the matrix is rendered from |
 | [`generate-conformance.py`](generate-conformance.py) | — | — | Renders `CONFORMANCE.md` from that data |
 
 `CONFORMANCE.md` is **generated**, not hand-written. To re-grade a requirement, edit its
@@ -55,15 +55,19 @@ python3 docs/logsrvd-reference/generate-conformance.py
 > form** (they end in `…`). The verdicts, severities and Go locations are intact; only the
 > tail of some prose is gone. Rows re-graded since then carry full text again.
 
+A Go location written as `file.go (Symbol, …)` names declarations, which do not move when
+lines are added above them. A location with line numbers was right when its row was last
+graded and may have drifted since.
+
 ## Where conformance stands
 
 All 320 requirements were re-verified against the current tree and every non-`MATCH`
 verdict independently challenged. Two requirements have since been appended (`PROTO-054`,
-`CONF-069`), for 322 in total: **125 `MATCH`**, 27 `INTENTIONAL`, 85 `PARTIAL`,
-37 `DIVERGENT`, 33 `ABSENT`, 15 `NA`.
+`CONF-069`), for 322 in total: **138 `MATCH`**, 43 `INTENTIONAL`, 66 `PARTIAL`,
+32 `DIVERGENT`, 28 `ABSENT`, 15 `NA`.
 
 **Nothing is graded `medium`, `high` or `breaking`.** Every requirement that named a defect
-has been closed. What remains is `low` (155) or `informational` (29), and the largest
+has been closed. What remains is `low` (128) or `informational` (41), and the largest
 single movement has been from `PARTIAL`/`ABSENT` into `INTENTIONAL` — divergences that are
 now deliberate and have their reasons recorded in the code they describe.
 
@@ -71,12 +75,14 @@ Two structural facts bound everything else:
 
 - **The protobuf schema is field-for-field identical.** All 16 messages and 55 fields
   match the C `log_server.proto` in name, number, type, label, and `oneof` membership,
-  with no extras on either side — the `diff` in the refresh procedure below returns clean.
+  with no extras on either side. The file itself differs: it orders the messages
+  differently and is written as edition 2023, so that string fields are not checked for
+  UTF-8. The wire format is that of proto3.
 - **Framing and the timing-file markers match exactly:** a 4-byte big-endian length
-  prefix, a 2 MiB ceiling (C `logsrv_util.h:36`, Go `processor.go:20`), and
+  prefix, a 2 MiB ceiling (C `logsrv_util.h:36`, Go `MaxMessageSize` in `processor.go`), and
   `IO_EVENT_*` 0–7 including the legacy `TTYOUT_1_8_7 = 6`.
 
-`PARTIAL` at 87 is the largest non-`MATCH` bucket, and that is expected rather than
+`PARTIAL` at 66 is the largest non-`MATCH` bucket, and that is expected rather than
 alarming: most are a supported main path plus an unimplemented option or edge case. Read
 the severity, not the verdict.
 
@@ -159,13 +165,15 @@ Only re-analyze the subsystems whose files actually moved.
 
 ```bash
 # 3. Confirm the protobuf schema itself has not drifted.
-diff <(grep -vE '^\s*(//|/\*|\*)' ~/Devel/sudo/lib/logsrv/log_server.proto) \
-     <(grep -vE '^\s*(//|/\*|\*)' pkg/sudosrv_proto/sudo_logsrv.proto)
+diff -w <(grep -vE '^\s*(//|/\*|\*)' ~/Devel/sudo/lib/logsrv/log_server.proto) \
+        <(grep -vE '^\s*(//|/\*|\*)' pkg/sudosrv_proto/sudo_logsrv.proto)
 ```
 
-A difference here is a schema change and takes priority over everything else — it means
-regenerating `sudo_logsrv.pb.go` (`make proto`) before any behavioral comparison is
-meaningful.
+The output is never empty: the two files order their messages differently, and the Go
+copy is an edition 2023 file (see above). Compare each message's fields. A difference in
+them is a schema change and takes priority over everything else — it means updating the
+`.proto` and regenerating `sudo_logsrv.pb.go` (`make proto`) before any behavioral
+comparison is meaningful.
 
 Then, per changed subsystem: re-read the C, update that document's requirements and its
 header, and re-verify the affected rows of `CONFORMANCE.md`.

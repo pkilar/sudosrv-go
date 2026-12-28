@@ -1,4 +1,4 @@
-.TH SUDOSRV 8 "2026-08-17" "sudosrv" "System Manager's Manual"
+.TH SUDOSRV 8 "2026-12-28" "sudosrv" "System Manager's Manual"
 .SH NAME
 sudosrv \- sudo I/O log server
 .SH SYNOPSIS
@@ -15,9 +15,11 @@ sudosrv \- sudo I/O log server
 .B sudosrv
 receives I/O logs from
 .BR sudo (8)
-clients over the sudo_logsrv protocol and is a drop-in alternative to sudo's
-own
+clients over the sudo_logsrv protocol and is an alternative to sudo's own
 .BR sudo_logsrvd (8).
+Its configuration file differs, and it does not have every
+.B sudo_logsrvd
+option.
 It accepts connections from sudo 1.9.0 and newer, over plain TCP, TLS, or both
 at once.
 .PP
@@ -31,7 +33,46 @@ mode it writes sudoreplay-compatible session transcripts under
 In
 .B relay
 mode it caches each session on disk and forwards it to an upstream server,
-retrying with exponential backoff, so an upstream outage costs no audit records.
+retrying with exponential backoff, so an upstream outage delays records rather
+than losing them.
+.SH CONFIGURATION
+The file is YAML and is read strictly: an unknown key, a relative path, a
+negative duration or a listen address that is not
+.I host:port
+is an error. Settings that take some care:
+.TP
+.IR server.listen_address ", " server.listen_address_tls
+The plaintext listener has neither encryption nor authentication.
+.I 127.0.0.1:30343
+is opened by default only when neither key is set.
+.TP
+.I server.tls_check_peer
+Require a client certificate. It needs
+.I server.tls_cacert_file
+(or
+.IR server.tls_check_peer_system_roots ,
+which accepts a certificate from any CA the system trusts), and a plaintext
+listener, if any, on loopback.
+.TP
+.I server.tls_check_submithost
+Refuse an accept whose submithost is not a DNS name or IP address of the client
+certificate. Off by default; not for a server that receives from a relay.
+.TP
+.I local_storage.iolog_mode
+Mode of the transcripts, from which the directory mode is derived. Default
+.BR 0600 .
+A mode open to everyone, or writable by the group, is refused.
+.TP
+.I local_storage.fsync_on_commit
+Sync a session to disk before each commit point. Off by default.
+.TP
+.IR api.listen_address ", " api.auth_token_file
+The read-only management API, off by default. The token needs 32 characters or
+more. Plaintext HTTP off loopback is refused unless
+.I api.allow_plaintext_non_loopback
+is set. Paths, environment and storage UUID are left out of responses unless
+.I api.expose_sensitive_fields
+is set.
 .SH OPTIONS
 .TP
 .BI \-config " path"
@@ -80,8 +121,13 @@ Print a usage summary and exit.
 .SH SIGNALS
 .TP
 .B SIGHUP
-Re-read the configuration and apply changes to the listen addresses and to
-every TLS setting without dropping established connections. Certificates
+Re-read the configuration and apply changes to the listen addresses and to the
+TLS settings of the listeners without dropping established connections. A reload
+is all or nothing: if anything in it fails, or it changes something that needs a
+restart (the mode,
+.IR server.max_connections ,
+the API address, token or certificate paths), the previous configuration stays
+in force and an error is logged. Certificates
 renewed in place need no signal at all; the key pair is re-read per handshake.
 Sent by
 .B systemctl reload sudosrv
@@ -90,8 +136,15 @@ One that arrives while the daemon is still starting is acted on once it has
 started.
 .TP
 .BR SIGINT ", " SIGTERM
-Shut down gracefully: stop accepting new connections, let sessions in flight
-finish, and flush what is pending.
+Stop accepting connections, tell each client whose exchange is unfinished
+.BR "server shutting down" ,
+close every session and drain the event log. Sessions in progress are not waited
+for:
+.BR sudo (8)
+treats this as a lost connection and, unless its
+.I ignore_iolog_errors
+flag is set, terminates the command. The daemon waits at most 30 seconds for its
+connections, and at most 16 more for the event log.
 .SH EXIT STATUS
 .TP
 .B 0
@@ -105,6 +158,34 @@ Configuration error.
 .TP
 .B 3
 Server error.
+.SH THE PACKAGED SERVICE
+The packages install the configuration with mode 0640, owner root and group
+sudosrv, and run the daemon as the sudosrv user with no capabilities,
+.BR UMask=0027 ,
+a read-only file system apart from the two directories under
+.BR FILES ,
+only IPv4, IPv6 and UNIX sockets, and a system call filter. A configuration
+that needs more gets a drop-in
+.RB ( "systemctl edit sudosrv.service" )
+with these lines under
+.BR [Service] :
+.TP
+A port below 1024
+.B CapabilityBoundingSet=CAP_NET_BIND_SERVICE
+and
+.BR AmbientCapabilities=CAP_NET_BIND_SERVICE .
+.TP
+A listen address with a zone, such as fe80::1%eth0
+.BR RestrictAddressFamilies=AF_NETLINK .
+.TP
+Logs, the relay cache or the event logfile elsewhere
+.BR ReadWritePaths= "/that/directory".
+.PP
+The default
+.I relay.relay_cache_directory
+is outside those directories: set it to
+.I /var/spool/sudosrv-cache
+in relay mode.
 .SH FILES
 .TP
 .I /etc/sudosrv/config.yaml

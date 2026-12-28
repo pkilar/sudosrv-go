@@ -2,17 +2,17 @@
 
 [![CI][ci-badge]][ci] [![golangci-lint][golangci-lint-badge]][golangci-lint] [![Go Reference][pkg.go.dev-badge]][pkg.go.dev] [![License: Apache 2.0][license-badge]][license]
 
-A high-performance, standalone I/O log server for sudo, written in Go. It is a fully compatible alternative to sudo's native `sudo_logsrvd`, capable of receiving and processing I/O logs from any sudo client (version 1.9.0+).
+A standalone I/O log server for sudo, written in Go. It is an alternative to sudo's native `sudo_logsrvd` that speaks the same protocol, so it receives logs from sudo clients (version 1.9.0+). It does not have every `sudo_logsrvd` option and differs on purpose in places; [CONFORMANCE.md](docs/logsrvd-reference/CONFORMANCE.md) lists how.
 
-The server captures complete transcripts of user sessions run via sudo, including all terminal input and output, providing a tool for security auditing, forensic analysis, and troubleshooting.
+The server stores what the sudo client sends about a command: who ran what, and, when I/O logging is on, its terminal input and output (password input is masked by default). It is meant for security auditing, forensic analysis, and troubleshooting.
 
 ## Features
 
 - **Protocol Compatibility**: Implements the `sudo_logsrv.proto` protocol buffer specification used by sudo for remote logging. Strings are accepted as arbitrary bytes, as sudo sends them (a command argument or working directory need not be UTF-8): file names on disk and relayed messages keep the bytes, and text records name each invalid byte (see [Strings That Are Not UTF-8](#strings-that-are-not-utf-8)).
 - **Dual-Mode Operation**:
-  - **Local Storage Mode**: Saves I/O logs to the local filesystem in a format **100% compatible with `sudoreplay`**.
+  - **Local Storage Mode**: Saves I/O logs to the local filesystem in the format `sudoreplay` reads.
   - **Relay Mode**: Forwards logs to an upstream `sudo_logsrvd` or compatible server with **store-and-forward caching** and exponential backoff reconnection to handle network interruptions without data loss.
-- **Full Escape Sequence Support**: Implements all standard sudoers escape sequences for log path customization (`%{user}`, `%{seq}`, `%{epoch}`, `%{command}`, etc.).
+- **Escape Sequences**: Log paths can be built from the sudoers `%{...}` escapes and the common `strftime` conversions (`%{user}`, `%{seq}`, `%{epoch}`, `%{command}`, etc.).
 - **Password Filtering**: Automatically masks password input in captured sessions (enabled by default).
 - **Secure Communication**: Supports TLS for encrypting log streams in transit. Dual TCP/TLS listeners can run simultaneously.
 - **Packaging**: Debian (`.deb`), RPM, and Arch Linux packages with systemd service units included.
@@ -223,7 +223,7 @@ local_storage:
 # empty) to disable. See "Management API" below for endpoint details.
 # api:
 #   listen_address: "127.0.0.1:30345"
-#   auth_token_file: "/etc/sudosrv/api.token"
+#   auth_token_file: "/etc/sudosrv/api.token" # see "Token" below
 #   # tls_cert_file: "api.crt"
 #   # tls_key_file:  "api.key"
 ```
@@ -417,7 +417,9 @@ A reload is all or nothing. If anything in it fails (the file does not load or v
 a TLS file cannot be read or parsed, the event log cannot be opened, a new listen
 address cannot be bound, the log level is unknown), the reload is rejected, the error is
 logged and the whole previous configuration stays in force: listeners, TLS settings,
-event log and log level. The one thing a rejected reload still does is reopen the event
+event log and log level. A change to `server.mode`, `server.max_connections`,
+`api.listen_address`, the API token settings or the API certificate paths needs
+a restart, and rejects the reload in the same way. The one thing a rejected reload still does is reopen the event
 logfile in force, so that logrotate's reload keeps working while the file holds a
 mistake. A logfile that only the rejected configuration names is not created.
 
@@ -804,9 +806,13 @@ stock C accepts any upstream that completes a handshake.
 
 Being stricter than C is intentional — a relay forwards complete transcripts of
 privileged sessions, and an unverified peer is an unauthenticated one. Go's
-system root store is used, so a private CA is trusted by installing it in the
-system trust store or by pointing `SSL_CERT_FILE` at the bundle. If the upstream
-uses a self-signed certificate that cannot be trusted that way,
+certificate must chain to the CA bundle named by `relay.tls_cacert_file`, or by
+`server.tls_cacert_file`, which it inherits when unset; with a bundle named,
+nothing else is trusted. So a server that names the CA of its *client*
+certificates there needs `relay.tls_cacert_file` as well, if another CA issued
+the upstream's certificate. With neither set, the system trust store is used
+(where a private CA can be installed). If the upstream
+uses a certificate that cannot be trusted either way,
 `tls_skip_verify: true` reproduces C's posture; it is the only escape hatch and
 the daemon logs a loud warning when it is set, at startup and on a SIGHUP that
 reads it.
@@ -1135,7 +1141,7 @@ state of the relay cache, for operational visibility. The API is **disabled by d
 api:
   listen_address: "127.0.0.1:30345"        # empty disables the API
   auth_token_file: "/etc/sudosrv/api.token" # preferred over inline auth_token
-  # auth_token: "raw-token"                 # alternative; inline (discouraged)
+  # auth_token: "<at least 32 characters>"   # alternative; inline (discouraged)
   # tls_cert_file: "/etc/sudosrv/api.crt"# optional TLS for the listener
   # tls_key_file:  "/etc/sudosrv/api.key"
   # allow_plaintext_non_loopback: false     # see "Transport" below
@@ -1209,7 +1215,7 @@ A request sent with its connection, as from the same host, succeeded at least 98
 time at every rate. Restrict access to the port, with a firewall rule matching the user
 for loopback, where this matters.
 
-
+### Endpoints
 
 Every endpoint requires an `Authorization: Bearer <token>` header.
 
@@ -1284,7 +1290,38 @@ Packages are built natively: the container supplies the distribution and your
 machine supplies the architecture. Building aarch64 packages requires an
 aarch64 machine. See [docs/building-packages.md](docs/building-packages.md).
 
-All packages include a systemd service unit, logrotate configuration, and sane defaults.
+There are two packages. `sudosrv` has the server, its systemd unit, a logrotate
+configuration and a configuration that listens on loopback only. `logsh` has the
+recording login shell and the units that deliver its spooled journals. Release
+targets and packages are built with `-trimpath`.
+
+### What the packaged server is allowed to do
+
+- `/etc/sudosrv/config.yaml` is installed `0640 root:sudosrv`, since it may hold
+  `api.auth_token`, and logrotate creates the event log `0640 sudosrv:sudosrv`.
+  An upgrade does not change the mode of a file you have edited; the package
+  says so if such a file is world-readable.
+- The service runs as `sudosrv` with no capabilities, `UMask=0027`, a read-only
+  file system apart from `/var/log/sudosrv` and `/var/spool/sudosrv-cache`, only
+  IPv4, IPv6 and UNIX sockets, and a system call filter.
+
+A configuration that needs more gets a drop-in (`systemctl edit
+sudosrv.service`) with these lines under `[Service]`:
+
+| Configuration | Drop-in lines |
+|---|---|
+| Listen on a port below 1024 | `CapabilityBoundingSet=CAP_NET_BIND_SERVICE` and `AmbientCapabilities=CAP_NET_BIND_SERVICE` |
+| A listen address with a zone (`fe80::...%eth0`) | `RestrictAddressFamilies=AF_NETLINK` |
+| Logs, the relay cache or the event logfile elsewhere | `ReadWritePaths=/that/directory` |
+
+See [packaging/README.md](packaging/README.md#the-service-sandbox).
+
+## logsh, the Recording Login Shell
+
+`logsh` records interactive logins and sends them to a log server, this one or
+`sudo_logsrvd`. It has its own configuration, `/etc/logsh/logsh.yaml`, and
+man page, `logsh(8)`. See [the deployment guide](docs/logsh-deployment.md) and
+[recording through `ForceCommand`](docs/logsh-forcecommand.md).
 
 ## Client Configuration (sudoers)
 
@@ -1304,8 +1341,15 @@ Defaults log_server_cabundle=/etc/sudo/ca.pem
 ## Project Structure
 
 ```
-cmd/sudosrv/         Entry point — flag parsing, config, signal handling
+cmd/sudosrv/         Server entry point — flag parsing, config, signal handling
+cmd/logsh/           Recording login shell
+cmd/wiredump/        Debugging tool that prints what a relay or logsh journal holds
 internal/
+  api/               Read-only management API
+  eventlog/          sudo's event log (syslog or logfile)
+  logshell/          Recording, spooling and delivery for logsh
+  logsrvclient/      Client side of the protocol, used by the relay and logsh
+  sessions/          Registry of the sessions in progress
   config/            YAML configuration with defaults
   connection/        Protocol state machine & rate limiting
   protocol/          Length-prefixed protobuf message marshaling

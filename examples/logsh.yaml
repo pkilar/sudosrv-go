@@ -30,13 +30,11 @@ shells:
 # shell with no recording and no log entry, which is what makes it safe to
 # install logsh fleet-wide before deciding whose sessions to record.
 #
-# An entry matches either the account name or its numeric uid. Use the uid form
-# for LDAP/SSSD accounts: logsh is a static binary, so os/user cannot consult NSS
-# and would never match such an account by name.
-#
 # An entry matches the account's name or numeric uid. A name also matches every
 # other account with the same uid, so listing root records a second uid-0
-# account too.
+# account too. Use the uid form for LDAP/SSSD accounts: logsh is a static
+# binary, so os/user cannot consult NSS and would never match such an account by
+# name.
 #
 # There is no group or wildcard syntax: an entry such as "%wheel" or "ALL", or
 # anything else that is neither an account name nor a plain decimal uid, is
@@ -413,8 +411,8 @@ force_command:
     #   record: false
 
     # Optional. rrsync reads $SSH_ORIGINAL_COMMAND itself, so a fixed argv is
-    # all it needs. Note this CONFINES rsync to one subtree, which is a policy
-    # decision rather than a logging one -- leave it out unless you want that.
+    # all it needs. It limits the rsync transfers this route catches to one
+    # subtree and confines nobody: every other command still runs in the shell.
     # What it moves is recorded byte for byte unless you add `record: false`.
     # rsync:
     #   exec: [/usr/bin/rrsync, -no-del, /srv]

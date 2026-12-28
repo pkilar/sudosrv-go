@@ -101,13 +101,18 @@ local_storage:
 #                               # AND hostname are verified on every dial. This is
 #                               # stricter than sudo_logsrvd, which does not verify
 #                               # its relay peer by default. For a private CA,
-#                               # install it in the system trust store (or set
-#                               # SSL_CERT_FILE) rather than setting this to true.
+#                               # name it in tls_cacert_file (below) rather than
+#                               # setting this to true.
+#  # tls_cacert_file: "/etc/sudosrv/upstream-ca.pem"  # CA of the upstream's
+#                               # certificate. Unset, server.tls_cacert_file is
+#                               # used; with neither, the system trust store.
+#                               # With one named, nothing else is trusted.
 #  connect_timeout: 15s         # bounds the dial to the upstream only
 #  response_timeout: 30s        # how long an already-connected upstream may take
 #                               # to acknowledge a session. Too small a value
 #                               # fails the flush of a slow upstream, and the
 #                               # retry stores the session there a second time.
+#  # /tmp is only for trying the server out: the cache holds undelivered sessions.
 #  relay_cache_directory: "/tmp/sudosrv-cache"
 #  reconnect_attempts: -1
 
@@ -149,7 +154,7 @@ local_storage:
 #api:
 #  listen_address: "127.0.0.1:30345"
 #  auth_token_file: "/etc/sudosrv/api.token"  # preferred; file content is the bearer token
-#  # auth_token: "raw-token-here"             # alternative; inline (discouraged for prod)
+#  # auth_token: "<at least 32 characters>"   # alternative; inline (discouraged for prod)
 #  # tls_cert_file: "/etc/sudosrv/api.crt"    # optional TLS for the API listener
 #  # tls_key_file:  "/etc/sudosrv/api.key"
 #  # allow_plaintext_non_loopback: false      # true = plaintext HTTP off loopback, where

@@ -54,7 +54,7 @@ program if you want it to stay that way, and never to one for a shell or
 **A configuration from an earlier release may switch this off.** The example
 `logsh.yaml` used to set `log_stdin`, `log_stdout` and `log_stderr` to `false`, and
 an upgrade does not replace your file. Those lines keep their meaning, so a shell
-with no terminal stays unrecorded until you deletethem. `logsh -validate` warns
+with no terminal stays unrecorded until you delete them. `logsh -validate` warns
 while they are there. Before deleting them, check the log store has room.
 
 **Does not record:**
@@ -102,7 +102,7 @@ Alongside the identity, tty and command fields sudo also sends, each session's
 **`runenv` is deliberately not the whole environment.** sudo can be configured
 to log it, and doing so here would be a privacy regression rather than a
 feature: an interactive login environment routinely carries API tokens, agent
-sockets and proxycredentials, and the transcript is written to a log store with
+sockets and proxy credentials, and the transcript is written to a log store with
 a wider audience than the session had. TZ is there because without it every
 timestamp in a replay renders in whatever timezone the person replaying it
 happens to be in, which is a real problem when reconstructing an incident across
@@ -232,7 +232,7 @@ what replaces it:
 
 **The package upgrade does not stop for this.** `%post` / `postinst` /
 `post_upgrade` all run `logsh-install.sh verify` (`-validate` and
-`-selftest`) against whatever configis already on disk and print a loud
+`-selftest`) against whatever config is already on disk and print a loud
 warning naming every offending key above and its replacement -- but the
 scriptlet only warns. It does not fail the transaction, so `dnf upgrade`,
 `apt upgrade` and `pacman -Syu` all report success regardless, and an
@@ -779,7 +779,7 @@ packaged and `make` builds are static and ignore them.
   `ServerHello` is not used; the next one in `log_servers` is tried.
 - **Progress.** Every read and write on the connection is bounded by
   `response_timeout` (the connect and TLS handshake by `connect_timeout`). A
-  server that stops reading isa recording failure after that long, handled by
+  server that stops reading is a recording failure after that long, handled by
   `fail_closed` as below.
 - **Acknowledgement before anything is deleted.** A commit point shows that the
   I/O of a session is stored, not that its exit is: the exit adds no session
@@ -851,7 +851,7 @@ process and can send either; the journal is then left as `*.v2.journal`, for
 ### Recording that fails during a session
 
 A session does not carry on unnoticed once part of it could not be recorded: a
-write to the journalfails (a full or broken spool), or the connection of a
+write to the journal fails (a full or broken spool), or the connection of a
 streamed session does.
 
 | `fail_closed` | What happens |
