@@ -257,6 +257,10 @@ settings.
 - **A completed `timing` file** has the `iolog_mode` permissions without the write
   bits: `0400` by default, where it was `0440`. Set `iolog_mode: 0640` to keep
   group read access.
+- **Re-used files under root.** When a later session re-uses a directory, a
+  daemon run as root now gives a file that an earlier session left read-only
+  the `iolog_mode` permissions, as an unprivileged daemon already did. Before,
+  such a file kept the mode it had.
 - **`log.json` no longer has `alerts`, `sub_commands` or `restarts`.** Read
   `events.jsonl`. It now carries `server_peer` and `server_compressed`, and
   integer lists such as `rungids`.
