@@ -1090,9 +1090,21 @@ unless `listen_address` is on loopback, since every request carries the token.
 With TLS the floor is TLS 1.3. A certificate renewed in place is served from the next
 handshake, and SIGHUP reads the files again; changing their paths needs a restart.
 
-The API serves at most 64 connections at a time and closes any more. A request that
-fails authentication is logged at WARN with the peer's address, at most ten a minute,
-and its connection is closed.
+The API serves at most 64 connections at a time. A request without a valid token,
+whatever its path or method, is answered 401, logged at WARN with the peer's address
+(at most ten a minute), and its connection is closed. A connection that has not yet
+presented the token has 5 seconds to send its first request, and there are at most 32
+such connections: a new one closes the oldest. Connections that have presented the
+token are never closed to make room; when 64 of them are open, a new one is closed.
+Failed TLS handshakes are logged at the same bounded rate.
+
+The token is the only thing between anyone who can reach the listener, which on the
+default loopback address is every local user, and the session list. A peer without it
+cannot keep you out by holding connections open, but it can delay you: your
+connection is closed if 32 newer ones arrive before your token does, so a peer that
+opens them fast enough, thousands a second, can make a client fail and have to try
+again for as long as it goes on. Restrict access to the port, with a firewall rule
+matching the user for loopback, where that matters.
 
 ### Endpoints
 

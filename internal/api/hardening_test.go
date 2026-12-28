@@ -262,10 +262,12 @@ func TestCertificateSource(t *testing.T) {
 		t.Errorf("a TLS 1.2 handshake succeeded with serial %d", serial)
 	}
 
-	for range maxConnections {
-		dial(t, addr)
+	for i := range maxConnections {
+		conn := tls.Client(dial(t, addr), &tls.Config{RootCAs: roots, ServerName: "localhost"})
+		if status, err := request(conn); err != nil || status != http.StatusOK {
+			t.Fatalf("TLS connection %d of %d: status %d, %v", i+1, maxConnections, status, err)
+		}
 	}
-	// Those are accepted in the order they were made, ahead of this one.
 	if _, err := handshake(0); err == nil {
 		t.Error("a TLS connection beyond the cap completed its handshake")
 	}

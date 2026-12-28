@@ -15,6 +15,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"log/slog"
 	"maps"
 	"net"
@@ -51,6 +52,11 @@ type Server struct {
 	// in place of the files Listen would read once.
 	getCertificate func(*tls.ClientHelloInfo) (*tls.Certificate, error)
 	authFailures   eventlog.LogLimiter
+	// What net/http reports, which a peer can provoke as often as it likes:
+	// failed TLS handshakes, and everything else, counted apart so that the one
+	// cannot crowd the other out.
+	handshakeErrors eventlog.LogLimiter
+	serverErrors    eventlog.LogLimiter
 }
 
 // NewServer validates the configuration, loads the bearer token, and prepares
@@ -70,24 +76,64 @@ func NewServer(cfg config.APIConfig, registry *sessions.Registry) (*Server, erro
 	s := &Server{cfg: cfg, registry: registry, tokenHash: sha256.Sum256([]byte(token))}
 
 	mux := http.NewServeMux()
-	mux.HandleFunc("GET /api/v1/sessions", s.authMW(s.handleList))
-	mux.HandleFunc("GET /api/v1/sessions/{id}", s.authMW(s.handleGet))
-	mux.HandleFunc("GET /api/v1/relay", s.authMW(s.handleRelay))
+	mux.HandleFunc("GET /api/v1/sessions", s.handleList)
+	mux.HandleFunc("GET /api/v1/sessions/{id}", s.handleGet)
+	mux.HandleFunc("GET /api/v1/relay", s.handleRelay)
 
 	s.httpSrv = &http.Server{
-		Addr:    cfg.ListenAddress,
-		Handler: limitBody(mux),
-		// Header timeout protects against slow-header slowloris; the broader
+		Addr: cfg.ListenAddress,
+		// Authentication comes before routing, so that a peer without the token
+		// gets the same answer, and loses its connection, whatever it asks.
+		Handler:                      limitBody(s.authMW(mux)),
+		DisableGeneralOptionsHandler: true, // "OPTIONS *" is no exception
+		ConnContext:                  withLimitConn,
+		ErrorLog:                     log.New(serverErrorLog{s}, "", 0),
+		// Header timeout protects against slow-header slowloris, and is how
+		// long a connection has to send its first request; the broader
 		// ReadTimeout/WriteTimeout cover slow-body and slow-receiver clients
 		// after the headers are consumed. MaxHeaderBytes caps a giant header
 		// flood before we allocate per-request buffers.
-		ReadHeaderTimeout: 10 * time.Second,
+		ReadHeaderTimeout: readHeaderTimeout,
 		ReadTimeout:       15 * time.Second,
 		WriteTimeout:      30 * time.Second,
 		IdleTimeout:       60 * time.Second,
 		MaxHeaderBytes:    1 << 14, // 16 KiB; default 1 MiB is excessive for an admin API
 	}
 	return s, nil
+}
+
+// readHeaderTimeout bounds the TLS handshake, and then the request line and
+// headers. A client of this API sends them at once.
+const readHeaderTimeout = 5 * time.Second
+
+type limitConnKey struct{}
+
+// withLimitConn lets the authentication of a request find its connection.
+func withLimitConn(ctx context.Context, conn net.Conn) context.Context {
+	if secured, ok := conn.(*tls.Conn); ok {
+		conn = secured.NetConn()
+	}
+	if limited, ok := conn.(*limitConn); ok {
+		ctx = context.WithValue(ctx, limitConnKey{}, limited)
+	}
+	return ctx
+}
+
+// serverErrorLog passes what net/http reports on to the daemon's log, at a
+// bounded rate.
+type serverErrorLog struct{ s *Server }
+
+func (w serverErrorLog) Write(p []byte) (int, error) {
+	message := strings.TrimSuffix(string(p), "\n")
+	limiter := &w.s.serverErrors
+	if strings.HasPrefix(message, "http: TLS handshake error") {
+		limiter = &w.s.handshakeErrors
+	}
+	if suppressed, ok := limiter.Allow(); ok {
+		slog.Warn("Management API server error",
+			"error", eventlog.EscapeInvalidUTF8(message), "suppressed", suppressed)
+	}
+	return len(p), nil
 }
 
 // limitBody wraps every request body in a MaxBytesReader. The API is GET-only,
@@ -189,8 +235,8 @@ func (s *Server) Shutdown(ctx context.Context) error {
 // equal-length inputs (the raw compare leaks "your token is wrong length"
 // via early return) and b) timing is independent of how long the attacker's
 // guess happens to be.
-func (s *Server) authMW(next http.HandlerFunc) http.HandlerFunc {
-	return func(w http.ResponseWriter, r *http.Request) {
+func (s *Server) authMW(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		const prefix = "Bearer "
 		h := r.Header.Get("Authorization")
 		if !strings.HasPrefix(h, prefix) {
@@ -202,8 +248,11 @@ func (s *Server) authMW(next http.HandlerFunc) http.HandlerFunc {
 			s.refuse(w, r, "invalid token")
 			return
 		}
-		next(w, r)
-	}
+		if conn, ok := r.Context().Value(limitConnKey{}).(*limitConn); ok {
+			conn.authenticated()
+		}
+		next.ServeHTTP(w, r)
+	})
 }
 
 // refuse answers a request that failed authentication and records who sent it.
@@ -213,7 +262,9 @@ func (s *Server) refuse(w http.ResponseWriter, r *http.Request, reason string) {
 		slog.Warn("Management API authentication failed",
 			"remote_addr", r.RemoteAddr, "reason", reason, "suppressed", suppressed)
 	}
-	// An unauthenticated peer does not get to keep one of the connections.
+	// A peer without the token does not get to keep one of the connections.
+	// Every request passes here before it is routed, so there is no path or
+	// method that leaves it one.
 	w.Header().Set("Connection", "close")
 	writeError(w, http.StatusUnauthorized, reason)
 }
