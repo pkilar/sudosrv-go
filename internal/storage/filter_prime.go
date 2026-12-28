@@ -72,8 +72,8 @@ type ttyRecord struct {
 // latest records are kept, so neither the reading nor the memory grows with the
 // length of the recording. A prompt stays armed however much output follows it,
 // so where more than the budget allows has followed the last newline, the
-// filter is armed without looking, holding the output that ends at the resume
-// point for a prompt split across it.
+// filter is armed without looking, and allows for every tail it may have held
+// at the resume point, for a prompt split across it.
 //
 // If the recording cannot be read, f is left armed. Masking a line that was not
 // a password is the safe failure.
@@ -116,16 +116,16 @@ func (f *PasswordFilter) primeWithin(ctx context.Context, root *os.Root, end int
 		}
 	}
 
-	// Arm, with what the resumed output will be searched with. It is read
+	// Arm, with what the resumed output may be searched with. It is read
 	// whatever the budget: an empty tail would miss a prompt split across the
 	// resume point once a newline had disarmed the filter.
 	res.capped = true
 	f.arm()
-	tail, err := r.window(r.outEnd)
+	window, err := r.window(r.outEnd)
 	if err != nil {
 		return res, err
 	}
-	f.adopt(true, tail)
+	f.armForAnyTail(window)
 	return res, nil
 }
 
@@ -508,7 +508,25 @@ func (f *PasswordFilter) adopt(filtering bool, tail []byte) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.isFiltering = filtering
-	f.tail = append(f.tail[:0], tail...)
+	f.tail, f.others = append(f.tail[:0], tail...), nil
+}
+
+// armForAnyTail arms the filter where the state at the resume point could not be
+// settled. window is the output that ends there. The rolling tail held some end
+// of it, depending on where a prompt last showed, and no one of them serves for
+// the rest: a tail that is too long can put a word character in front of a
+// prompt that a pattern wants at a word boundary, and one that is too short can
+// lack the start of a prompt. So each is allowed for, which masks at least what
+// the filter would have.
+func (f *PasswordFilter) armForAnyTail(window []byte) {
+	tails := make([][]byte, 0, len(window)+1)
+	for i := range len(window) + 1 {
+		tails = append(tails, bytes.Clone(window[i:]))
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.isFiltering = true
+	f.hold(tails)
 }
 
 // arm starts masking input, as a password prompt does.

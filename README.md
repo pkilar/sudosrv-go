@@ -1107,9 +1107,10 @@ part of the terminal streams, and reads `timing` a line at a time, so a restart
 takes no more memory for a long recording than for a short one. It searches at
 most about 4 MiB of terminal traffic: if more than that followed the last
 entered line, the server does not look for a prompt in it. It masks input until
-the next newline, with a warning in the server log, and still remembers the
-last of the stored output, so that a prompt split across the resume point is
-recognised. If the stored streams are shorter than `timing` says, it masks
+the next newline, with a warning in the server log. It still recognises a prompt
+split across the resume point: not knowing how much of the stored output was
+part of it, it allows for every amount up to 128 bytes, and may mask a line that
+the uninterrupted session would not have. If the stored streams are shorter than `timing` says, it masks
 input until the next newline too. `sudo_logsrvd` starts a restarted session
 with nothing armed.
 

@@ -3,8 +3,10 @@
 package storage
 
 import (
+	"bytes"
 	"fmt"
 	"regexp"
+	"slices"
 	"sync"
 )
 
@@ -34,6 +36,9 @@ type PasswordFilter struct {
 	patterns    []*regexp.Regexp
 	tail        []byte // rolling tail of recent output to catch split prompts
 	isFiltering bool
+	// others holds what else the rolling tail may be, after a restart that
+	// could not tell. A prompt seen behind any of them arms the filter.
+	others [][]byte
 }
 
 // DefaultPromptPatterns is the built-in prompt set: common password /
@@ -123,11 +128,23 @@ func (f *PasswordFilter) CheckOutput(data []byte) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 
+	if len(f.others) > 0 {
+		f.checkEveryTail(data)
+		return
+	}
+	var prompted bool
+	f.tail, prompted = f.follow(f.tail, data)
+	f.isFiltering = f.isFiltering || prompted
+}
+
+// follow returns what the rolling tail holds once data has followed tail,
+// written over tail's array, and whether a password prompt showed.
+func (f *PasswordFilter) follow(tail, data []byte) ([]byte, bool) {
 	// Build the raw window: previous tail + current data.
 	raw := data
-	if len(f.tail) > 0 {
-		raw = make([]byte, 0, len(f.tail)+len(data))
-		raw = append(raw, f.tail...)
+	if len(tail) > 0 {
+		raw = make([]byte, 0, len(tail)+len(data))
+		raw = append(raw, tail...)
 		raw = append(raw, data...)
 	}
 
@@ -137,19 +154,51 @@ func (f *PasswordFilter) CheckOutput(data []byte) {
 	search := csiPattern.ReplaceAll(raw, nil)
 	for _, pattern := range f.patterns {
 		if pattern.Match(search) {
-			f.isFiltering = true
 			// Clear the tail on a match so the next prompt doesn't keep firing
 			// on the stale window; input will flip filtering off on newline.
-			f.tail = f.tail[:0]
-			return
+			return tail[:0], true
 		}
 	}
 
 	// Preserve the last tailWindowSize bytes of raw data for the next call.
-	if len(raw) > tailWindowSize {
-		raw = raw[len(raw)-tailWindowSize:]
+	return append(tail[:0], lastWindow(raw)...), false
+}
+
+// lastWindow returns as much of the end of data as the rolling tail holds.
+func lastWindow(data []byte) []byte {
+	return data[max(len(data)-tailWindowSize, 0):]
+}
+
+// checkEveryTail is CheckOutput while the rolling tail may be one of several.
+// The tails come to agree once a prompt has shown behind each of them or a full
+// window of output has followed, and the filter is then as it ever was.
+func (f *PasswordFilter) checkEveryTail(data []byte) {
+	tails := append(f.others, f.tail)
+	if len(data) > primeBudget/len(tails) {
+		// Too much to search once for each. Arm for it without looking, and
+		// keep the two tails it can leave: none, or its own end.
+		f.isFiltering = true
+		tails = [][]byte{nil, bytes.Clone(lastWindow(data))}
+	} else {
+		for i := range tails {
+			var prompted bool
+			tails[i], prompted = f.follow(tails[i], data)
+			f.isFiltering = f.isFiltering || prompted
+		}
 	}
-	f.tail = append(f.tail[:0], raw...)
+	f.hold(tails)
+}
+
+// hold sets the tails the rolling tail may be, dropping repeats. The first is
+// the one kept in tail.
+func (f *PasswordFilter) hold(tails [][]byte) {
+	seen := make(map[string]bool, len(tails))
+	tails = slices.DeleteFunc(tails, func(tail []byte) bool {
+		repeat := seen[string(tail)]
+		seen[string(tail)] = true
+		return repeat
+	})
+	f.tail, f.others = tails[0], tails[1:]
 }
 
 // FilterInput masks input bytes while filtering is active. A carriage return
@@ -189,7 +238,7 @@ func (f *PasswordFilter) FilterInput(data []byte) []byte {
 func (f *PasswordFilter) Reset() {
 	f.mu.Lock()
 	f.isFiltering = false
-	f.tail = f.tail[:0]
+	f.tail, f.others = f.tail[:0], nil
 	f.mu.Unlock()
 }
 
