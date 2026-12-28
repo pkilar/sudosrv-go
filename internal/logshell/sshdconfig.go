@@ -4,6 +4,9 @@ package logshell
 
 import (
 	"bufio"
+	"cmp"
+	"errors"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"strings"
@@ -32,31 +35,58 @@ const SshdConfigPath = "/etc/ssh/sshd_config"
 // caller is reporting on a host's configuration, and being unable to see it is
 // not the same as the host being misconfigured.
 func SftpSubsystem(configPath string) (string, error) {
-	return sftpSubsystem(configPath, filepath.Dir(configPath), 0)
+	var command string
+	err := walkSshdConfig(configPath, func(keyword string, args []string) bool {
+		// sshd keeps the FIRST value it obtains for a keyword.
+		if keyword == "subsystem" && len(args) >= 2 && strings.EqualFold(args[0], "sftp") {
+			command = strings.Join(args[1:], " ")
+			return true
+		}
+		return false
+	})
+	if command != "" || errors.Is(err, fs.ErrNotExist) || errors.Is(err, fs.ErrPermission) {
+		return command, nil
+	}
+	return "", err
 }
 
-func sftpSubsystem(path, base string, depth int) (string, error) {
-	if depth >= sshdIncludeMaxDepth {
-		return "", nil
-	}
-	f, err := os.Open(path) // #nosec G304 -- an operator-supplied config path
-	if err != nil {
-		return "", nil
-	}
-	defer func() { _ = f.Close() }()
-
-	sc := bufio.NewScanner(f)
-	for sc.Scan() {
-		fields := strings.Fields(sc.Text())
-		if len(fields) == 0 || strings.HasPrefix(fields[0], "#") {
-			continue
+// walkSshdConfig gives visit each directive of the configuration at path, and
+// of what it includes, in the order sshd reads them, until visit returns true.
+// The keyword is in lower case, as sshd matches it. What cannot be read is
+// passed over, and the first such failure returned.
+func walkSshdConfig(path string, visit func(keyword string, args []string) bool) error {
+	base := filepath.Dir(path)
+	var first error
+	var walk func(path string, depth int) (stopped bool)
+	walk = func(path string, depth int) bool {
+		if depth >= sshdIncludeMaxDepth {
+			return false
 		}
-		// sshd keywords are case-insensitive; their arguments are not.
-		switch strings.ToLower(fields[0]) {
-		case "include":
-			// Include is processed where it appears, and sshd keeps the FIRST
-			// value it obtains for a keyword -- so a Subsystem inside an include
-			// above a later Subsystem line is the one that takes effect.
+		f, err := os.Open(path) // #nosec G304 -- an operator-supplied config path
+		if err != nil {
+			first = cmp.Or(first, err)
+			return false
+		}
+		defer func() { _ = f.Close() }()
+
+		sc := bufio.NewScanner(f)
+		for sc.Scan() {
+			fields := strings.Fields(sc.Text())
+			if len(fields) == 0 || strings.HasPrefix(fields[0], "#") {
+				continue
+			}
+			// "Keyword=value" is accepted as well as "Keyword value".
+			if keyword, value, ok := strings.Cut(fields[0], "="); ok {
+				fields = append([]string{keyword, value}, fields[1:]...)
+			}
+			keyword := strings.ToLower(fields[0])
+			if keyword != "include" {
+				if visit(keyword, fields[1:]) {
+					return true
+				}
+				continue
+			}
+			// Include is processed where it appears.
 			for _, pattern := range fields[1:] {
 				if !filepath.IsAbs(pattern) {
 					pattern = filepath.Join(base, pattern)
@@ -66,18 +96,17 @@ func sftpSubsystem(path, base string, depth int) (string, error) {
 					continue
 				}
 				for _, m := range matches {
-					if got, _ := sftpSubsystem(m, base, depth+1); got != "" {
-						return got, nil
+					if walk(m, depth+1) {
+						return true
 					}
 				}
 			}
-		case "subsystem":
-			if len(fields) >= 3 && strings.EqualFold(fields[1], "sftp") {
-				return strings.Join(fields[2:], " "), nil
-			}
 		}
+		first = cmp.Or(first, sc.Err())
+		return false
 	}
-	return "", sc.Err()
+	walk(path, 0)
+	return first
 }
 
 // knownSftpServerPaths are where the distributions put the sftp-server binary.

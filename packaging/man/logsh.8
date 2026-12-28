@@ -145,7 +145,16 @@ These are accepted only when the binary is invoked under its own name.
 .TP
 .B \-validate
 Parse and validate the configuration and exit. Reports unsafe permissions,
-unresolvable shells, and settings that would leave a session unrecorded.
+unresolvable shells, and settings that would leave a session unrecorded. Where
+.I sshd_config
+forces
+.BR logsh\-entry ,
+or the configuration has a
+.I force_command
+section, it also names each account in
+.I record_users
+whose shell (zsh, csh, tcsh, fish, and possibly bash) runs a startup file of
+the account's before the forced command reaches logsh.
 .TP
 .B \-selftest
 Check that this host can actually run logsh: the configuration loads, the

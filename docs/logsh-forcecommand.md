@@ -21,9 +21,11 @@ Match User root
     ForceCommand /usr/sbin/logsh-entry
 ```
 
-`ForceCommand` runs before any user code, ignores the command the client asked
-for and `~/.ssh/rc`, and applies to shell, command **and subsystem** execution.
-No client option or dotfile overrides it.
+`ForceCommand` replaces the command the client asked for, skips `~/.ssh/rc`, and
+applies to shell, command **and subsystem** execution. No client option changes
+that. **It does not stop the account's own shell startup files running first**:
+`sshd` starts the forced command as `$SHELL -c /usr/sbin/logsh-entry`, and
+[some shells read a file of the account's before that](#shell-startup-files-run-before-the-recorder).
 
 **root's `/etc/passwd` entry is not touched.** That is the point of doing it this
 way rather than making logsh root's login shell: console login, serial and IPMI,
@@ -62,6 +64,50 @@ Match User root
     PermitTTY            yes
 ```
 
+### Shell startup files run before the recorder
+
+`sshd` runs a forced command through the shell in the account's passwd entry.
+What that shell reads before `-c` runs **ahead of logsh, unrecorded**, and can
+`exec` something else in its place or prepare the environment the recorder
+starts in. The file belongs to the account, so one recorded session is enough to
+write it, and every later login can then go unrecorded.
+
+| Account's shell | Read before the forced command |
+|---|---|
+| `zsh` | `~/.zshenv`, always (and `/etc/zshenv`) |
+| `csh`, `tcsh` | `~/.cshrc` or `~/.tcshrc`, always |
+| `fish` | `~/.config/fish/config.fish`, always |
+| `bash` | `~/.bashrc`, if bash was built with `SSH_SOURCE_BASHRC` (several distributions do). This cannot be detected from outside: assume it |
+| `sh`, `dash`, `bash` run as `sh` | nothing |
+
+logsh cannot close this from inside: it has not started yet. For an account
+that **must** be recorded, either:
+
+- record it in [login-shell mode](logsh-deployment.md) instead, so that `sshd`
+  starts the command through logsh itself; or
+- give it a root-owned shell that reads no file of its own, and name the shell
+  people should get, which then starts inside the recording:
+
+  ```sh
+  usermod -s /bin/sh root        # sshd runs: /bin/sh -c /usr/sbin/logsh-entry
+  ```
+
+  ```yaml
+  force_command:
+    shell: /bin/bash             # what the recorded session runs
+  ```
+
+  Console logins and `su -` then get `/bin/sh` too.
+
+Keep `PermitUserEnvironment` at its default, `no`, and `AcceptEnv` free of
+`BASH_ENV`, `ENV`, `ZDOTDIR` and `HOME`: each chooses what a shell reads.
+
+`logsh -validate` warns for every account in `record_users` whose shell is one of
+the above, when it can see that the forced command is in use: `sshd_config`
+forces `logsh-entry`, or `logsh.yaml` has a `force_command` section. It cannot see
+a `force-command` carried only by a certificate, or the shells of accounts that
+are not in `/etc/passwd`.
+
 Deploy this the way you deploy any `sshd_config` change and no other way:
 package it, gate it on `sshd -t`, **reload rather than restart**, canary one
 host, then stage the rollout. A `ForceCommand` pointing at a missing binary makes
@@ -98,6 +144,10 @@ Three things to know:
   before issuing certificates with `force-command`.
 - **Keep the path stable.** `/usr/sbin/logsh-entry`, never a versioned path:
   rotating the forced command means reissuing certificates.
+- **`~/.ssh/rc` still runs under a certificate's `force-command`**, unlike
+  `sshd_config`'s, unless the certificate lacks `permit-user-rc` (`-O clear`
+  above removes it) or `sshd` has `PermitUserRC no`. Shell startup files run first
+  either way.
 
 Unknown critical options cause a certificate to be *refused* rather than ignored,
 so this fails closed on an sshd too old to understand it.

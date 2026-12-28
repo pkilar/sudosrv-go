@@ -353,6 +353,12 @@ func deliverSpool(ctx context.Context, cfg *logshell.Config) int {
 // home directory: the ownership complaint is expected there and can be read past,
 // while the syntax error two lines down is the thing they actually needed to see.
 // A single early return would have hidden the second behind the first.
+// The host files runValidate reads, variables so that a test can name its own.
+var (
+	sshdConfigPath = logshell.SshdConfigPath
+	passwdPath     = logshell.PasswdPath
+)
+
 func runValidate(path string) int {
 	rc := exitOK
 
@@ -362,7 +368,7 @@ func runValidate(path string) int {
 		rc = exitConfig
 	} else {
 		fmt.Printf("ok    content: %s parses and validates\n", path)
-		for _, w := range cfg.Warnings() {
+		for _, w := range append(cfg.Warnings(), cfg.ForcedCommandWarnings(sshdConfigPath, passwdPath)...) {
 			fmt.Fprintf(os.Stderr, "warn  %s\n", w)
 		}
 	}

@@ -839,6 +839,14 @@ Config and spooled journals are left in place deliberately.
   `ttyname`, which is what makes them correlatable.
 - **`$SHELL`** is rewritten to the real shell before exec, so vim's `:sh`, tmux
   and screen do not each start a nested recorder.
+- **Files the account controls, around the recorder.** With logsh as the login
+  shell, `sshd` starts everything through logsh, and the wrapped shell reads its
+  startup files inside the session. Two things remain. `~/.ssh/rc` runs at each
+  login as a separate command before the session: it goes through logsh and its
+  streams are recorded, but the script itself is not, so set `PermitUserRC no`
+  for recorded accounts. On the forced-command path the account's shell reads its
+  files **before** logsh starts; see
+  [the forced-command guide](logsh-forcecommand.md#shell-startup-files-run-before-the-recorder).
 - **NSS accounts.** logsh is built `CGO_ENABLED=0` so a broken dynamic linker
   cannot make a login shell unexecutable. `os/user` then cannot consult NSS, so
   list LDAP/SSSD accounts in `record_users` by **numeric uid**, not by name, or
