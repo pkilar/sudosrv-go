@@ -127,8 +127,8 @@ documentation. (These are distinct from the conformance IDs in `docs/logsrvd-ref
 ## 6. Executive summary
 
 <!-- status:begin -->
-71 threats were registered by the audit. Their state now: 68 fixed, 1 partly fixed, 0 open, 2 open by design
-(these need a design change or a deployment control, not a patch) and 0 accepted for compatibility with the C
+71 threats were registered by the audit. Their state now: 63 fixed, 3 partly fixed, 0 open, 3 open by design
+(these need a design change or a deployment control, not a patch) and 2 accepted for compatibility with the C
 server. The Status column of the register in section 7 is current. The takeaways below and sections 8 and 9
 describe the code as it was audited, so that each fix can be read against the fault it closes; the protections
 that were checked and hold are listed in section 10.
@@ -137,8 +137,8 @@ that were checked and hold are listed in section 10.
 |---|---|---|---|---|---|---|
 | Critical | 2 | 2 | 0 | 0 | 0 | 0 |
 | High | 23 | 21 | 0 | 0 | 2 | 0 |
-| Medium | 28 | 27 | 1 | 0 | 0 | 0 |
-| Low | 18 | 18 | 0 | 0 | 0 | 0 |
+| Medium | 28 | 26 | 1 | 0 | 1 | 0 |
+| Low | 18 | 14 | 2 | 0 | 0 | 2 |
 <!-- status:end -->
 
 What an operator should take from the audit (as found; the Status column says what has changed since):
@@ -187,7 +187,7 @@ later change in this series closes the rest, or the row says what remains.
 | CONN-5 | T | Winsize and suspend delays, and negative rows/cols, are not validated: one record yields a timing line sudoreplay cannot parse and everything after it is hidden; in relay mode it drives elapsed time backwards | A2, A3 | Medium | Fixed | `handler.go:410-430`; `storage/session.go:1557-1596` |
 | CONN-6 | T,S | Duplicate info keys and unexpected value types bypass the length bounds (which cover only the values of 11 known keys: the number of entries and key lengths are limited only by the 2 MiB frame); the event line and `log.json` can disagree; a client can pre-seed server-owned keys such as `exit_value` | A2 | Medium | Fixed | `handler.go:971-1006`; `storage/session.go:1240-1260` |
 | CONN-7 | D | A peer that connects and stays silent holds a connection slot forever (no deadline before the first message); 4 header bytes make the server allocate 2 MiB | A1 | Medium | Fixed | `server.go:264-282`; `internal/protocol/processor.go:181-193` |
-| CONN-8 | S | No authenticated identity is bound to a record or to a restart: any accepted peer may claim any `submithost`/`submituser`; peer address and certificate subject are not stored with the session | A2 | Medium | Fixed | `handler.go:875-915, 996-1015` |
+| CONN-8 | S | No authenticated identity is bound to a record or to a restart: any accepted peer may claim any `submithost`/`submituser`; peer address and certificate subject are not stored with the session | A2 | Medium | Fixed · the record names the client; `tls_check_submithost` is opt-in | `handler.go:875-915, 996-1015` |
 | CONN-9 | D,R | Context cancellation does not unblock a handler waiting in `Read`: shutdown always runs into the 30 s timeout and sessions are never `Close`d (compressed streams lose their gzip trailer) | A8 | Medium | Fixed | `handler.go:232-290`; `server.go:347-377` |
 
 ### Local store (STOR)
@@ -197,16 +197,16 @@ later change in this series closes the rest, or the row says what remains.
 | STOR-1 | T,E | `RestartMessage` attaches a second writer to an active or unfinalised session and rewrites it from offset 0; `resume_point` is not validated (negative or missing means 0); no exclusivity, no peer binding; the second writer keeps its descriptors after finalisation and can erase `exit_value` | holder of `log_id`: A2, A5, syslog reader | **High** | Fixed | `storage/session.go:1841-2025` |
 | STOR-2 | T,R | UUID-hierarchy layout (`iolog_dir` or `iolog_file` empty) keeps 24 bits of the UUID as the whole leaf: sessions truncate each other | none, A1 | **High** | Fixed | `storage/session.go:853-863` |
 | STOR-3 | R | `alerts`, `sub_commands` and `restarts` are arrays of objects in `log.json`; sudo's parser rejects them, so the session neither replays nor lists in sudoreplay. One `AlertMessage` hides a session from review | A2, A3, none | **High** | Fixed | `storage/session.go:1612-1663, 2008-2017` |
-| STOR-4 | D | Per-session metadata is unbounded and the whole `log.json` is rewritten and fsynced on every alert or sub-command (60 MiB of alerts caused 1.8 GiB of writes) | A1, A2 | **High** | Fixed | `storage/session.go:1611-1665, 664-690` |
+| STOR-4 | D | Per-session metadata is unbounded and the whole `log.json` is rewritten and fsynced on every alert or sub-command (60 MiB of alerts caused 1.8 GiB of writes) | A1, A2 | **High** | Fixed · no per-session cap; growth is linear in what the client sends | `storage/session.go:1611-1665, 664-690` |
 | STOR-5 | R | Write and close failures are swallowed: the client still gets `log_id` or the final `commit_point`, and `timing` is set read-only (so the log looks complete) although the exit status or sub-command is not on disk | A8 | Medium | Fixed | `storage/session.go:1616-1670, 2051-2070` |
 | STOR-6 | T | Resume overwrites without truncating: stale half-lines stay in `timing` and replay stops there | A2, A8 | Medium | Fixed | `storage/session.go:1820-1837` |
 | STOR-7 | I | Restart starts with a fresh password filter: a password re-sent after the prompt is stored in clear and overwrites the masked bytes | A2, A8 | Medium | Fixed | `storage/session.go:1999-2005` |
 | STOR-8 | R | Integer-list info values (`rungids`, `submitgids`) are silently dropped from `log.json` | none | Medium | Fixed | `storage/session.go:1243-1257`; `internal/protocol/infomsg.go:27-37` |
 | STOR-9 | T | The `%{seq}` counter restarts from zero on an empty or legacy 4-byte `seq` file, and the leaf is not created exclusively, so new sessions truncate old ones | A8 | Medium | Fixed | `storage/session.go:1043-1117` |
-| STOR-10 | T | A template without `%{seq}`/`%{rand}`/`XXXXXX` lets one client overwrite another's completed session (re-used directories are truncated per file, `IOLOG-049`) | A2 | Low | Fixed | `storage/session.go:892-951, 380-448` |
+| STOR-10 | T | A template without `%{seq}`/`%{rand}`/`XXXXXX` lets one client overwrite another's completed session (re-used directories are truncated per file, `IOLOG-049`) | A2 | Low | Accepted (C parity) · warned at load | `storage/session.go:892-951, 380-448` |
 | STOR-11 | T | A session directory that is itself a symlink is followed out of the log root (`MkdirAll` and `os.OpenRoot` resolve the leaf); `os.Root` follows symlinks that stay inside the session directory; the `seq` file is opened by path and follows symlinks; `flock` does not exclude C's `lockf` | A4 with write access to the log tree | Low | Fixed | `storage/session.go:157, 1019-1033` |
 | STOR-12 | T | Restart checks the current `compress` setting, not the files; numbers above 2^53 change when `log.json` is reloaded; a `log.json` containing `null` panics; `timing` is finalised 0440 regardless of `iolog_mode` | A7, tamper | Low | Fixed | `storage/session.go:1002, 1903, 2017, 2065` |
-| STOR-13 | R | No fsync of stream or timing data before a `commit_point`: a host crash can lose acknowledged data | A8 | Low | Fixed | `storage/session.go` (`writeIoEntry`) |
+| STOR-13 | R | No fsync of stream or timing data before a `commit_point`: a host crash can lose acknowledged data | A8 | Low | Accepted (C parity) · `fsync_on_commit`, off by default, closes it | `storage/session.go` (`writeIoEntry`) |
 
 ### Relay (RLY)
 
@@ -222,7 +222,7 @@ later change in this series closes the rest, or the row says what remains.
 | RLY-8 | R | A session that ends without `ExitMessage` is not forwarded until the next daemon start and is then parked `*.incomplete`; no metric, API field or alert reports parked journals | A3, A8 | Medium | Fixed | `relay/session.go` (`run`, `flushFile`) |
 | RLY-9 | D | One retrying flush goroutine per completed session with no cap during an upstream outage | A8 | Medium | Fixed | `relay/session.go:336-399` |
 | RLY-10 | T | Relay restart trusts `resume_point`; orphan recovery races client restarts and can rename over a newer journal; reloading `upstream_host` or the cache directory is silently ineffective | A2, A7 | Low | Fixed | `relay/session.go:291-293, 736-749`; `server.go:206-213, 477-496` |
-| RLY-11 | S,I | The upstream is trusted: a false commit point retires the journal; `tls_skip_verify` can be switched on by reload without the startup warning; plaintext to a remote upstream is accepted silently | A6, A7 | Low | Fixed | `internal/logsrvclient/client.go`; `cmd/sudosrv/main.go:242-246` |
+| RLY-11 | S,I | The upstream is trusted: a false commit point retires the journal; `tls_skip_verify` can be switched on by reload without the startup warning; plaintext to a remote upstream is accepted silently | A6, A7 | Low | Partly fixed · warned; the upstream's word is still taken, as in sudo_logsrvd | `internal/logsrvclient/client.go`; `cmd/sudosrv/main.go:242-246` |
 
 ### Event log (EVT)
 
@@ -232,7 +232,7 @@ later change in this series closes the rest, or the row says what remains.
 | EVT-2 | R | Shutdown closes the event log before connections drain; events in that window are dropped without error | A8 | Medium | Fixed | `server.go:354-365` |
 | EVT-3 | R | Reconfiguring the sink (every SIGHUP, including logrotate's) races writers and drops events | A7, A8 | Medium | Fixed | `internal/eventlog/configure.go:167-177` |
 | EVT-4 | T | Split syslog records carry no "(command continued)" marker: a user-chosen cwd of about 950 bytes produces a second message that reads as a separate audit record; the cut also splits UTF-8 sequences | A3 | Medium | Fixed | `internal/eventlog/sink.go:162-183` |
-| EVT-5 | R,T | Write failures only warn, there is no fsync, an oversize datagram is dropped, `" ; "` inside a value reads as a field separator, and C1 control characters (U+0080 to U+009F) are not escaped | A3, A8 | Low | Fixed | `eventlog/sink.go:123-138, 209-226` |
+| EVT-5 | R,T | Write failures only warn, there is no fsync, an oversize datagram is dropped, `" ; "` inside a value reads as a field separator, and C1 control characters (U+0080 to U+009F) are not escaped | A3, A8 | Low | Partly fixed · the event log is still not synced to disk, as in sudo_logsrvd | `eventlog/sink.go:123-138, 209-226` |
 
 ### Listeners, TLS, reload, shutdown (SRV)
 
@@ -265,7 +265,7 @@ later change in this series closes the rest, or the row says what remains.
 | LSH-5 | R | Recording errors after session start are discarded: a server or relay restart, or a full spool, leaves the shell running unrecorded until logout; `fail_closed` has no effect mid-session | A3, A8 | **High** | Fixed | `logshell/relay.go:383, 414, 444`; `sink.go:541-572` |
 | LSH-6 | T,R | Recorder, journal and expiry enforcer run as the recorded uid: the user can replace the journal (a forged session is delivered as genuine), delete it, or kill, stop or ptrace the recorder; `PR_SET_DUMPABLE` is not cleared | A3 | **High** | Open (design) · partly hardened | `logshell/sink.go:258-320`; `expiry_session.go:125-187` |
 | LSH-7 | S,T | The loopback relay port is plaintext and unauthenticated: any local user can submit sessions under any identity (forwarded upstream with the host's credentials), or bind the port while the relay is down and swallow other users' transcripts | A4 | **High** | Open (design) · documented | `internal/logshell/config.go:213-219`; `sink.go:150-166` |
-| LSH-8 | R | The forced command is started through the account's `$SHELL -c`, so that shell's rc files (`~/.zshenv`; `~/.bashrc` on builds that source it under sshd) run first and can set `LOGSH_SESSION` or exec elsewhere. In login-shell mode `~/.ssh/rc` runs through logsh as a non-interactive command, so only its metadata is kept | A3 after one recorded edit | Medium | Fixed | `cmd/logsh/entry.go:134-144`; `docs/logsh-forcecommand.md:24-26` |
+| LSH-8 | R | The forced command is started through the account's `$SHELL -c`, so that shell's rc files (`~/.zshenv`; `~/.bashrc` on builds that source it under sshd) run first and can set `LOGSH_SESSION` or exec elsewhere. In login-shell mode `~/.ssh/rc` runs through logsh as a non-interactive command, so only its metadata is kept | A3 after one recorded edit | Medium | Open (design) · warned and documented; needs a deployment control | `cmd/logsh/entry.go:134-144`; `docs/logsh-forcecommand.md:24-26` |
 | LSH-9 | R,D | Invalid UTF-8, or truncation in the middle of a multi-byte character, in argv/cwd/SSH command makes the `AcceptMessage` unmarshalable: the session is refused (`fail_closed`) or runs unrecorded at the user's choice (fail-open, break-glass) | A3 | Medium | Fixed | `internal/logshell/record.go:305-417` |
 | LSH-10 | R | An empty or truncated config, a misspelled top-level key or a second YAML document is accepted and yields an empty `record_users`: nobody is recorded and nothing is logged | A7 | Medium | Fixed | `logshell/config.go:434-473` |
 | LSH-11 | D | The break-glass marker is not honoured when the configuration fails to load, which is the case it is documented for | A7 | Medium | Fixed | `cmd/logsh/main.go:69, 90, 222` |
@@ -676,6 +676,28 @@ at ", "session record may be incomplete and is not delivered; journal kept at ",
 - `LSH-13`: a tracer without privilege cannot follow a process through a set-id exec. `command_log_setid` exists for
   that reason: it chooses between letting the program go and refusing it its privilege. Command-level evidence that does
   not depend on this needs kernel audit.
+
+### Rows that a change narrows but does not close
+
+The Status column says so in each of these rows; they are collected here because the change made is a warning, an
+opt-in setting, or leaves one part as `sudo_logsrvd` has it.
+
+- `LSH-8` (open, deployment control): a forced command still starts through the account's shell, and a shell that reads
+  a file of the user's first can run something else in place of the recorder. `logsh -validate` warns for such accounts
+  and the guide says what to deploy: login-shell mode, or a root-owned shell that reads no user file.
+- `STOR-10` (accepted, C parity): a template with no `%{seq}`, `%{rand}` or `XXXXXX` still lets a later session
+  replace an earlier one at the same path. The server warns each time it loads such a configuration.
+- `STOR-13` (accepted, C parity): by default a commit point still means "handed to the operating system", so a host
+  crash can lose acknowledged data. `local_storage.fsync_on_commit` closes it at the cost of a sync per commit point.
+- `RLY-11` (partly fixed): unsafe relay settings are now warned about at startup and on reload, and TLS 1.2 is AEAD
+  only, but a relay still deletes a journal on the upstream's word that it is stored.
+- `EVT-5` (partly fixed): event records are whole, unambiguous and counted when undelivered, but the event log is still
+  not synced to disk.
+- `STOR-4` (fixed): events no longer cause `log.json` to be rewritten or held in memory. No per-session cap was added:
+  `events.jsonl` grows with what the client sends, as the stream files do.
+- `CONN-8` (fixed): the record names the client's address and verified certificate, and a restart is held to that
+  certificate. What a client says of `submituser` and `submithost` is still its own claim unless
+  `server.tls_check_submithost` is turned on.
 
 ## Appendix A: Assumptions & prerequisites
 
