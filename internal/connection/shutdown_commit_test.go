@@ -84,19 +84,19 @@ func commitModes() map[string]func(*testing.T) *config.Config {
 }
 
 // What a session stored since its last commit_point is acknowledged before the
-// client is told of the shutdown, as sudo_logsrvd's server_shutdown does.
+// client is told of the shutdown, short of the last record.
 func TestShutdownSendsAFinalCommitPoint(t *testing.T) {
 	cases := map[string]struct {
 		send []*pb.ClientMessage
 		want int32
 	}{
-		"output": {[]*pb.ClientMessage{bufferOf("ttyout", 2), bufferOf("stdout", 4), bufferOf("stderr", 8)}, 15},
+		"output": {[]*pb.ClientMessage{bufferOf("ttyout", 2), bufferOf("stdout", 4), bufferOf("stderr", 8)}, 7},
 		"window size and suspend": {[]*pb.ClientMessage{
 			winsizeOf(&pb.TimeSpec{TvNsec: 2000}, 24, 80),
 			suspendOf(&pb.TimeSpec{TvNsec: 4000}, "TSTP"),
-		}, 7},
+		}, 3},
 		"records that take no session time": {[]*pb.ClientMessage{
-			bufferOf("ttyout", 2), alertFor("seen"), rejectFor("sub-command"),
+			bufferOf("ttyout", 2), bufferOf("ttyout", 4), alertFor("seen"), rejectFor("sub-command"),
 		}, 3},
 	}
 	for mode, newConfig := range commitModes() {
@@ -159,7 +159,7 @@ func TestShutdownCommitPointOfAResumedSession(t *testing.T) {
 		if mode == "local, compress" {
 			continue // a compressed session cannot be resumed
 		}
-		for name, more := range map[string]int32{"nothing more": 0, "more recorded": 4} {
+		for name, more := range map[string][]int32{"nothing more": nil, "more recorded": {4, 8}} {
 			t.Run(mode+"/"+name, func(t *testing.T) {
 				cfg := newConfig(t)
 				first, _ := shutDownable(t, cfg, nil)
@@ -177,14 +177,14 @@ func TestShutdownCommitPointOfAResumedSession(t *testing.T) {
 						t.Fatalf("restart reply = %v, want the log_id", reply)
 					}
 				}
-				if more > 0 {
-					lh.send(t, winsizeOf(&pb.TimeSpec{TvNsec: more * 1000}, 24, 80))
+				for _, micros := range more {
+					lh.send(t, winsizeOf(&pb.TimeSpec{TvNsec: micros * 1000}, 24, 80))
 				}
 				handled(t, lh)
 
 				shutDown()
-				if more > 0 {
-					requireCommit(t, lh, 1+more)
+				if more != nil {
+					requireCommit(t, lh, 1+more[0])
 				}
 				requireShutdownNotice(t, lh)
 			})
@@ -192,16 +192,15 @@ func TestShutdownCommitPointOfAResumedSession(t *testing.T) {
 	}
 }
 
-// With fsync_on_commit the name of a stream file made since the last
-// commit_point is not yet on disk, so what is in that file is not acknowledged.
-func TestShutdownCommitPointStopsBeforeAStreamFileNotYetNamedOnDisk(t *testing.T) {
+// A stream file first written since the last commit_point is named on disk when
+// the session is closed, so the commit_point of a shutdown covers it, with
+// fsync_on_commit or without.
+func TestShutdownCommitPointCoversANewStreamFile(t *testing.T) {
 	for _, stream := range []string{"stdin", "ttyin"} {
 		for _, fsync := range []bool{true, false} {
 			name := stream
-			want := int32(1 + 2 + 4 + 8)
 			if fsync {
 				name += ", fsync"
-				want = 1 + 2
 			}
 			t.Run(name, func(t *testing.T) {
 				lh, shutDown := shutDownable(t, localCommitConfig(t, fsync, false), nil)
@@ -212,7 +211,7 @@ func TestShutdownCommitPointStopsBeforeAStreamFileNotYetNamedOnDisk(t *testing.T
 				handled(t, lh)
 
 				shutDown()
-				requireCommit(t, lh, want)
+				requireCommit(t, lh, 1+2+4)
 				requireShutdownNotice(t, lh)
 			})
 		}
@@ -226,6 +225,7 @@ func TestShutdownClosesTheSessionBeforeAcknowledgingIt(t *testing.T) {
 	lh, shutDown := shutDownable(t, cfg, nil)
 	startRecording(t, lh)
 	lh.send(t, bufferOf("ttyout", 2))
+	lh.send(t, bufferOf("ttyout", 4))
 	handled(t, lh)
 
 	shutDown()
@@ -245,15 +245,16 @@ func TestShutdownClosesTheSessionBeforeAcknowledgingIt(t *testing.T) {
 		t.Fatalf("gzip: %v", err)
 	}
 	// A stream cut off before its trailer is an unexpected EOF.
-	if got, err := io.ReadAll(reader); err != nil || string(got) != "data\ndata\n" {
-		t.Errorf("ttyout = %q, %v; want both buffers and the gzip trailer", got, err)
+	if got, err := io.ReadAll(reader); err != nil || string(got) != "data\ndata\ndata\n" {
+		t.Errorf("ttyout = %q, %v; want all three buffers and the gzip trailer", got, err)
 	}
 	requireShutdownNotice(t, lh)
 }
 
-// commitScript is a session that acknowledges its first buffer and takes the
-// second without a reply, as a real one does.
-func commitScript(third func() error, closeErr error) *mockSessionHandler {
+// commitScript is a session that acknowledges its first buffer and takes those
+// after it without a reply, as a real one does. The one numbered failAt, if any,
+// ends in fail instead.
+func commitScript(failAt int, fail func() error, closeErr error) *mockSessionHandler {
 	buffers := 0
 	return &mockSessionHandler{
 		HandleClientFn: func(msg *pb.ClientMessage) (*pb.ServerMessage, error) {
@@ -263,10 +264,10 @@ func commitScript(third func() error, closeErr error) *mockSessionHandler {
 			switch buffers++; buffers {
 			case 1:
 				return &pb.ServerMessage{Type: &pb.ServerMessage_CommitPoint{CommitPoint: &pb.TimeSpec{TvNsec: 1000}}}, nil
-			case 2:
-				return nil, nil
+			case failAt:
+				return nil, fail()
 			}
-			return nil, third()
+			return nil, nil
 		},
 		CloseFn: func() error { return closeErr },
 	}
@@ -284,10 +285,11 @@ func scripted(session *mockSessionHandler) func(*Handler) {
 // failed to store a message, even as the server shuts down.
 func TestShutdownSendsNoCommitPointForWhatMayNotBeStored(t *testing.T) {
 	t.Run("close fails", func(t *testing.T) {
-		session := commitScript(nil, errors.New("disk full"))
+		session := commitScript(0, nil, errors.New("disk full"))
 		lh, shutDown := shutDownable(t, templatedLocalConfig(t), scripted(session))
 		startRecording(t, lh)
 		lh.send(t, bufferOf("ttyout", 2))
+		lh.send(t, bufferOf("ttyout", 4))
 		handled(t, lh)
 
 		shutDown()
@@ -306,12 +308,13 @@ func TestShutdownSendsNoCommitPointForWhatMayNotBeStored(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			var shutDown context.CancelFunc
-			session := commitScript(func() error { shutDown(); return tc.err }, nil)
+			session := commitScript(4, func() error { shutDown(); return tc.err }, nil)
 			lh, cancel := shutDownable(t, templatedLocalConfig(t), scripted(session))
 			shutDown = cancel
 			startRecording(t, lh)
 			lh.send(t, bufferOf("ttyout", 2))
 			lh.send(t, bufferOf("ttyout", 4))
+			lh.send(t, bufferOf("ttyout", 8))
 
 			if tc.commit > 0 {
 				requireCommit(t, lh, tc.commit)
@@ -325,31 +328,16 @@ func TestShutdownSendsNoCommitPointForWhatMayNotBeStored(t *testing.T) {
 	}
 }
 
-// A commit_point the session answers with covers the names of its files.
-func TestCommitClockAcknowledgementCoversNewStreamFiles(t *testing.T) {
-	var clock commitClock
-	clock.record(bufferOf("ttyin", 2), true)
-	if point, ok := clock.pending(); ok {
-		t.Fatalf("pending = %v, want nothing before the file is named", point)
-	}
-	clock.acknowledged(&pb.TimeSpec{TvNsec: 2000})
-	clock.record(bufferOf("ttyin", 4), true)
-	if point, ok := clock.pending(); !ok || point.GetTvNsec() != 6000 {
-		t.Errorf("pending = %v, %v; want 6us", point, ok)
-	}
-}
-
-// An ExitMessage takes no session time: with one read and not stored, a
-// commit_point for all before it would pass for the acknowledgement of the
-// whole exchange, on which a relay deletes its journal.
+// With an ExitMessage read and not stored, nothing more is acknowledged.
 func TestShutdownDoesNotAcknowledgeAnExchangeWhoseExitItDropped(t *testing.T) {
 	t.Run("abandoned", func(t *testing.T) {
 		var shutDown context.CancelFunc
-		session := commitScript(func() error { shutDown(); return context.Canceled }, nil)
+		session := commitScript(4, func() error { shutDown(); return context.Canceled }, nil)
 		lh, cancel := shutDownable(t, templatedLocalConfig(t), scripted(session))
 		shutDown = cancel
 		startRecording(t, lh)
 		lh.send(t, bufferOf("ttyout", 2))
+		lh.send(t, bufferOf("ttyout", 4))
 		lh.send(t, exitOf(0, ""))
 		requireShutdownNotice(t, lh)
 	})
@@ -357,11 +345,11 @@ func TestShutdownDoesNotAcknowledgeAnExchangeWhoseExitItDropped(t *testing.T) {
 	// The handler is held for a rate token with the message in hand.
 	t.Run("waiting for the rate limit", func(t *testing.T) {
 		var handler *Handler
-		session := commitScript(nil, nil)
+		session := commitScript(0, nil, nil)
 		store := session.HandleClientFn
 		session.HandleClientFn = func(msg *pb.ClientMessage) (*pb.ServerMessage, error) {
 			reply, err := store(msg)
-			if msg.GetTtyoutBuf().GetDelay().GetTvNsec() == 2000 {
+			if msg.GetTtyoutBuf().GetDelay().GetTvNsec() == 4000 {
 				handler.rateTokens = -rateRefillPerSec * 3600
 			}
 			return reply, err
@@ -372,6 +360,7 @@ func TestShutdownDoesNotAcknowledgeAnExchangeWhoseExitItDropped(t *testing.T) {
 		})
 		startRecording(t, lh)
 		lh.send(t, bufferOf("ttyout", 2))
+		lh.send(t, bufferOf("ttyout", 4))
 		lh.send(t, exitOf(0, ""))
 
 		shutDown()
@@ -386,6 +375,7 @@ func TestShutdownFinalCommitPointDoesNotWaitForAStalledClient(t *testing.T) {
 	lh, shutDown := shutDownable(t, cfg, nil)
 	startRecording(t, lh)
 	lh.send(t, bufferOf("ttyout", 2))
+	lh.send(t, bufferOf("ttyout", 4))
 	handled(t, lh)
 
 	started := time.Now()

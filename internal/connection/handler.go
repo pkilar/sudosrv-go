@@ -480,10 +480,11 @@ func (h *Handler) Handle() {
 const shutdownWriteTimeout = time.Second
 
 // announceShutdown tells a client whose exchange is not finished what of its
-// session is stored, and that it is being cut off. Without the error the close
-// looks like a server that took everything, which for a session it never
-// acknowledges is all a client has to go on. C sends the final commit_point
-// and closes without an error (logsrvd/logsrvd.c, server_shutdown).
+// session is stored, short of the last record, and that it is being cut off.
+// Without the error the close looks like a server that took everything, which
+// for a session it never acknowledges is all a client has to go on. C sends
+// the final commit_point and closes without an error (logsrvd/logsrvd.c,
+// server_shutdown).
 //
 // unstored is as for sendFinalCommitPoint.
 func (h *Handler) announceShutdown(unstored *pb.ClientMessage) {
@@ -795,7 +796,7 @@ func (h *Handler) storeInSession(clientMsg *pb.ClientMessage) (*pb.ServerMessage
 	case resp.GetError() != "":
 		h.recordUnstored(clientMsg, resp.GetError())
 	default:
-		h.clock.record(clientMsg, h.config.Server.Mode == "local" && h.config.LocalStorage.FsyncOnCommit)
+		h.clock.record(clientMsg)
 		h.emitSessionEvent(clientMsg)
 	}
 	return resp, err

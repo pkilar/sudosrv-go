@@ -2652,10 +2652,10 @@ func (s *Session) closeFiles() error {
 		}
 	}
 
-	// The final commit point covers the trailers just written. The directory
-	// is synced when the exit is recorded in log.json.
+	// The final commit point covers the trailers just written, and the names of
+	// stream files made since the last one.
 	if s.config.FsyncOnCommit {
-		if err := s.syncRecording(); err != nil {
+		if err := s.syncBeforeCommit(); err != nil {
 			errs = append(errs, err)
 		}
 	}

@@ -12,39 +12,33 @@ import (
 )
 
 // commitClock follows how much of a session's time is stored and how much of
-// that the client has been told, so that the rest can be acknowledged when the
+// that the client has been told, so that more can be acknowledged when the
 // server shuts down.
 type commitClock struct {
 	// stored is the session time of everything the session has taken, counted
 	// from the start of the command, and sent that of the last commit_point.
 	stored, sent time.Duration
-	// With fsync_on_commit, a stream file first written since the last
-	// commit_point has a name that is not yet on disk. unnamed says there is
-	// one, and named how much was stored before it.
-	unnamed bool
-	named   time.Duration
-	// onDemand holds the streams that have a file only once there is data for
-	// them and have had some on this connection.
-	onDemand map[string]bool
+	// boundary is where the last record that took stored forward began: the
+	// last record boundary strictly before stored, and so one that a restart
+	// accepts as a resume_point.
+	boundary time.Duration
 }
 
 // resume starts the clock of a resumed session at its resume point, which the
 // client holds already.
 func (c *commitClock) resume(point *pb.TimeSpec) {
 	c.stored = protocol.DelayDuration(point)
-	c.sent = c.stored
+	c.sent, c.boundary = c.stored, c.stored
 }
 
-// record counts a message the session has stored. syncedNames says that a
-// commit_point also covers the names of the files it is about.
-func (c *commitClock) record(msg *pb.ClientMessage, syncedNames bool) {
+// record counts a message the session has stored.
+func (c *commitClock) record(msg *pb.ClientMessage) {
 	var delay *pb.TimeSpec
-	var onDemand string
 	switch m := msg.Type.(type) {
 	case *pb.ClientMessage_TtyinBuf:
-		delay, onDemand = m.TtyinBuf.GetDelay(), "ttyin"
+		delay = m.TtyinBuf.GetDelay()
 	case *pb.ClientMessage_StdinBuf:
-		delay, onDemand = m.StdinBuf.GetDelay(), "stdin"
+		delay = m.StdinBuf.GetDelay()
 	case *pb.ClientMessage_TtyoutBuf:
 		delay = m.TtyoutBuf.GetDelay()
 	case *pb.ClientMessage_StdoutBuf:
@@ -58,38 +52,33 @@ func (c *commitClock) record(msg *pb.ClientMessage, syncedNames bool) {
 	default:
 		return
 	}
-	if syncedNames && onDemand != "" && !c.onDemand[onDemand] {
-		if c.onDemand == nil {
-			c.onDemand = make(map[string]bool)
-		}
-		c.onDemand[onDemand] = true
-		if !c.unnamed {
-			c.unnamed, c.named = true, c.stored
-		}
+	if next := protocol.AddDelay(c.stored, protocol.DelayDuration(delay)); next > c.stored {
+		c.boundary, c.stored = c.stored, next
 	}
-	c.stored = protocol.AddDelay(c.stored, protocol.DelayDuration(delay))
 }
 
 // acknowledged notes a commit_point the session has answered with, which it
-// does only once everything it covers is stored, names included.
+// does only once everything it covers is stored.
 func (c *commitClock) acknowledged(point *pb.TimeSpec) {
 	c.sent = protocol.DelayDuration(point)
-	c.unnamed = false
 }
 
 // pending returns the commit_point to send for a session that has since been
-// closed, if it is ahead of the last one sent.
+// closed without its ExitMessage, if it is ahead of the last one sent.
+//
+// It never covers the last stored record. A commit_point counts session time,
+// which an ExitMessage adds nothing to, so one for everything stored is the one
+// a client that has sent its exit is waiting for: sudo's plugin
+// (plugins/sudoers/log_client.c, handle_commit_point in the CLOSING state) would
+// take the session as finished, and the exit status would be lost.
+// sudo_logsrvd's server_shutdown does acknowledge all that is stored.
 func (c *commitClock) pending() (*pb.TimeSpec, bool) {
-	stored := c.stored
-	if c.unnamed {
-		stored = c.named
-	}
-	if stored <= c.sent {
+	if c.boundary <= c.sent {
 		return nil, false
 	}
 	return &pb.TimeSpec{
-		TvSec:  int64(stored / time.Second),
-		TvNsec: int32(stored % time.Second),
+		TvSec:  int64(c.boundary / time.Second),
+		TvNsec: int32(c.boundary % time.Second),
 	}, true
 }
 
@@ -106,14 +95,13 @@ func (h *Handler) closeSession() error {
 }
 
 // sendFinalCommitPoint acknowledges what an I/O session holds beyond its last
-// commit_point, as sudo_logsrvd's server_shutdown does (logsrvd/logsrvd.c).
-// The session is closed first, so that nothing acknowledged is still buffered,
-// and nothing is sent if that fails. It reports false if the client did not
-// take the message, after which there is no use writing to it.
+// commit_point, short of the last record (see commitClock.pending). The session
+// is closed first, so that nothing acknowledged is still buffered, and nothing
+// is sent if that fails. It reports false if the client did not take the
+// message, after which there is no use writing to it.
 //
-// unstored is a message that was read and will not be stored, or nil. An
-// ExitMessage takes no session time, so a commit_point covering all before it
-// would tell the client that the whole exchange is stored: none is sent then.
+// unstored is a message that was read and will not be stored, or nil. If it is
+// the ExitMessage, nothing more is acknowledged at all.
 func (h *Handler) sendFinalCommitPoint(unstored *pb.ClientMessage) bool {
 	if h.session == nil || unstored.GetExitMsg() != nil {
 		return true

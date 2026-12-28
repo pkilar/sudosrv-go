@@ -271,7 +271,7 @@
    "status": "INTENTIONAL",
    "severity": "informational",
    "go_source": "internal/server/server.go (gracefulShutdown); internal/connection/handler.go (announceShutdown); internal/connection/shutdown_commit.go",
-   "notes": "A connection with an I/O log gets a final commit_point for what is stored, once the session is closed, and then, unlike C, the error \"server shutting down\" so that the close cannot pass for success. No commit_point is sent for a session that cannot be closed, or when an ExitMessage was read and not stored."
+   "notes": "A connection with an I/O log gets a final commit_point once the session is closed and then, unlike C, the error \"server shutting down\" so that the close cannot pass for success. Unlike C the commit_point never covers the last stored record (see PROTO-051). No commit_point is sent for a session that cannot be closed, or when an ExitMessage was read and not stored."
   },
   {
    "id": "ARCH-040",
@@ -1510,7 +1510,7 @@
    "status": "INTENTIONAL",
    "severity": "informational",
    "go_source": "internal/connection/shutdown_commit.go; internal/connection/handler.go (announceShutdown)",
-   "notes": "The last commit point is sent as C does, if it is ahead of the previous one, within a one-second write bound, followed by the error \"server shutting down\". With fsync_on_commit it stops before stdin or ttyin data whose new file name is not yet synced."
+   "notes": "A last commit point is sent within a one-second write bound if it is ahead of the previous one, followed by the error \"server shutting down\". Unlike C, which acknowledges everything stored, it stops at the last record boundary strictly before the stored time: an ExitMessage adds no session time, so a client that had sent its exit would otherwise take a session whose exit was never read as finished. A client that resumes resends the last record. With fsync_on_commit the session directory is synced as the session is closed."
   },
   {
    "id": "PROTO-052",

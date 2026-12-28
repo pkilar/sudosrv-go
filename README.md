@@ -627,16 +627,20 @@ treats the message as it does a lost connection. A relay built before this
 message existed takes it for a refusal and parks the journal as
 `*.log.rejected`, so upgrade relays no later than the servers they forward to.
 
-Ahead of that message, a session with an I/O log gets one last `commit_point` if
-more of it has been stored than was acknowledged, as from `sudo_logsrvd`: the
-session is closed first, and nothing is sent if that fails. A client that goes on
-elsewhere then resends only what came after it. With `fsync_on_commit`, the
-point stops short of the first `stdin` or `ttyin` data that arrived since the
-previous one, when that data started its file. No point is sent if the server has
-read the command's exit and not stored it, but it cannot see an exit that is
-still on its way. A commit point covers session time, which an exit does not add
-to, so a client or relay can then take the whole session as stored while this
-server lacks the exit; `sudo_logsrvd` has the same limit.
+Ahead of that message, a session with an I/O log gets one last `commit_point`,
+after the session is closed (nothing is sent if that fails). Unlike that of
+`sudo_logsrvd`, it never covers the last stored record: it is the end of the
+last record before the stored time, and it is sent only if that is ahead of the
+previous commit point. A commit point covers session time, which an exit does
+not add to, so one for everything stored would tell a client that has already
+sent its exit that the whole session is here, when the exit is not. Such a
+client is told of less than it sent and takes the session as interrupted. One
+that resumes it sends the last record again: a local session is cut at the
+`resume_point` and holds the record once, while a relay appends to its journal,
+which then holds it twice. No point is sent if the server has read the command's
+exit and not stored it. This applies to the commit point of a shutdown only:
+those sent while a session runs, the first of which follows the first I/O
+record at once, cover everything stored by then, as those of `sudo_logsrvd` do.
 
 Before it exits, the server closes every session that is still open, so that a
 compressed recording is complete and a relay's journal is on disk, and a relay
