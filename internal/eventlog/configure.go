@@ -136,8 +136,8 @@ func (l *Logger) Configure(s Settings) error {
 }
 
 // Shutdown closes the destination for good, once the events on their way to it
-// have been delivered or given up, which takes DrainTimeout and DrainGrace at
-// most. Unlike Close, it does not let a later event vanish while the process
+// have been delivered or given up, which takes DrainTimeout, DrainGrace and
+// DrainReportTimeout at most. Unlike Close, it does not let a later event vanish while the process
 // still runs: from the moment it is called, one that would have been written is
 // reported instead, record and all, in the operational log. Configure installs
 // a destination again.
@@ -153,17 +153,23 @@ func (l *Logger) Shutdown() error {
 	}
 	// The same selection of events, so that only those that were being
 	// recorded are reported.
-	return l.swap(&activeSink{sink: shutDownSink{}, format: previous.format,
+	return l.swap(&activeSink{sink: shutDownSink{turn: make(chan struct{}, 1)}, format: previous.format,
 		logExit: previous.logExit, priority: previous.priority})
 }
 
 // shutDownSink stands in for the destination after Shutdown.
-type shutDownSink struct{}
+type shutDownSink struct {
+	// turn is held while a late record is reported, so that no more than one of
+	// them stands in the daemon's log ahead of what the drain has to say.
+	turn chan struct{}
+}
 
 // write reports a late record. It logs here rather than returning the failure,
 // which Log would report as a warning, below what an operator logging only
 // errors sees. No reconfiguration is left for this to hold up.
-func (shutDownSink) write(_ int, submitUser, line string, when time.Time, _ bool, _ time.Duration) error {
+func (s shutDownSink) write(_ int, submitUser, line string, when time.Time, _ bool, _ time.Duration) error {
+	s.turn <- struct{}{}
+	defer func() { <-s.turn }()
 	slog.Error("Event log: event arrived after the log was closed for shutdown and was not written to it",
 		"submituser", reported(submitUser), "event_time", when.Format(time.RFC3339), "record", reported(line))
 	return nil
@@ -234,7 +240,8 @@ func (l *Logger) Prepare(s Settings) (*Pending, error) {
 
 // Commit installs the prepared sink, which takes every event logged from then
 // on, and retires the one it replaces: it waits for the events on their way to
-// that one, for DrainTimeout and DrainGrace at most, and closes it.
+// that one, for DrainTimeout, DrainGrace and DrainReportTimeout at most, and
+// closes it.
 func (p *Pending) Commit() {
 	if p.next == nil {
 		return
@@ -243,8 +250,11 @@ func (p *Pending) Commit() {
 	p.next = nil
 
 	p.logger.reconfiguring.Lock()
-	defer p.logger.reconfiguring.Unlock()
-	if err := p.logger.swap(next); err != nil {
+	err := p.logger.swap(next)
+	// Unlocked before the warning: a shutdown that comes meanwhile is not to
+	// wait for the daemon's log.
+	p.logger.reconfiguring.Unlock()
+	if err != nil {
 		slog.Warn("Event log: closing the previous sink failed", "error", err)
 	}
 }

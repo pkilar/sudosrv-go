@@ -44,10 +44,11 @@ Restart=on-failure
 RestartSec=5s
 TimeoutStartSec=30s
 # The daemon takes up to 5 seconds to close the management API, waits up to 30
-# for its connections to end, then gives the event log up to 11 to take its
-# last records or report them; a reload under way adds up to 11 more. Killing it
-# sooner would lose the last audit records.
-TimeoutStopSec=60s
+# for its connections to end, then stops the event log in up to 16: 10 for the
+# last records to be taken, 1 more for a write that cannot be interrupted and 5
+# to report in the journal what was not taken. A reload under way adds up to 16
+# more. Killing it sooner would lose the last audit records.
+TimeoutStopSec=90s
 
 # Privileges: none. See PRIVILEGED PORTS above.
 NoNewPrivileges=yes

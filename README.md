@@ -148,21 +148,38 @@ local_storage:
 # A syslog daemon that is slow but still reading loses no event: they wait their
 # turn. One that has taken nothing for 10 seconds counts as stopped: the event
 # being sent and those waiting behind it are given up.
-# A reload and a shutdown do not wait for longer than that in all. Events logged
-# from then on go to the new destination at once (during a shutdown they are
-# reported instead), and the old one has 10 seconds for those already on their
-# way to it; what it has not taken by then is given up, however busy it is. A
-# reload can therefore put a new event ahead of an older one of another session;
-# the events of one session keep their order. A write that cannot be
-# interrupted, as to a logfile on a hung mount, is reported after one second
-# more and may still arrive.
+# A reload and a shutdown are bounded however the destination behaves. Events
+# logged from then on go to the new one at once (during a shutdown they are
+# reported instead),
+# and the old one has 10 seconds for those already on their way to it; what it
+# has not taken by then is given up, however busy it is. A reload can therefore
+# put a new event ahead of an older one of another session; the events of one
+# session keep their order. A write that cannot be interrupted, as to a logfile
+# on a hung mount, is reported after one second more and may still arrive.
 # An event the destination does not take is written, with its record, at ERROR
 # in the daemon's own log, and counted in eventlog_write_failures on the
 # periodic metrics line. A record, or a submitting user's name, of more than
-# 64 KiB is cut there, followed by "[cut: N bytes in all]". THE DAEMON'S OWN LOG CAN THEREFORE HOLD WHAT THE EVENT
-# LOG WOULD HAVE: commands with their arguments and, with log_format json, the
-# environments, with any secrets in them. Its permissions matter as much as the
-# event log's.
+# 64 KiB is cut there, followed by "[cut: N bytes in all]". What a cut takes is
+# the end of what stands last: the command and its arguments in a sudo record,
+# the argument and environment lists in a json one. Every other field stands
+# ahead of them and is kept, unless a client has made one of those that long.
+# While a destination is being replaced or closed, that reporting is bounded:
+# - 4 MiB of records are repeated in full; each event after that gets a short
+#   line with its time, submit user and host, tsid and command (256 bytes of
+#   each), and record_bytes and record_sha256, the length and SHA-256 of the
+#   record the full report would have carried (the "record" value, uncut), to
+#   match a copy kept elsewhere;
+# - it ends at most 5 seconds after those 11 (10 to drain, 1 for such a write),
+#   and one last line says how many events were not reported at all. So a reload
+#   or a shutdown takes at most 16 seconds for the event log, however slow the
+#   destination and the daemon's log are; a slow daemon log can cost records.
+# Delivery is reported at least once, not exactly once: an event can be both
+# partly or wholly at the destination and in the daemon's log. That is so for a
+# split syslog record of which only the first messages went (the report says how
+# many), and for a write that did not return.
+# THE DAEMON'S OWN LOG CAN THEREFORE HOLD WHAT THE EVENT LOG WOULD HAVE:
+# commands with their arguments and, with log_format json, the environments,
+# with any secrets in them. Its permissions matter as much as the event log's.
 # The event log is not synced to disk (nor is sudo_logsrvd's): a crash of the
 # host can lose the last events written.
 # A record that could only be partly written to the logfile, as on a full disk,

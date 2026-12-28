@@ -117,12 +117,14 @@ local_storage:
 # Set log_type to "none" to turn it off entirely.
 # A syslog daemon that is slow but still reading loses no event. One that has
 # taken nothing for 10 seconds counts as stopped, and the events waiting for it
-# are given up. A reload (SIGHUP) and a shutdown wait 10 seconds in all for the
-# events on their way to the old destination, and give up the rest. An event the
-# destination does not take is written, with its record (cut at 64 KiB), at
-# ERROR in this daemon's own log. That log can therefore hold what the
-# event log would have (commands and, with json, the environments): protect it as
-# well. The event log is not synced to disk. The logfile must be a regular file;
+# are given up. A reload (SIGHUP) and a shutdown give the events on their way to
+# the old destination 10 seconds, and give up the rest. An event the destination
+# does not take is written, with its record (cut at 64 KiB), at ERROR in this
+# daemon's own log. That log can therefore hold what the event log would have
+# (commands and, with json, the environments): protect it as well. During a
+# reload or a shutdown these reports are limited to 4 MiB of records (shorter
+# lines after that) and to 5 seconds more, after which the rest are only counted.
+# The event log is not synced to disk. The logfile must be a regular file;
 # one another process keeps locked is written after 10 seconds without the lock.
 #eventlog:
 #  log_type: "syslog"       # none | syslog | logfile

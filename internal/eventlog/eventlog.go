@@ -366,7 +366,8 @@ type Logger struct {
 	// while another still has events to see to.
 	reconfiguring sync.Mutex
 
-	writeTimeout time.Duration // zero means sinkWriteTimeout, and DrainTimeout
+	writeTimeout  time.Duration // zero means sinkWriteTimeout, and DrainTimeout
+	reportTimeout time.Duration // zero means DrainReportTimeout
 
 	failures atomic.Uint64 // events that did not reach their destination
 	degraded LogLimiter    // warnings about events that did, imperfectly
@@ -397,6 +398,14 @@ type activeSink struct {
 	writers sync.WaitGroup // the events on their way to sink
 	mu      sync.Mutex
 	pending map[*delivery]struct{} // the same events
+
+	// The reporting of the events that did not reach sink, see report. The
+	// channels are made with pending; the rest is guarded by mu.
+	turn          chan struct{} // held while one is reported
+	expired       chan struct{} // closed when a drain's time to report is up
+	progress      chan struct{} // told when a stuck write has been reported
+	draining      bool          // sink is being retired
+	reportedBytes int           // of records reported in full while draining
 }
 
 // swap installs next and retires the sink it replaces. The caller holds
@@ -415,9 +424,12 @@ var Global = &Logger{}
 // returns an error: an audit stream that fails must not take down the session it
 // is describing, which is also C's posture (a failed event log write warns and
 // the command still runs). An event that was not delivered is written to the
-// operational log, record and all, so that the audit line is not lost.
+// operational log, record and all, so that the audit line is not lost; while a
+// destination is being replaced or closed that report is bounded, see
+// DrainReportTimeout.
 //
-// Log returns once the event has been delivered or reported, so events logged
+// Log returns once the event has been delivered or reported, or counted as not
+// reported when a drain's time to report is up, so events logged
 // one after another by one goroutine, as those of a session are, keep their
 // order, across a reconfiguration too. Between goroutines there is none: while a
 // replaced destination drains, new events already go to the new one.
@@ -443,18 +455,18 @@ func (l *Logger) Log(e *Event) {
 		}
 		return
 	}
-	l.reportUndelivered(*d, err)
+	l.report(active, d, err)
 }
 
 // write hands e to the sink of active, and leaves in d what a report of it
 // would need. An event that is not one to record is not an error, and neither
 // is one that was reported already, its write having been given up for stuck.
 func (l *Logger) write(active *activeSink, d *delivery, e *Event) error {
-	if e.Type == Exit && !active.logExit {
-		return nil
-	}
 	pri, ok := active.priority[e.Type]
-	if !ok || pri < 0 {
+	if e.Type == Exit && !active.logExit || !ok || pri < 0 {
+		active.mu.Lock()
+		defer active.mu.Unlock()
+		d.delivered = true
 		return nil
 	}
 	if e.Time.IsZero() {
@@ -485,6 +497,7 @@ func (l *Logger) write(active *activeSink, d *delivery, e *Event) error {
 
 	active.mu.Lock()
 	d.eventType, d.submitUser, d.tsid, d.when, d.record = e.Type, e.SubmitUser, e.TSID, e.Time, line
+	d.submitHost, d.command, d.argv = e.SubmitHost, e.Command, e.RunArgv
 	d.writing = true
 	active.mu.Unlock()
 
@@ -494,6 +507,8 @@ func (l *Logger) write(active *activeSink, d *delivery, e *Event) error {
 	active.mu.Lock()
 	defer active.mu.Unlock()
 	d.writing = false
+	_, delivered := errors.AsType[*deliveredError](err)
+	d.delivered = err == nil || delivered
 	if d.reported {
 		return nil
 	}
@@ -501,8 +516,8 @@ func (l *Logger) write(active *activeSink, d *delivery, e *Event) error {
 }
 
 // Close releases the current sink, once the events on their way to it have been
-// delivered or given up, which takes DrainTimeout and DrainGrace at most. Safe
-// to call when none is installed.
+// delivered or given up, which takes DrainTimeout, DrainGrace and
+// DrainReportTimeout at most. Safe to call when none is installed.
 func (l *Logger) Close() error {
 	l.reconfiguring.Lock()
 	defer l.reconfiguring.Unlock()
