@@ -127,7 +127,7 @@ documentation. (These are distinct from the conformance IDs in `docs/logsrvd-ref
 ## 6. Executive summary
 
 <!-- status:begin -->
-71 threats were registered by the audit. Their state now: 9 fixed, 2 partly fixed, 52 open, 3 open by design
+71 threats were registered by the audit. Their state now: 23 fixed, 6 partly fixed, 34 open, 3 open by design
 (these need a design change or a deployment control, not a patch) and 5 accepted for compatibility with the C
 server. The Status column of the register in section 7 is current. The takeaways below and sections 8 and 9
 describe the code as it was audited, so that each fix can be read against the fault it closes; the protections
@@ -135,10 +135,10 @@ that were checked and hold are listed in section 10.
 
 | Severity | Registered | Fixed | Partly fixed | Open | Open (design) | Accepted |
 |---|---|---|---|---|---|---|
-| Critical | 2 | 1 | 1 | 0 | 0 | 0 |
-| High | 23 | 8 | 1 | 12 | 2 | 0 |
-| Medium | 28 | 0 | 0 | 26 | 1 | 1 |
-| Low | 18 | 0 | 0 | 14 | 0 | 4 |
+| Critical | 2 | 2 | 0 | 0 | 0 | 0 |
+| High | 23 | 18 | 3 | 0 | 2 | 0 |
+| Medium | 28 | 3 | 2 | 21 | 1 | 1 |
+| Low | 18 | 0 | 1 | 13 | 0 | 4 |
 <!-- status:end -->
 
 What an operator should take from the audit (as found; the Status column says what has changed since):
@@ -508,7 +508,7 @@ The "regression test" column reflects the suite after this review, which added t
 5. `STOR-3`: move alerts, sub-commands and restarts out of `log.json`.
 6. `PKG-1`, `SRV-1`: no plaintext listener unless it was asked for.
 
-**P1: current cycle**
+**P1: current cycle** (done)
 
 7. `EVT-1`, `CONN-3`, `CONN-4`: complete, decodable audit events.
 8. `RLY-4` to `RLY-7`: relay parity with the store, and read the upstream's answer before deleting anything.
