@@ -1037,13 +1037,15 @@ no I/O cuts nothing. `sudo_logsrvd` overwrites in place instead.
 With `password_filter` on, a restart first replays the stored terminal session
 from the last line that was entered up to the resume point, so a password that is
 re-sent after its prompt is masked as it was the first time. It reads only that
-part of the terminal streams, however long the recording is, and searches at
-most about 4 MiB of it: if
-more terminal traffic than that followed the last entered line, the server does
-not look for a prompt in it and masks input until the next newline, with a
-warning in the server log. It does the same if the stored streams are shorter
-than `timing` says. `sudo_logsrvd` starts a restarted session with nothing
-armed.
+part of the terminal streams, and reads `timing` a line at a time, so a restart
+takes no more memory for a long recording than for a short one. It searches at
+most about 4 MiB of terminal traffic: if more than that followed the last
+entered line, the server does not look for a prompt in it. It masks input until
+the next newline, with a warning in the server log, and still remembers the
+last of the stored output, so that a prompt split across the resume point is
+recognised. If the stored streams are shorter than `timing` says, it masks
+input until the next newline too. `sudo_logsrvd` starts a restarted session
+with nothing armed.
 
 A session is marked complete as `sudo_logsrvd` marks it: `timing` gets the
 `iolog_mode` permissions without the write bits, `0400` with the default mode

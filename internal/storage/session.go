@@ -6,6 +6,7 @@
 package storage
 
 import (
+	"bufio"
 	"bytes"
 	"compress/gzip"
 	"context"
@@ -2037,6 +2038,10 @@ func parseTimingDelay(s string) (time.Duration, error) {
 	return protocol.DelayDuration(&pb.TimeSpec{TvSec: sec, TvNsec: int32(nsec)}), nil
 }
 
+// timingLineMax bounds a record of a timing file, which is under a hundred
+// bytes.
+const timingLineMax = 64 << 10
+
 // errResumePointMisaligned marks a resume_point that does not land on a record
 // boundary of a timing file that was otherwise read and parsed cleanly. Like
 // every other computeResumeOffsetsAt failure it refuses the restart.
@@ -2050,15 +2055,16 @@ var errResumePointMisaligned = errors.New("resume_point does not align with stor
 // an overshoot or hitting EOF first means resume_point does not align with the
 // stored log (same condition C treats as an error) and is reported wrapping
 // errResumePointMisaligned. A zero target resumes at the start.
-func computeResumeOffsetsAt(root *os.Root, name string, target time.Duration) (int64, map[string]int64, error) {
+func computeResumeOffsetsAt(root *os.Root, name string, target time.Duration) (_ int64, _ map[string]int64, retErr error) {
 	streamOffsets := make(map[string]int64)
 	if target <= 0 {
 		return 0, streamOffsets, nil
 	}
-	data, err := readFileAt(root, name)
+	timing, err := openFileAt(root, name, os.O_RDONLY, 0)
 	if err != nil {
 		return 0, nil, fmt.Errorf("read timing file: %w", err)
 	}
+	defer func() { retErr = errors.Join(retErr, timing.Close()) }()
 	markerToStream := map[int]string{
 		IO_EVENT_STDIN: "stdin", IO_EVENT_STDOUT: "stdout", IO_EVENT_STDERR: "stderr",
 		IO_EVENT_TTYIN: "ttyin", IO_EVENT_TTYOUT: "ttyout",
@@ -2066,16 +2072,20 @@ func computeResumeOffsetsAt(root *os.Root, name string, target time.Duration) (i
 
 	var elapsed time.Duration
 	var timingOffset int64
-	content := string(data)
-	for len(content) > 0 {
+	// Read as a stream: a long session's timing file is large.
+	lines := bufio.NewReaderSize(timing, timingLineMax)
+	for {
+		data, err := lines.ReadSlice('\n')
 		// A line with no newline is a write that did not complete, not a
 		// record: resuming after it would join the next record to it.
-		line, rest, complete := strings.Cut(content, "\n")
-		if !complete {
+		if errors.Is(err, io.EOF) {
 			break
 		}
-		timingOffset += int64(len(line) + 1)
-		content = rest
+		if err != nil {
+			return 0, nil, fmt.Errorf("read timing file: %w", err)
+		}
+		timingOffset += int64(len(data))
+		line := string(data[:len(data)-1])
 
 		fields := strings.Fields(line)
 		if len(fields) < 2 {
