@@ -52,6 +52,8 @@ type Server struct {
 	// in place of the files Listen would read once.
 	getCertificate func(*tls.ClientHelloInfo) (*tls.Certificate, error)
 	authFailures   eventlog.LogLimiter
+	// Token holders turned away because all their places are taken.
+	refusals eventlog.LogLimiter
 	// What net/http reports, which a peer can provoke as often as it likes:
 	// failed TLS handshakes, and everything else, counted apart so that the one
 	// cannot crowd the other out.
@@ -89,14 +91,16 @@ func NewServer(cfg config.APIConfig, registry *sessions.Registry) (*Server, erro
 		ConnContext:                  withLimitConn,
 		ErrorLog:                     log.New(serverErrorLog{s}, "", 0),
 		// Header timeout protects against slow-header slowloris, and is how
-		// long a connection has to send its first request; the broader
-		// ReadTimeout/WriteTimeout cover slow-body and slow-receiver clients
-		// after the headers are consumed. MaxHeaderBytes caps a giant header
+		// long a connection has to send its first request; WriteTimeout covers
+		// slow-receiver clients. MaxHeaderBytes caps a giant header
 		// flood before we allocate per-request buffers.
+		// ReadTimeout is the same: no request of this API has a body to wait
+		// for, and it bounds the wait where net/http refuses a request by
+		// itself and then reads for the body it announced.
 		ReadHeaderTimeout: readHeaderTimeout,
-		ReadTimeout:       15 * time.Second,
+		ReadTimeout:       readHeaderTimeout,
 		WriteTimeout:      30 * time.Second,
-		IdleTimeout:       60 * time.Second,
+		IdleTimeout:       idleTimeout,
 		MaxHeaderBytes:    1 << 14, // 16 KiB; default 1 MiB is excessive for an admin API
 	}
 	return s, nil
@@ -105,6 +109,10 @@ func NewServer(cfg config.APIConfig, registry *sessions.Registry) (*Server, erro
 // readHeaderTimeout bounds the TLS handshake, and then the request line and
 // headers. A client of this API sends them at once.
 const readHeaderTimeout = 5 * time.Second
+
+// idleTimeout is how long a connection is kept open between requests. It is what
+// gets the places of the token holders back from connections left idle.
+const idleTimeout = 60 * time.Second
 
 type limitConnKey struct{}
 
@@ -248,8 +256,9 @@ func (s *Server) authMW(next http.Handler) http.Handler {
 			s.refuse(w, r, "invalid token")
 			return
 		}
-		if conn, ok := r.Context().Value(limitConnKey{}).(*limitConn); ok {
-			conn.authenticated()
+		if conn, ok := r.Context().Value(limitConnKey{}).(*limitConn); ok && !conn.authenticate() {
+			s.turnAway(w, r)
+			return
 		}
 		next.ServeHTTP(w, r)
 	})
@@ -265,8 +274,30 @@ func (s *Server) refuse(w http.ResponseWriter, r *http.Request, reason string) {
 	// A peer without the token does not get to keep one of the connections.
 	// Every request passes here before it is routed, so there is no path or
 	// method that leaves it one.
+	answerAndClose(w, http.StatusUnauthorized, reason)
+}
+
+// turnAway answers a request with the right token when every place for a
+// connection that has presented it is taken.
+func (s *Server) turnAway(w http.ResponseWriter, r *http.Request) {
+	if suppressed, ok := s.refusals.Allow(); ok {
+		slog.Warn("Management API connection limit reached, refusing connection",
+			"remote_addr", r.RemoteAddr, "limit", maxAuthenticated, "suppressed", suppressed)
+	}
+	answerAndClose(w, http.StatusServiceUnavailable, "too many connections")
+}
+
+// answerAndClose answers with an error and ends the connection with the answer,
+// whatever is left of the request.
+func answerAndClose(w http.ResponseWriter, status int, msg string) {
 	w.Header().Set("Connection", "close")
-	writeError(w, http.StatusUnauthorized, reason)
+	writeError(w, status, msg)
+	// Before it closes, net/http reads for the rest of a body the request
+	// announced, for as long as the read deadline allows. A deadline already
+	// past ends that at once; the answer, still to be flushed, is not affected.
+	if err := http.NewResponseController(w).SetReadDeadline(time.Unix(1, 0)); err != nil {
+		slog.Debug("Failed to end the read of a refused API request", "error", err)
+	}
 }
 
 // handleList responds with a summary of every active session, sorted newest-first.
@@ -471,7 +502,9 @@ func writeJSON(w http.ResponseWriter, status int, body any) {
 	}
 	setSecurityHeaders(w)
 	w.WriteHeader(status)
-	if _, err := w.Write(buf.Bytes()); err != nil {
+	// Session metadata is the client's text, and whoever reads a response may
+	// do so in a terminal: encoding/json leaves DEL and the C1 controls raw.
+	if _, err := w.Write(eventlog.EscapeJSONControls(buf.Bytes())); err != nil {
 		slog.Error("api: failed to write JSON response", "error", err)
 	}
 }

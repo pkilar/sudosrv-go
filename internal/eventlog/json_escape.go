@@ -23,8 +23,9 @@ var separatorEscaper = strings.NewReplacer(
 // the text parses to is unchanged: valid JSON holds these only within strings,
 // keys included, and never straight after the backslash of an escape.
 //
-// It serves the event log's json lines and the daemon's own log. It is not for a
-// session's log.json, which sudo's parser reads.
+// It serves the event log's json lines, the daemon's own log and the management
+// API's responses. It is not for a session's log.json, which sudo's parser
+// reads.
 //
 // The text is returned as it is when there is nothing to escape, and is never
 // modified.

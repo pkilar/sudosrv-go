@@ -77,9 +77,9 @@ func operator(t *testing.T, addr string, secure func(net.Conn) net.Conn, within 
 // renewals is how many connections a second a flood opens in place of those
 // closed on it. Holding all the places against a client that waits its turn
 // takes one for each place every few seconds; this is far more, and few enough
-// that the tests do not use up the host's ports. A client is only ever put out
-// by maxUnauthenticated newer connections before its token arrives, which at
-// this rate is several times what it needs.
+// that the tests do not use up the host's ports. Once the places are all taken,
+// each arrival closes the client with probability 1/maxUnauthenticated before
+// its token is read; it then tries again.
 const renewals = 2000
 
 // flood keeps n connections without the token open to addr until the test ends.
@@ -146,8 +146,9 @@ func flood(t *testing.T, addr string, n int, opening string, renewed bool) {
 	dials.Wait()
 }
 
-// Peers without the token, however many, however patient and however quick to
-// come back, do not keep a peer with it out.
+// Peers without the token that take all the places they can, however patient and
+// coming back at the rate of this flood, do not keep out a peer whose request
+// follows its connection at once.
 func TestPeersWithoutTheTokenDoNotKeepTheOperatorOut(t *testing.T) {
 	var hello string
 	{
@@ -169,10 +170,10 @@ func TestPeersWithoutTheTokenDoNotKeepTheOperatorOut(t *testing.T) {
 		"a body that never arrives": "POST /x HTTP/1.1\r\nHost: x\r\nContent-Length: 4000\r\n\r\n",
 	}
 	for name, opening := range openings {
-		for _, peers := range []int{maxConnections, 1000} {
-			// A thousand of two kinds are enough, one that sends nothing and
-			// one that makes the server work.
-			if peers > maxConnections && name != "silent" && name != "replayed hello" {
+		for _, peers := range []int{maxAuthenticated, maxUnauthenticated + 200} {
+			// More than there are places of two kinds are enough, one that
+			// sends nothing and one that makes the server work.
+			if peers > maxAuthenticated && name != "silent" && name != "replayed hello" {
 				continue
 			}
 			for _, renewed := range []bool{false, true} {
@@ -309,7 +310,7 @@ func TestAuthenticatedConnectionsKeepTheirPlace(t *testing.T) {
 		if status, kept := ask(t, conn, reader, "/api/v1/sessions", bearer); status != http.StatusOK || !kept {
 			t.Fatalf("status %d, kept %t", status, kept)
 		}
-		flood(t, addr, 4*maxConnections, "", false)
+		flood(t, addr, maxUnauthenticated+200, "", false)
 		for _, path := range []string{"/api/v1/sessions", "/x"} {
 			want := map[string]int{"/api/v1/sessions": http.StatusOK, "/x": http.StatusNotFound}[path]
 			if status, kept := ask(t, conn, reader, path, bearer); status != want || !kept {
@@ -379,13 +380,13 @@ func TestConnectionPlacesAreGivenBack(t *testing.T) {
 			accepted = append(accepted, c)
 		}
 	})
-	const peers = 3 * maxConnections
+	const peers = maxUnauthenticated + maxAuthenticated
 	for range peers {
 		dial(t, inner.Addr().String())
 	}
 	last := dial(t, inner.Addr().String())
-	// The first of them is closed for a newcomer, so once the last has been
-	// let in all the others have been.
+	// A newcomer takes the last place, so once the last to be dialed is there
+	// all the others have been let in.
 	for {
 		limited.mu.Lock()
 		waiting := limited.unauthenticated
@@ -403,24 +404,34 @@ func TestConnectionPlacesAreGivenBack(t *testing.T) {
 		t.Fatalf("Close: %v", err)
 	}
 	wg.Wait()
-	if limited.open != maxUnauthenticated || len(limited.unauthenticated) != maxUnauthenticated {
-		t.Errorf("open = %d, unauthenticated = %d, want %d", limited.open, len(limited.unauthenticated), maxUnauthenticated)
+	if limited.authenticated != 0 || len(limited.unauthenticated) != maxUnauthenticated {
+		t.Errorf("authenticated = %d, unauthenticated = %d, want 0 and %d",
+			limited.authenticated, len(limited.unauthenticated), maxUnauthenticated)
 	}
-	// Half of them present the token, twice over, and all are closed, twice.
+	// Half of them present the token, twice over, more than there are places
+	// for, and all are closed, twice.
+	conns := make([]*limitConn, len(accepted))
 	for i, c := range accepted {
 		conn, ok := c.(*limitConn)
 		if !ok {
 			t.Fatalf("accepted a %T", c)
 		}
+		conns[i] = conn
 		if i%2 == 0 {
-			conn.authenticated()
-			conn.authenticated()
+			conn.authenticate()
+			conn.authenticate()
 		}
-		_ = conn.Close()
-		_ = conn.Close()
-		conn.authenticated()
 	}
-	if limited.open != 0 || len(limited.unauthenticated) != 0 {
-		t.Errorf("open = %d, unauthenticated = %d after closing all, want none", limited.open, len(limited.unauthenticated))
+	if limited.authenticated != maxAuthenticated {
+		t.Errorf("authenticated = %d, want %d", limited.authenticated, maxAuthenticated)
+	}
+	for _, conn := range conns {
+		_ = conn.Close()
+		_ = conn.Close()
+		conn.authenticate()
+	}
+	if limited.authenticated != 0 || len(limited.unauthenticated) != 0 {
+		t.Errorf("authenticated = %d, unauthenticated = %d after closing all, want none",
+			limited.authenticated, len(limited.unauthenticated))
 	}
 }

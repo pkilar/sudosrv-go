@@ -161,21 +161,25 @@ func request(conn net.Conn) (int, error) {
 	return resp.StatusCode, nil
 }
 
-// The API serves a bounded number of connections at once. One more is closed,
-// and a connection that ends makes room again.
+// The API serves a bounded number of authenticated connections at once. One more
+// is told so and closed, and a connection that ends makes room again.
 func TestConnectionCap(t *testing.T) {
 	captureLog(t)
 	addr := listenAndServe(t, config.APIConfig{ListenAddress: "127.0.0.1:0", AuthToken: testToken}, nil)
 
-	held := make([]net.Conn, maxConnections)
+	held := make([]net.Conn, maxAuthenticated)
 	for i := range held {
 		held[i] = dial(t, addr)
 		if status, err := request(held[i]); err != nil || status != http.StatusOK {
-			t.Fatalf("connection %d of %d: status %d, %v", i+1, maxConnections, status, err)
+			t.Fatalf("connection %d of %d: status %d, %v", i+1, maxAuthenticated, status, err)
 		}
 	}
-	if status, err := request(dial(t, addr)); err == nil {
-		t.Fatalf("connection %d was served with status %d, want it closed", maxConnections+1, status)
+	over := dial(t, addr)
+	if status, err := request(over); err != nil || status != http.StatusServiceUnavailable {
+		t.Fatalf("connection %d: status %d, %v; want 503", maxAuthenticated+1, status, err)
+	}
+	if _, err := over.Read(make([]byte, 1)); !errors.Is(err, io.EOF) {
+		t.Fatalf("connection %d was left open: %v", maxAuthenticated+1, err)
 	}
 
 	if err := held[0].Close(); err != nil {
@@ -262,13 +266,14 @@ func TestCertificateSource(t *testing.T) {
 		t.Errorf("a TLS 1.2 handshake succeeded with serial %d", serial)
 	}
 
-	for i := range maxConnections {
+	for i := range maxAuthenticated {
 		conn := tls.Client(dial(t, addr), &tls.Config{RootCAs: roots, ServerName: "localhost"})
 		if status, err := request(conn); err != nil || status != http.StatusOK {
-			t.Fatalf("TLS connection %d of %d: status %d, %v", i+1, maxConnections, status, err)
+			t.Fatalf("TLS connection %d of %d: status %d, %v", i+1, maxAuthenticated, status, err)
 		}
 	}
-	if _, err := handshake(0); err == nil {
-		t.Error("a TLS connection beyond the cap completed its handshake")
+	over := tls.Client(dial(t, addr), &tls.Config{RootCAs: roots, ServerName: "localhost"})
+	if status, err := request(over); err != nil || status != http.StatusServiceUnavailable {
+		t.Errorf("a TLS connection beyond the cap: status %d, %v; want 503", status, err)
 	}
 }

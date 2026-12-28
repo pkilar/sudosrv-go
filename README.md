@@ -1130,23 +1130,48 @@ unless `listen_address` is on loopback, since every request carries the token.
 With TLS the floor is TLS 1.3. A certificate renewed in place is served from the next
 handshake, and SIGHUP reads the files again; changing their paths needs a restart.
 
-The API serves at most 64 connections at a time. A request without a valid token,
-whatever its path or method, is answered 401, logged at WARN with the peer's address
-(at most ten a minute), and its connection is closed. A connection that has not yet
-presented the token has 5 seconds to send its first request, and there are at most 32
-such connections: a new one closes the oldest. Connections that have presented the
-token are never closed to make room; when 64 of them are open, a new one is closed.
-Failed TLS handshakes are logged at the same bounded rate.
+A request without a valid token, whatever its path or method, is answered 401, logged at
+WARN with the peer's address (at most ten a minute), and its connection is closed with the
+answer, whether or not it has sent the body it announced. Failed TLS handshakes are logged
+at the same bounded rate.
+
+#### Connections
+
+Connections that have presented the token and those that have not are counted apart.
+
+- **With the token:** at most 64. One more has its request answered 503 and is closed;
+  none that holds a place loses it. A connection idle for 60 seconds is closed.
+  **A holder of the token is trusted with the API's availability:** 64 connections kept
+  busy, one request a minute each, lock every other client out.
+- **Without it yet:** at most 1024, which includes every client's connection until its
+  first request has been read, and it has 5 seconds to send that (with TLS, 5 seconds
+  for the handshake and 5 more for the request). When all 1024 are
+  taken, one chosen at random is closed for each new one. They cost up to that many file
+  descriptors (the packaged unit allows 65536) and, at worst, about 70 MiB of memory
+  (about 20 MiB when they send nothing).
 
 The token is the only thing between anyone who can reach the listener, which on the
-default loopback address is every local user, and the session list. A peer without it
-cannot keep you out by holding connections open, but it can delay you: your
-connection is closed if 32 newer ones arrive before your token does, so a peer that
-opens them fast enough, thousands a second, can make a client fail and have to try
-again for as long as it goes on. Restrict access to the port, with a firewall rule
-matching the user for loopback, where that matters.
+default loopback address is every local user, and the session list. **A peer without it
+cannot read anything, but by opening connections fast enough it can make your requests
+fail.** Nothing happens below about 200 new connections a second (100 with TLS), which
+cannot fill the 1024 places. Once they are full, a request that arrives D seconds after its connection, while R
+new connections a second arrive, succeeds with probability of about e^(-R×D/1024); try
+again if it does not. Measured on one host, with peers that send nothing, as the share of
+requests served (plaintext / TLS):
 
-### Endpoints
+| New connections a second | request 20 ms after connecting | request 150 ms after connecting |
+|---|---|---|
+| 300 | 99% / 99% | 100% / 97% |
+| 1,000 | 96% / 97% | 87% / 87% |
+| 5,000 | 92% / 92% | 46% / 48% |
+| 10,000 | 80% / 83% | 28% / 22% |
+| 12,000 to 15,000 | 78% / 76% | 21% / 32% |
+
+A request sent with its connection, as from the same host, succeeded at least 98% of the
+time at every rate. Restrict access to the port, with a firewall rule matching the user
+for loopback, where this matters.
+
+
 
 Every endpoint requires an `Authorization: Bearer <token>` header.
 
