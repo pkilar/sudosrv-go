@@ -119,14 +119,34 @@ func Validate(s Settings) error {
 }
 
 // Configure installs the sink described by s, replacing and closing any
-// previous one. It is called at startup and again on SIGHUP.
+// previous one. A caller that has other things which may still fail uses
+// Prepare instead, and installs the sink only once they have all succeeded.
 //
 // A failure to open the destination is returned rather than swallowed. C treats
 // it the same way: "a failure to open the event log file aborts the apply"
 // (logsrvd/logsrvd_conf.c:1834-1850).
 func (l *Logger) Configure(s Settings) error {
-	if err := Validate(s); err != nil {
+	pending, err := l.Prepare(s)
+	if err != nil {
 		return err
+	}
+	pending.Commit()
+	return nil
+}
+
+// Pending is a validated configuration with its destination open, not yet
+// installed. Exactly one of Commit or Discard takes effect; calling either
+// again does nothing.
+type Pending struct {
+	logger *Logger
+	next   *activeSink // nil once committed or discarded
+}
+
+// Prepare validates s and opens its destination without changing where events
+// go. A logfile that does not exist yet is created.
+func (l *Logger) Prepare(s Settings) (*Pending, error) {
+	if err := Validate(s); err != nil {
+		return nil, err
 	}
 	s = s.normalize()
 
@@ -141,7 +161,7 @@ func (l *Logger) Configure(s Settings) error {
 	} {
 		p, err := ParsePriority(name)
 		if err != nil {
-			return err
+			return nil, err
 		}
 		priority[t] = p
 	}
@@ -153,27 +173,49 @@ func (l *Logger) Configure(s Settings) error {
 	case TypeSyslog:
 		facility, err := ParseFacility(s.Facility)
 		if err != nil {
-			return err
+			return nil, err
 		}
 		newSink = newSyslogSink(facility, s.SyslogMaxLen)
 	case TypeLogfile:
 		fs, err := newFileSink(s.FilePath, s.FileTimeFormat, s.FileMode)
 		if err != nil {
-			return fmt.Errorf("eventlog: cannot open %s: %w", s.FilePath, err)
+			return nil, fmt.Errorf("eventlog: cannot open %s: %w", s.FilePath, err)
 		}
 		newSink = fs
 	}
 
-	previous := l.sink.Swap(&activeSink{
+	return &Pending{logger: l, next: &activeSink{
 		sink:     newSink,
 		format:   s.Format,
 		logExit:  s.LogExit,
 		priority: priority,
-	})
+	}}, nil
+}
+
+// Commit installs the prepared sink and closes the one it replaces.
+func (p *Pending) Commit() {
+	if p.next == nil {
+		return
+	}
+	previous := p.logger.sink.Swap(p.next)
+	p.next = nil
 	if previous != nil && previous.sink != nil {
 		if err := previous.sink.close(); err != nil {
 			slog.Warn("Event log: closing the previous sink failed", "error", err)
 		}
 	}
-	return nil
+}
+
+// Discard closes the prepared destination, leaving the installed sink alone.
+func (p *Pending) Discard() {
+	if p.next == nil {
+		return
+	}
+	next := p.next
+	p.next = nil
+	if next.sink != nil {
+		if err := next.sink.close(); err != nil {
+			slog.Warn("Event log: closing an unused sink failed", "error", err)
+		}
+	}
 }

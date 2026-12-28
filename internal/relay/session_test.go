@@ -28,10 +28,10 @@ func createTestAcceptMessage() *pb.AcceptMessage {
 	return &pb.AcceptMessage{
 		SubmitTime:   &pb.TimeSpec{TvSec: time.Now().Unix(), TvNsec: 0},
 		ExpectIobufs: true,
-		InfoMsgs: []*pb.InfoMessage{
-			{Key: "submituser", Value: &pb.InfoMessage_Strval{Strval: "relayuser"}},
-			{Key: "command", Value: &pb.InfoMessage_Strval{Strval: "/usr/bin/top"}},
-		},
+		InfoMsgs: identified(
+			&pb.InfoMessage{Key: "submituser", Value: &pb.InfoMessage_Strval{Strval: "relayuser"}},
+			&pb.InfoMessage{Key: "command", Value: &pb.InfoMessage_Strval{Strval: "/usr/bin/top"}},
+		),
 	}
 }
 
@@ -198,12 +198,12 @@ func TestRelaySession_CacheAndFlush(t *testing.T) {
 	// Errors here indicate a regression in HandleClientMessage (e.g. timeout,
 	// channel closed); failing loudly beats a silent miscount downstream.
 	if _, err := session.HandleClientMessage(&pb.ClientMessage{
-		Type: &pb.ClientMessage_TtyoutBuf{TtyoutBuf: &pb.IoBuffer{Data: []byte("output1")}},
+		Type: &pb.ClientMessage_TtyoutBuf{TtyoutBuf: &pb.IoBuffer{Delay: &pb.TimeSpec{}, Data: []byte("output1")}},
 	}); err != nil {
 		t.Fatalf("HandleClientMessage(output1): %v", err)
 	}
 	if _, err := session.HandleClientMessage(&pb.ClientMessage{
-		Type: &pb.ClientMessage_TtyoutBuf{TtyoutBuf: &pb.IoBuffer{Data: []byte("output2")}},
+		Type: &pb.ClientMessage_TtyoutBuf{TtyoutBuf: &pb.IoBuffer{Delay: &pb.TimeSpec{}, Data: []byte("output2")}},
 	}); err != nil {
 		t.Fatalf("HandleClientMessage(output2): %v", err)
 	}

@@ -7,6 +7,7 @@ import (
 	"unicode/utf8"
 
 	"sudosrv/internal/eventlog"
+	"sudosrv/internal/protocol"
 	pb "sudosrv/pkg/sudosrv_proto"
 )
 
@@ -31,20 +32,15 @@ func (h *Handler) recordRefusal(acceptMsg *pb.AcceptMessage, inSession bool, cau
 	h.emitEvent(eventlog.Alert, refusedInfo(acceptMsg), refusalReasonPrefix+cause)
 }
 
-// refusedInfo returns the string fields of a refused AcceptMessage. The message
-// may have been refused for the size of one of them, so each is cut to the
-// bound an accepted one is held to.
-func refusedInfo(acceptMsg *pb.AcceptMessage) map[string]string {
-	info := make(map[string]string)
-	for _, msg := range acceptMsg.GetInfoMsgs() {
-		value := msg.GetStrval()
-		if value == "" {
-			continue
+// refusedInfo returns what the event log takes from a refused AcceptMessage.
+// The message may have been refused for the size of one of its fields, so each
+// string is cut to the bound an accepted one is held to.
+func refusedInfo(acceptMsg *pb.AcceptMessage) *eventInfo {
+	info := newEventInfo(acceptMsg.GetInfoMsgs())
+	for key, value := range info.strings {
+		if maxLen, bounded := protocol.InfoStringLimit(key); bounded {
+			info.strings[key] = cutToBound(value, maxLen)
 		}
-		if maxLen, bounded := evlogStringLimits[msg.GetKey()]; bounded {
-			value = cutToBound(value, maxLen)
-		}
-		info[msg.GetKey()] = value
 	}
 	return info
 }

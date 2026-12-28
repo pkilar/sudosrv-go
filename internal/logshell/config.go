@@ -56,9 +56,15 @@ type Config struct {
 	// The user-facing notice must say so; see doc/ for the wording.
 	LogTTYIn  bool `yaml:"log_ttyin"`
 	LogTTYOut bool `yaml:"log_ttyout"`
-	LogStdin  bool `yaml:"log_stdin"`
-	LogStdout bool `yaml:"log_stdout"`
-	LogStderr bool `yaml:"log_stderr"`
+
+	// LogStdin, LogStdout and LogStderr record the streams of a session with no
+	// terminal (`ssh -T host`, `ssh host bash`, `sh -s <script`). They are
+	// pointers so that unset, which records the stream, differs from false,
+	// which does not. A force_command route with record: false records none of
+	// them, whatever is set here.
+	LogStdin  *bool `yaml:"log_stdin"`
+	LogStdout *bool `yaml:"log_stdout"`
+	LogStderr *bool `yaml:"log_stderr"`
 
 	// IologFlush forces each buffer to the server as it is produced rather than
 	// batching. Matches sudo's iolog_flush.
@@ -66,18 +72,20 @@ type Config struct {
 
 	Server ServerConfig `yaml:"server"`
 
-	// FailClosed refuses the session when it cannot be recorded at all. See
-	// FailClosed's precise meaning in the failure-mode logic: it fires only when
-	// the local journal cannot be opened AND the server is unreachable, never on
-	// a mere network blip, because a blip must not lock out a fleet.
+	// FailClosed refuses the session when it cannot be recorded at all: it fires
+	// only when the local journal cannot be opened AND the server is
+	// unreachable, never on a mere network blip, because a blip must not lock
+	// out a fleet. It also kills a session whose recording fails once it is
+	// under way (see guardRecording), and has each record confirmed written
+	// before the bytes it covers are passed on (see Recorder.send).
 	FailClosed bool `yaml:"fail_closed"`
 
 	// NestedSessions decides what to do when logsh finds itself inside something
 	// that may already be recording: record, metadata, or skip. Default record.
 	//
-	// It applies to sudo only. Nesting inside another logsh always skips, because
-	// there is nothing to weigh up -- the outer logsh is certainly capturing these
-	// bytes, they pass through its pty to get here.
+	// It applies to sudo only. Nesting inside another logsh always skips: that is
+	// reported only once the outer logsh has shown it is recording these streams
+	// (see DetectNesting), so there is nothing to weigh up.
 	//
 	// Under sudo it IS a judgement call, and logsh cannot make it: sudo records
 	// I/O only when the matched sudoers rule carries log_output, and nothing
@@ -206,9 +214,6 @@ func DefaultConfig() *Config {
 		RecordUsers: nil, // empty: record nobody until an operator opts an account in
 		LogTTYIn:    false,
 		LogTTYOut:   true,
-		LogStdin:    false,
-		LogStdout:   false,
-		LogStderr:   false,
 		IologFlush:  true,
 		Server: ServerConfig{
 			// A local sudosrv relay on loopback, plaintext: the recommended
@@ -708,6 +713,8 @@ func (c *Config) Warnings() []string {
 	if !c.LogTTYOut {
 		w = append(w, "log_ttyout is false: an interactive session records essentially nothing")
 	}
+	w = append(w, c.streamWarnings()...)
+	w = append(w, c.routeWarnings()...)
 	for name, shell := range c.Shells {
 		if st, err := os.Stat(shell); err != nil {
 			w = append(w, fmt.Sprintf("shells[%s]: %s is not present on this host", name, shell))
@@ -735,6 +742,113 @@ func (c *Config) Warnings() []string {
 		// here would be noise -- and noise is how warnings get ignored.
 	}
 	return w
+}
+
+// streamWarnings reports settings under which a shell with no terminal runs
+// with some of what passes through it unrecorded.
+func (c *Config) streamWarnings() []string {
+	var w []string
+	toggles := []struct {
+		key     string
+		setting *bool
+	}{
+		{"log_stdin", c.LogStdin},
+		{"log_stdout", c.LogStdout},
+		{"log_stderr", c.LogStderr},
+	}
+	var off []string
+	for _, t := range toggles {
+		if t.setting != nil && !*t.setting {
+			off = append(off, t.key)
+		}
+	}
+	if len(off) > 0 {
+		w = append(w, fmt.Sprintf("%s set to false: a session with no terminal, such as "+
+			"`ssh host bash` or `ssh -T host`, runs with that input or output unrecorded. "+
+			"Remove the setting to record it.", strings.Join(off, ", ")))
+	}
+	return w
+}
+
+// routeWarnings reports routes with record: false whose program is not the
+// single-purpose one that setting is meant for, or could be replaced by one.
+func (c *Config) routeWarnings() []string {
+	var w []string
+	for _, name := range slices.Sorted(maps.Keys(c.ForceCommand.Routes)) {
+		route := c.ForceCommand.Routes[name]
+		if !route.unrecorded() {
+			continue
+		}
+		program := route.Command
+		if len(route.Exec) > 0 {
+			program = route.Exec[0]
+		}
+		// git-shell runs whatever the user put in ~/git-shell-commands.
+		if c.isShell(program) || filepath.Base(program) == "git-shell" {
+			w = append(w, fmt.Sprintf("force_command.routes[%s] has record: false and runs %s, "+
+				"a shell: what is typed into it is not recorded", name, program))
+		}
+		if dir := replaceableBy(program); dir != "" {
+			w = append(w, fmt.Sprintf("force_command.routes[%s] has record: false and %s can be "+
+				"written by users other than root: a recorded user who can write it can put "+
+				"any program there and run it unrecorded", name, dir))
+		}
+	}
+	return w
+}
+
+// replaceableBy returns the first of program, what it links to and the
+// directories above them that someone other than root can write, or "". An
+// entry of a sticky directory cannot be replaced by others than its owner, so
+// such a directory does not count.
+func replaceableBy(program string) string {
+	paths := []string{program}
+	if target, err := filepath.EvalSymlinks(program); err == nil && target != program {
+		paths = append(paths, target)
+	}
+	for _, path := range paths {
+		for {
+			if st, err := os.Stat(path); err == nil && writableByOthers(st) {
+				return path
+			}
+			parent := filepath.Dir(path)
+			if parent == path {
+				break
+			}
+			path = parent
+		}
+	}
+	return ""
+}
+
+func writableByOthers(st os.FileInfo) bool {
+	if st.IsDir() && st.Mode()&os.ModeSticky != 0 {
+		return false
+	}
+	owner, ok := st.Sys().(*syscall.Stat_t)
+	if !ok {
+		return false
+	}
+	perm := st.Mode().Perm()
+	return owner.Uid != 0 || perm&0o002 != 0 || (owner.Gid != 0 && perm&0o020 != 0)
+}
+
+// isShell reports whether program is a general-purpose shell, by the shells map
+// or by the usual names.
+func (c *Config) isShell(program string) bool {
+	if program == "" {
+		return false
+	}
+	for _, shell := range c.Shells {
+		if program == shell {
+			return true
+		}
+	}
+	switch filepath.Base(program) {
+	case "sh", "bash", "dash", "zsh", "ksh", "fish", "csh", "tcsh":
+		return true
+	}
+	return false
 }
 
 // ShouldRecord reports whether sessions for this account are recorded. An entry

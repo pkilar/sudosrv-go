@@ -278,9 +278,10 @@ func TestEndToEndInteractiveSessionLandsOnDisk(t *testing.T) {
 	}
 }
 
-// TestEndToEndNonInteractiveSessionIsMetadataOnly proves the scp path against
-// the real daemon: a record with the command and no I/O streams, and no hang.
-func TestEndToEndNonInteractiveSessionIsMetadataOnly(t *testing.T) {
+// TestEndToEndOptedOutSessionIsMetadataOnly proves the event-only path against
+// the real daemon: with every stream opted out, a record with the command and no
+// I/O streams, and no hang.
+func TestEndToEndOptedOutSessionIsMetadataOnly(t *testing.T) {
 	if testing.Short() {
 		t.Skip("builds and runs the daemon")
 	}
@@ -288,6 +289,7 @@ func TestEndToEndNonInteractiveSessionIsMetadataOnly(t *testing.T) {
 
 	cfg := DefaultConfig()
 	cfg.Server.LogServers = []string{addr}
+	cfg.LogStdin, cfg.LogStdout, cfg.LogStderr = new(false), new(false), new(false)
 
 	_, wOut := pipes(t)
 	rIn := emptyStdin(t)

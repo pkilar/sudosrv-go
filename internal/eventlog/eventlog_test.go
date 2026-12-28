@@ -112,8 +112,12 @@ func TestSplitSyslogLine(t *testing.T) {
 		if len(p) > maxLen {
 			t.Errorf("part %d is %d bytes, over the %d limit: %q", i, len(p), maxLen, p)
 		}
-		if !strings.HasPrefix(p, "   alice : ") {
-			t.Errorf("part %d lost the user prefix: %q", i, p)
+		want := "   alice : "
+		if i > 0 {
+			want += "(command continued) "
+		}
+		if !strings.HasPrefix(p, want) {
+			t.Errorf("part %d does not start with %q: %q", i, want, p)
 		}
 	}
 	// Nothing may be dropped in the split.
@@ -122,7 +126,8 @@ func TestSplitSyslogLine(t *testing.T) {
 		if i > 0 {
 			rejoined.WriteString(" ")
 		}
-		rejoined.WriteString(strings.TrimPrefix(p, "   alice : "))
+		p = strings.TrimPrefix(p, "   alice : ")
+		rejoined.WriteString(strings.TrimPrefix(p, "(command continued) "))
 	}
 	if rejoined.String() != long {
 		t.Errorf("splitting lost or altered content:\n got: %s\nwant: %s", rejoined.String(), long)

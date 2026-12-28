@@ -139,7 +139,7 @@ func startTraced(cmd *exec.Cmd, onExec func(ExecEvent), hooks ...childStartHooks
 		// window -- small, but a hostile .bashrc lives exactly there.
 		cmd.SysProcAttr.Ptrace = true
 
-		if err := cmd.Start(); err != nil {
+		if err := startWithInheritedLimit(cmd); err != nil {
 			started <- err
 			return
 		}

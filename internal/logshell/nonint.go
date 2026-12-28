@@ -4,7 +4,9 @@ package logshell
 
 import (
 	"context"
+	"errors"
 	"io"
+	"log/syslog"
 	"os"
 	"os/exec"
 	"os/signal"
@@ -19,9 +21,9 @@ import (
 // They are *os.File rather than io.Reader/Writer for a reason that matters to
 // scp: when os/exec is handed an *os.File it passes the descriptor straight to
 // the child, but given any other Reader or Writer it inserts a pipe and a
-// copying goroutine. On the pass-through path -- which is the whole point of
-// recording non-interactive sessions as metadata only -- that copy would put a
-// userspace round trip in the middle of every file transfer on the host.
+// copying goroutine. On the pass-through path -- routed file transfers, and
+// streams the configuration leaves unrecorded -- that copy would put a
+// userspace round trip in the middle of every transfer on the host.
 type StdIO struct {
 	In, Out, Err *os.File
 }
@@ -55,6 +57,11 @@ type RunSpec struct {
 	// Config is required. RunNonInteractive dereferences it on entry, to decide
 	// whether any stream is being captured.
 	Config *Config
+
+	// Unrecorded reports that the force_command route which matched has
+	// record: false, so the streams of a session with no terminal are not
+	// recorded. The zero value records.
+	Unrecorded bool
 
 	// Invocation is argv[0] and the arguments handed through to the shell. Its
 	// zero value is legitimate -- that is a shell started with no arguments.
@@ -96,25 +103,40 @@ type RunSpec struct {
 	EnvShell string
 }
 
-// recordsAnyStream reports whether any of the non-tty streams is being captured.
-// When none is, the session is recorded as metadata only.
-func (c *Config) recordsAnyStream() bool {
-	return c.LogStdin || c.LogStdout || c.LogStderr
+// streamCapture says which of a session's non-tty streams are recorded.
+type streamCapture struct{ stdin, stdout, stderr bool }
+
+// any reports whether anything is captured. When nothing is, the session is
+// recorded as metadata only.
+func (s streamCapture) any() bool { return s.stdin || s.stdout || s.stderr }
+
+// capturedStreams applies the configuration to this session.
+func (spec RunSpec) capturedStreams() streamCapture {
+	// A route that sets its streams aside is more particular than the
+	// settings for all sessions, so it comes first.
+	if spec.Unrecorded {
+		return streamCapture{}
+	}
+	record := func(setting *bool) bool { return setting == nil || *setting }
+	cfg := spec.Config
+	return streamCapture{stdin: record(cfg.LogStdin), stdout: record(cfg.LogStdout), stderr: record(cfg.LogStderr)}
 }
 
-// RunNonInteractive runs the shell with no pseudo-terminal: `ssh host cmd`, scp,
-// rsync, git-over-ssh.
+// RunNonInteractive runs the shell with no pseudo-terminal: `ssh host cmd`,
+// `ssh -T host`, scp, rsync, git-over-ssh.
 //
-// By default this records the session as METADATA ONLY -- who ran what, when,
-// and how it exited -- and passes the three streams through untouched. A 10 GB
-// transfer therefore does not produce a 10 GB transcript, and scp stays
-// byte-exact and full speed.
+// A shell with no terminal is still a shell -- it reads commands from stdin or
+// from -c -- so by default stdin, stdout and stderr are all recorded. Each is
+// relayed through logsh byte for byte, with end-of-file passed on and the
+// producer held back when the consumer or the log server is slow.
 //
-// Setting any of log_stdin / log_stdout / log_stderr promotes the session to a
-// full I/O recording of those streams, at the cost of that pass-through.
+// A command matched by a force_command route is recorded the same way. A route
+// with record: false (spec.Unrecorded) is recorded as METADATA ONLY -- who ran
+// what, when, and how it exited -- with the streams passed through untouched,
+// so a 10 GB transfer does not produce a 10 GB transcript.
 func RunNonInteractive(ctx context.Context, spec RunSpec) (Outcome, error) {
 	return runPassthrough(ctx, spec,
-		Nesting{SudoUID: -1, SudoGID: -1}, spec.Config.recordsAnyStream())
+		Nesting{SudoUID: -1, SudoGID: -1}, spec.capturedStreams())
 }
 
 // RunMetadataOnly runs the shell with its streams passed straight through and
@@ -140,10 +162,21 @@ func RunMetadataOnly(ctx context.Context, spec RunSpec, nesting Nesting) (Outcom
 		spec.Config = &cfg
 		return runRecorded(ctx, spec, TerminalIO{In: spec.Std.In, Out: spec.Std.Out}, &nesting)
 	}
-	return runPassthrough(ctx, spec, nesting, false)
+	return runPassthrough(ctx, spec, nesting, streamCapture{})
 }
 
-func runPassthrough(ctx context.Context, spec RunSpec, nesting Nesting, captureStreams bool) (Outcome, error) {
+func runPassthrough(ctx context.Context, spec RunSpec, nesting Nesting, capture streamCapture) (outcome Outcome, err error) {
+	// Held until the record is finalised. See holdFileSizeLimit.
+	defer holdFileSizeLimit()()
+	// Held from before there is a record until it is finalised. See hangup.
+	hung := watchHangup()
+	defer hung.close()
+	defer func() {
+		if sig, ok := hung.signalled(); ok && errors.Is(err, ErrRecordingUnavailable) {
+			outcome, err = signalOutcome(sig), nil
+		}
+	}()
+
 	cleanupRenewal, renewalErr := spec.prepareRenewal()
 	if renewalErr != nil {
 		// Nothing has been started. Returned bare, the caller would read this as
@@ -170,18 +203,29 @@ func runPassthrough(ctx context.Context, spec RunSpec, nesting Nesting, captureS
 	meta.ApplyNesting(nesting)
 	meta.ApplyAuthInfo(spec.Info, spec.Config.StripCertRealms)
 
-	rec, err := StartEventRecorder(ctx, spec.Config, meta, captureStreams)
+	rec, err := StartEventRecorder(ctx, spec.Config, meta, capture.any())
 	if err != nil {
 		return Outcome{}, unavailable(err)
 	}
-	defer func() { _ = rec.Close() }()
+	defer rec.release()
 
 	spec.CmdLog.Bind(meta, rec.LogID())
+
+	// Answer a logsh started inside this session that asks whether it is being
+	// recorded.
+	var beacon *recorderBeacon
+	if capture.any() {
+		beacon = startRecorderBeacon(meta.SessionID)
+	}
+	defer beacon.close()
+	stopGuard := guardRecording(rec, spec.Config, hung, beacon, spec.Std.Err)
+	defer stopGuard()
 
 	var wg sync.WaitGroup
 	var pipes streamPipes
 	var cmd *exec.Cmd
 	var wireErr error
+	var ownGroup bool
 
 	build := func() *exec.Cmd {
 		// Any previous attempt's pipes are spent along with its exec.Cmd, so the
@@ -191,8 +235,15 @@ func runPassthrough(ctx context.Context, spec RunSpec, nesting Nesting, captureS
 		cmd = exec.Command(spec.ShellPath) // #nosec G204 -- see .golangci.yml; allowlisted by ResolveShell
 		cmd.Args = argv
 		cmd.Env = spec.childEnv(WithSessionEnv(PrepareEnv(os.Environ(), spec.EnvShell), spec.CmdLog.SessionID()))
-		pipes, wireErr = spec.wireStreams(cmd, rec, &wg, captureStreams)
+		ownGroup = spec.groupChild(cmd)
+		pipes, wireErr = spec.wireStreams(cmd, rec, capture, hung)
+		beacon.cover(pipes.input, pipes.output)
 		return cmd
+	}
+
+	// Hung up while recording was being set up: start nothing.
+	if sig, ok := hung.signalled(); ok {
+		return recordUnstarted(ctx, rec, spec.CmdLog, sig)
 	}
 
 	child, stopExpiry, err := startSessionChild(build, spec, func() { closeAll(pipes.drains) }, func() error { return wireErr })
@@ -206,41 +257,88 @@ func runPassthrough(ctx context.Context, spec RunSpec, nesting Nesting, captureS
 	// Drop the parent's copies of the child's pipe ends, or the copying
 	// goroutines never see EOF and the wait below never returns.
 	closeAll(pipes.child)
-
-	stopSignals := forwardSignals(cmd)
-	defer stopSignals()
-
-	outcome := child.Wait()
-	if !spec.ExpiryDeadline.IsZero() {
-		closeAll(pipes.stdin)
+	// Only now that a child exists. A start that has to be retried (exec
+	// tracing refused, then run plainly) rebuilds the pipes, and a copier left
+	// over from the abandoned attempt would take input away from the real one.
+	for _, copier := range pipes.copiers {
+		wg.Go(copier)
 	}
+
+	leader := openSessionLeader(cmd.Process.Pid)
+	defer leader.close()
+	// There is no terminal to hang up: the child is sent the signal itself, and
+	// its input ends as it would if the client had gone.
+	forward := func(sig os.Signal) {
+		// A child in a group of its own no longer receives what is sent to
+		// logsh's, so what logsh passes on goes to the whole of it.
+		if s, ok := sig.(syscall.Signal); ok && ownGroup && leader.unreaped() {
+			_ = syscall.Kill(-leader.pid, s)
+			return
+		}
+		_ = cmd.Process.Signal(sig)
+	}
+	finished := hung.supervise(hangupSteps{
+		deliver: func(sig syscall.Signal) {
+			forward(sig)
+			closeAll(pipes.stdin)
+		},
+		forward: forward,
+		kill: func() {
+			// Certificate expiry gives the child a session of its own, which is
+			// then ended as a whole. Otherwise it shares logsh's process group
+			// and only the child itself can safely be killed.
+			switch {
+			case !spec.ExpiryDeadline.IsZero():
+				leader.killSession(spec.Info.Auth.Serial)
+			case hung.killing():
+				leader.killCommand(ownGroup)
+			case leader.running():
+				expiryAuditf(syslog.LOG_WARNING, "session_hangup_killed pid=%d: it ignored the hangup", leader.pid)
+				_ = cmd.Process.Kill()
+			}
+		},
+		abandon: func() { closeAll(pipes.drains) },
+	})
+	defer finished()
+
+	outcome = child.Wait()
+	// The session is over when the child is, whether or not the client ever
+	// closes its end of stdin.
+	closeAll(pipes.stdin)
 	wg.Wait()
+	stopGuard()
+	finished()
+	sig, hungUp := hung.signalled()
 	stopExpiry()
 	spec.CmdLog.End(outcome)
 
-	if err := rec.Exit(ctx, outcome.ExitCode, outcome.Signal, outcome.CoreDumped); err != nil {
-		return outcome, err
+	err = rec.Exit(ctx, outcome.ExitCode, outcome.Signal, outcome.CoreDumped)
+	if hungUp {
+		outcome = signalOutcome(sig)
 	}
-	return outcome, nil
+	return rec.conclude(outcome, err)
+}
+
+// streamPipes is what relaying the captured streams of one child takes.
+type streamPipes struct {
+	child   []*os.File // parent's copies of child ends, closed after start
+	drains  []*os.File // owned relay descriptors, interrupted at expiry
+	stdin   []*os.File // input relay, stopped when the child exits
+	copiers []func()   // one per captured stream, run once the child has started
+
+	input, output []*os.File // the child's ends of the recorded streams
 }
 
 // wireStreams connects the child's three streams, teeing the ones being
-// recorded. It returns the parent-side descriptors that must be closed after
-// the child starts.
-type streamPipes struct {
-	child  []*os.File // parent's copies of child ends, closed after start
-	drains []*os.File // owned relay descriptors, interrupted at expiry
-	stdin  []*os.File // input relay, stopped when the child exits normally
-}
-
-func (spec RunSpec) wireStreams(cmd *exec.Cmd, rec *Recorder, wg *sync.WaitGroup, capture bool) (streamPipes, error) {
+// recorded. Nothing is copied until the caller runs the returned copiers.
+func (spec RunSpec) wireStreams(cmd *exec.Cmd, rec *Recorder, capture streamCapture, hung *hangup) (streamPipes, error) {
 	var pipes streamPipes
 
 	// Pass-through is the default and the fast path: handing os/exec the real
 	// *os.File means the child inherits the descriptor with no copy at all.
 	cmd.Stdin, cmd.Stdout, cmd.Stderr = spec.Std.In, spec.Std.Out, spec.Std.Err
 
-	if capture && spec.Config.LogStdin {
+	if capture.stdin {
 		pr, pw, err := os.Pipe()
 		if err != nil {
 			return pipes, err
@@ -248,23 +346,33 @@ func (spec RunSpec) wireStreams(cmd *exec.Cmd, rec *Recorder, wg *sync.WaitGroup
 		pipes.child = append(pipes.child, pr)
 		pipes.drains = append(pipes.drains, pw)
 		pipes.stdin = append(pipes.stdin, pw)
-		input := spec.Std.In
-		if !spec.ExpiryDeadline.IsZero() {
-			input, err = expiryFile(input, os.O_RDONLY, &pipes.drains)
-			if err != nil {
-				return pipes, err
-			}
-			if input != spec.Std.In {
-				pipes.stdin = append(pipes.stdin, input)
-			}
-		}
 		cmd.Stdin = pr
-		wg.Go(func() {
-			defer func() { _ = pw.Close() }()
-			copyRecording(pw, input, func(b []byte) { _ = rec.Stream("stdin", b) })
+		pipes.input = append(pipes.input, pr)
+		stopR, stopW, err := os.Pipe()
+		if err != nil {
+			return pipes, err
+		}
+		// Closing stopW is what wakes a reader waiting on a silent client. It
+		// must be closed first: closing stopR waits for that reader to return.
+		pipes.drains = append(pipes.drains, stopW, stopR)
+		pipes.stdin = append(pipes.stdin, stopW)
+		input := stoppableReader{src: spec.Std.In, stop: stopR}
+		pipes.copiers = append(pipes.copiers, func() {
+			// A write fails when the command closes its input, which is its
+			// right; nothing more can reach it.
+			err := copyRecording(recordedOnly(pw, rec), input, func(b []byte) { rec.check(rec.Stream("stdin", b)) })
+			// Closing the pipe of a session that is cut off would read as the
+			// end of the input, and could let a script go on before it is
+			// killed. It is closed with the other relay descriptors, once the
+			// child has been collected or killed.
+			if errors.Is(err, errNotRecording) || rec.cutOff() {
+				_, _ = io.Copy(io.Discard, input)
+				return
+			}
+			_ = pw.Close()
 		})
 	}
-	if capture && spec.Config.LogStdout {
+	if capture.stdout {
 		pr, pw, err := os.Pipe()
 		if err != nil {
 			return pipes, err
@@ -272,19 +380,17 @@ func (spec RunSpec) wireStreams(cmd *exec.Cmd, rec *Recorder, wg *sync.WaitGroup
 		pipes.drains = append(pipes.drains, pr)
 		cmd.Stdout = pw
 		pipes.child = append(pipes.child, pw)
-		output := spec.Std.Out
-		if !spec.ExpiryDeadline.IsZero() {
-			output, err = expiryFile(output, os.O_WRONLY, &pipes.drains)
-			if err != nil {
-				return pipes, err
-			}
+		pipes.output = append(pipes.output, pw)
+		output, err := interruptibleOutput(spec.Std.Out, !spec.ExpiryDeadline.IsZero(), &pipes.drains)
+		if err != nil {
+			return pipes, err
 		}
-		wg.Go(func() {
+		pipes.copiers = append(pipes.copiers, func() {
 			defer func() { _ = pr.Close() }()
-			copyRecording(output, pr, func(b []byte) { _ = rec.Stream("stdout", b) })
+			relayStream(shownOnly(output, rec), pr, hung, rec, "stdout")
 		})
 	}
-	if capture && spec.Config.LogStderr {
+	if capture.stderr {
 		pr, pw, err := os.Pipe()
 		if err != nil {
 			return pipes, err
@@ -292,16 +398,14 @@ func (spec RunSpec) wireStreams(cmd *exec.Cmd, rec *Recorder, wg *sync.WaitGroup
 		pipes.drains = append(pipes.drains, pr)
 		cmd.Stderr = pw
 		pipes.child = append(pipes.child, pw)
-		output := spec.Std.Err
-		if !spec.ExpiryDeadline.IsZero() {
-			output, err = expiryFile(output, os.O_WRONLY, &pipes.drains)
-			if err != nil {
-				return pipes, err
-			}
+		pipes.output = append(pipes.output, pw)
+		output, err := interruptibleOutput(spec.Std.Err, !spec.ExpiryDeadline.IsZero(), &pipes.drains)
+		if err != nil {
+			return pipes, err
 		}
-		wg.Go(func() {
+		pipes.copiers = append(pipes.copiers, func() {
 			defer func() { _ = pr.Close() }()
-			copyRecording(output, pr, func(b []byte) { _ = rec.Stream("stderr", b) })
+			relayStream(shownOnly(output, rec), pr, hung, rec, "stderr")
 		})
 	}
 	return pipes, nil
@@ -314,18 +418,25 @@ func closeAll(fs []*os.File) {
 }
 
 // copyRecording copies src to dst, handing each chunk to record on the way.
-func copyRecording(dst io.Writer, src io.Reader, record func([]byte)) {
+//
+// Recording comes first. The write can fail after delivering part of the chunk
+// -- the reader went away, or the session ended and interrupted it -- and what
+// was delivered must not be missing from the record.
+//
+// It returns the error of a failed write, and nil when src ended or could not
+// be read.
+func copyRecording(dst io.Writer, src io.Reader, record func([]byte)) error {
 	buf := make([]byte, relayBufSize)
 	for {
 		n, err := src.Read(buf)
 		if n > 0 {
-			if _, werr := dst.Write(buf[:n]); werr != nil {
-				return
-			}
 			record(buf[:n])
+			if _, werr := dst.Write(buf[:n]); werr != nil {
+				return werr
+			}
 		}
 		if err != nil {
-			return
+			return nil
 		}
 	}
 }
@@ -354,7 +465,7 @@ func StartEventRecorder(ctx context.Context, cfg *Config, meta SessionMeta, expe
 		_ = sink.Close()
 		return nil, err
 	}
-	return &Recorder{sink: sink, cfg: cfg, start: now, last: now, logID: logID}, nil
+	return newRecorder(sink, cfg, now, logID, accept), nil
 }
 
 // Stream records a buffer on one of the non-tty streams.
@@ -376,7 +487,9 @@ func (r *Recorder) Stream(name string, data []byte) error {
 	})
 }
 
-// interruptibleSignals are forwarded to a non-interactive child.
+// interruptibleSignals are the ones that end a session: recording hangs the
+// session up on them (see hangup), and an unrecorded supervised one forwards
+// them to its child.
 //
 // There is no pty here, so there is no tty driver to turn a ^C into a signal for
 // the child: logsh is simply another process in the same process group, and

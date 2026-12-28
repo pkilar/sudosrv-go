@@ -535,8 +535,8 @@ func TestStorageSession(t *testing.T) {
 		exitMsg := &pb.ClientMessage{
 			Type: &pb.ClientMessage_ExitMsg{
 				ExitMsg: &pb.ExitMessage{
-					ExitValue:  -1,
-					Signal:     "SIGKILL",
+					ExitValue:  137,
+					Signal:     "KILL",
 					DumpedCore: true,
 					RunTime:    &pb.TimeSpec{TvSec: 10, TvNsec: 500000000},
 				},
@@ -560,8 +560,8 @@ func TestStorageSession(t *testing.T) {
 			t.Fatalf("Failed to unmarshal log.json: %v", err)
 		}
 
-		if logMeta["signal"] != "SIGKILL" {
-			t.Errorf("Expected signal 'SIGKILL', got '%v'", logMeta["signal"])
+		if logMeta["signal"] != "KILL" {
+			t.Errorf("Expected signal 'KILL', got '%v'", logMeta["signal"])
 		}
 
 		if logMeta["dumped_core"] != true {
@@ -594,6 +594,10 @@ func TestStorageSession(t *testing.T) {
 					AlertTime: &pb.TimeSpec{TvSec: 1700000000, TvNsec: 0},
 					Reason:    "policy violation detected",
 					InfoMsgs: []*pb.InfoMessage{
+						{Key: "submituser", Value: &pb.InfoMessage_Strval{Strval: "alice"}},
+						{Key: "submithost", Value: &pb.InfoMessage_Strval{Strval: "host"}},
+						{Key: "runuser", Value: &pb.InfoMessage_Strval{Strval: "root"}},
+						{Key: "command", Value: &pb.InfoMessage_Strval{Strval: "/bin/sh"}},
 						{Key: "command", Value: &pb.InfoMessage_Strval{Strval: "/usr/bin/rm -rf /"}},
 					},
 				},
@@ -643,6 +647,10 @@ func TestStorageSession(t *testing.T) {
 				AcceptMsg: &pb.AcceptMessage{
 					SubmitTime: &pb.TimeSpec{TvSec: 1700000100, TvNsec: 0},
 					InfoMsgs: []*pb.InfoMessage{
+						{Key: "submituser", Value: &pb.InfoMessage_Strval{Strval: "alice"}},
+						{Key: "submithost", Value: &pb.InfoMessage_Strval{Strval: "host"}},
+						{Key: "runuser", Value: &pb.InfoMessage_Strval{Strval: "root"}},
+						{Key: "command", Value: &pb.InfoMessage_Strval{Strval: "/bin/sh"}},
 						{Key: "command", Value: &pb.InfoMessage_Strval{Strval: "/usr/bin/cat /etc/passwd"}},
 						{Key: "event_type", Value: &pb.InfoMessage_Strval{Strval: "reject"}},
 						{Key: "submit_time", Value: &pb.InfoMessage_Strval{Strval: "attacker time"}},
@@ -704,6 +712,10 @@ func TestStorageSession(t *testing.T) {
 					SubmitTime: &pb.TimeSpec{TvSec: 1700000200, TvNsec: 0},
 					Reason:     "policy denied sub-command",
 					InfoMsgs: []*pb.InfoMessage{
+						{Key: "submituser", Value: &pb.InfoMessage_Strval{Strval: "alice"}},
+						{Key: "submithost", Value: &pb.InfoMessage_Strval{Strval: "host"}},
+						{Key: "runuser", Value: &pb.InfoMessage_Strval{Strval: "root"}},
+						{Key: "command", Value: &pb.InfoMessage_Strval{Strval: "/bin/sh"}},
 						{Key: "command", Value: &pb.InfoMessage_Strval{Strval: "/usr/sbin/visudo"}},
 						{Key: "event_type", Value: &pb.InfoMessage_Strval{Strval: "accept"}},
 						{Key: "reason", Value: &pb.InfoMessage_Strval{Strval: "attacker override"}},
@@ -766,6 +778,10 @@ func TestStorageSession(t *testing.T) {
 					AcceptMsg: &pb.AcceptMessage{
 						SubmitTime: &pb.TimeSpec{TvSec: int64(1700000000 + i*100), TvNsec: 0},
 						InfoMsgs: []*pb.InfoMessage{
+							{Key: "submituser", Value: &pb.InfoMessage_Strval{Strval: "alice"}},
+							{Key: "submithost", Value: &pb.InfoMessage_Strval{Strval: "host"}},
+							{Key: "runuser", Value: &pb.InfoMessage_Strval{Strval: "root"}},
+							{Key: "command", Value: &pb.InfoMessage_Strval{Strval: "/bin/sh"}},
 							{Key: "command", Value: &pb.InfoMessage_Strval{Strval: fmt.Sprintf("/bin/cmd%d", i)}},
 						},
 					},

@@ -113,13 +113,16 @@ func TestApplyNestingRecordsWhoEscalated(t *testing.T) {
 		User: "root", UID: 0, Group: "root", GID: 0,
 		SubmitUser: "root", SubmitUID: 0, SubmitGroup: "root", SubmitGID: 0,
 	}
+	// A uid with no account, so that the host's passwd cannot rename alice.
+	const aliceUID = 2000000123
 	meta.ApplyNesting(Nesting{
-		Kind: NestedSudo, SudoUser: "alice", SudoUID: 1000, SudoGID: 1000,
+		Kind: NestedSudo, SudoUser: "alice", SudoUID: aliceUID, SudoGID: 1000,
+		sudoUIDs: []int{aliceUID}, // what a verified sudo ancestor reports
 	})
 
-	if meta.SubmitUser != "alice" || meta.SubmitUID != 1000 {
-		t.Errorf("submitter = %s/%d, want alice/1000; the record cannot say who escalated",
-			meta.SubmitUser, meta.SubmitUID)
+	if meta.SubmitUser != "alice" || meta.SubmitUID != aliceUID {
+		t.Errorf("submitter = %s/%d, want alice/%d; the record cannot say who escalated",
+			meta.SubmitUser, meta.SubmitUID, aliceUID)
 	}
 	if meta.User != "root" || meta.UID != 0 {
 		t.Errorf("runner = %s/%d, want root/0; the session does run as root",
@@ -174,30 +177,19 @@ func TestWithSessionEnvPublishesTheSessionID(t *testing.T) {
 	}
 }
 
-// TestDetectNestingFindsTheEnclosingLogshFromEnv covers the fast path. Ancestry
-// is the signal that survives sudo, but the env marker is what carries the
-// parent's UUID for correlation.
-func TestDetectNestingFindsTheEnclosingLogshFromEnv(t *testing.T) {
-	// This covers the DEFAULT branch of DetectNesting -- the one reached only
-	// when the ancestry walk finds nothing -- so it is meaningless if the test
-	// runner itself has a sudo or logsh ancestor. Clearing SUDO_USER is not
-	// enough: ancestry is deliberately the signal that cannot be lied to, and
-	// it reports sudo whatever the environment says. Packagers hit this,
-	// because makepkg's check() commonly runs under sudo and the suite then
-	// failed the build.
-	if walkAncestry() != NestedNone {
-		t.Skip("the test runner has a sudo or logsh ancestor; the env fallback " +
-			"under test applies only when ancestry finds nothing")
-	}
+// TestDetectNestingIgnoresTheSessionVariable: LOGSH_SESSION is set by whoever
+// likes, so on its own it says nothing about being recorded.
+func TestDetectNestingIgnoresTheSessionVariable(t *testing.T) {
+	// The walk cannot be lied to, so these need a test runner without a sudo
+	// ancestor. Packagers hit this, because makepkg's check() commonly runs
+	// under sudo.
+	skipIfAlreadyNested(t)
 	t.Setenv(LogshSessionEnv, "outer-uuid")
-	t.Setenv("SUDO_USER", "")
 
 	n := DetectNesting()
-	if n.Kind != NestedLogsh {
-		t.Errorf("Kind = %v, want %v with %s set", n.Kind, NestedLogsh, LogshSessionEnv)
-	}
-	if n.ParentSession != "outer-uuid" {
-		t.Errorf("ParentSession = %q, want the enclosing session's id", n.ParentSession)
+	if n.Kind != NestedNone || n.ParentSession != "" {
+		t.Errorf("DetectNesting with only %s set = %v/%q, want an unnested session",
+			LogshSessionEnv, n.Kind, n.ParentSession)
 	}
 }
 
@@ -205,15 +197,19 @@ func TestDetectNestingFindsTheEnclosingLogshFromEnv(t *testing.T) {
 // nested paths. `go test` itself is the parent here, which is neither sudo nor
 // a logsh.
 func TestDetectNestingIsQuietWhenNotNested(t *testing.T) {
-	// Ancestry, not SUDO_USER: the walk is what DetectNesting actually
-	// consults, and it reports a sudo ancestor even when the variable is unset.
-	if walkAncestry() != NestedNone {
-		t.Skip("the test runner has a sudo or logsh ancestor")
-	}
+	skipIfAlreadyNested(t)
 	t.Setenv(LogshSessionEnv, "")
 
 	if n := DetectNesting(); n.Kind != NestedNone {
 		t.Errorf("Kind = %v, want %v for an ordinary invocation", n.Kind, NestedNone)
+	}
+}
+
+func skipIfAlreadyNested(t *testing.T) {
+	t.Helper()
+	var n Nesting
+	if walkAncestry(&n); n.Kind != NestedNone {
+		t.Skip("the test runner has a sudo or logsh ancestor")
 	}
 }
 
@@ -262,22 +258,6 @@ func TestProcInfoHandlesExecutableNamesWithSpaces(t *testing.T) {
 	}
 }
 
-// TestIsShellSymlinkNameIsConservative keeps the ancestry check from calling
-// every "l"-prefixed program a nested logsh.
-func TestIsShellSymlinkNameIsConservative(t *testing.T) {
-	for _, yes := range []string{"lbash", "lzsh", "lsh", "-lbash"} {
-		if !isShellSymlinkName(yes) {
-			t.Errorf("%q was not recognised as a logsh symlink", yes)
-		}
-	}
-	for _, no := range []string{"less", "ls", "ln", "login", "bash", "sudo", ""} {
-		if isShellSymlinkName(no) {
-			t.Errorf("%q was mistaken for a logsh symlink; every session under it would "+
-				"silently stop being recorded", no)
-		}
-	}
-}
-
 // TestMetadataOnlySessionRecordsNoTranscript is the point of the whole feature:
 // a nested session must leave a record without duplicating the bytes.
 func TestMetadataOnlySessionRecordsNoTranscript(t *testing.T) {
@@ -287,7 +267,9 @@ func TestMetadataOnlySessionRecordsNoTranscript(t *testing.T) {
 	_, wOut := pipes(t)
 	rIn := emptyStdin(t)
 
-	nesting := Nesting{Kind: NestedSudo, SudoUser: "alice", SudoUID: 1000, SudoGID: 1000}
+	const aliceUID = 2000000123
+	nesting := Nesting{Kind: NestedSudo, SudoUser: "alice", SudoUID: aliceUID, SudoGID: 1000,
+		sudoUIDs: []int{aliceUID}}
 	inv := Invocation{Name: "lbash", LoginShell: true,
 		Args: []string{"-c", "printf 'NOT-DUPLICATED\\n'; exit 5"}}
 

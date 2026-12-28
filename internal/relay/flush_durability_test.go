@@ -98,9 +98,9 @@ func ioAccept() *pb.ClientMessage {
 	return &pb.ClientMessage{Type: &pb.ClientMessage_AcceptMsg{AcceptMsg: &pb.AcceptMessage{
 		SubmitTime:   &pb.TimeSpec{TvSec: 1},
 		ExpectIobufs: true,
-		InfoMsgs: []*pb.InfoMessage{{
+		InfoMsgs: identified(&pb.InfoMessage{
 			Key: "command", Value: &pb.InfoMessage_Strval{Strval: "/bin/ls"},
-		}},
+		}),
 	}}}
 }
 
@@ -108,9 +108,9 @@ func eventOnlyAccept() *pb.ClientMessage {
 	return &pb.ClientMessage{Type: &pb.ClientMessage_AcceptMsg{AcceptMsg: &pb.AcceptMessage{
 		SubmitTime:   &pb.TimeSpec{TvSec: 1},
 		ExpectIobufs: false,
-		InfoMsgs: []*pb.InfoMessage{{
+		InfoMsgs: identified(&pb.InfoMessage{
 			Key: "command", Value: &pb.InfoMessage_Strval{Strval: "/bin/ls"},
-		}},
+		}),
 	}}}
 }
 

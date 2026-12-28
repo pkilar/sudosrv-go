@@ -9,11 +9,13 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
 	"sudosrv/internal/config"
 	"sudosrv/internal/eventlog"
+	"sudosrv/internal/protocol"
 	"sudosrv/internal/relay"
 	pb "sudosrv/pkg/sudosrv_proto"
 
@@ -171,7 +173,7 @@ func TestRefusedCommandIsRecordedOnce(t *testing.T) {
 		},
 		{
 			name: "host name over its bound", cfg: templatedLocalConfig,
-			replace: map[string]string{"submithost": strings.Repeat("h", evlogHostNameMax+1)},
+			replace: map[string]string{"submithost": strings.Repeat("h", protocol.HostNameMax+1)},
 			cause:   "submithost is 1024 bytes",
 		},
 	}
@@ -228,7 +230,7 @@ func TestOversizedFieldIsBoundedInRefusalRecord(t *testing.T) {
 	lh := startHandler(t, templatedLocalConfig(t), nil)
 
 	// One byte of padding puts a two-byte character across the bound.
-	command := "/" + strings.Repeat("é", evlogPathMax)
+	command := "/" + strings.Repeat("é", protocol.PathMax)
 	lh.send(t, acceptWith(false, map[string]string{"command": command}))
 	if lh.reply(t).GetError() == "" {
 		t.Fatal("no error reply")
@@ -240,8 +242,8 @@ func TestOversizedFieldIsBoundedInRefusalRecord(t *testing.T) {
 		t.Fatalf("got %d records, want 1", len(got))
 	}
 	logged, _ := got[0]["command"].(string)
-	if len(logged) > evlogPathMax || len(logged) < evlogPathMax-1 || !strings.HasPrefix(command, logged) {
-		t.Errorf("command logged with %d bytes, want the first %d bytes of it, cut at a character", len(logged), evlogPathMax)
+	if len(logged) > protocol.PathMax || len(logged) < protocol.PathMax-1 || !strings.HasPrefix(command, logged) {
+		t.Errorf("command logged with %d bytes, want the first %d bytes of it, cut at a character", len(logged), protocol.PathMax)
 	}
 }
 
@@ -282,6 +284,36 @@ func TestRefusedCommandCannotForgeRecords(t *testing.T) {
 
 			assertRefusalRecorded(t, events(), msg)
 		})
+	}
+}
+
+// TestRefusalRecordCarriesTheArguments pins that the alert of a refused
+// command says what it was run with, and keeps what is not UTF-8 visible.
+func TestRefusalRecordCarriesTheArguments(t *testing.T) {
+	records := eventRecordsToFile(t)
+	lh := startHandler(t, relayConfig(t.TempDir(), true), nil)
+
+	msg := acceptFrom("alice", false)
+	accept := msg.GetAcceptMsg()
+	accept.InfoMsgs = append(accept.InfoMsgs, &pb.InfoMessage{
+		Key: "runargv",
+		Value: &pb.InfoMessage_Strlistval{Strlistval: &pb.InfoMessage_StringList{
+			Strings: []string{"sh", "-c", "rm -rf /var/log/audit/" + string([]byte{0xff})},
+		}},
+	})
+	lh.send(t, msg)
+	if lh.reply(t).GetError() == "" {
+		t.Fatal("no error reply")
+	}
+	lh.expectReturned(t)
+
+	got := records()
+	if len(got) != 1 {
+		t.Fatalf("event records = %v, want one", got)
+	}
+	want := []any{"sh", "-c", "rm -rf /var/log/audit/" + string([]byte{0x5c}) + "xff"}
+	if argv, _ := got[0]["runargv"].([]any); !slices.Equal(argv, want) {
+		t.Errorf("runargv = %q, want %q", got[0]["runargv"], want)
 	}
 }
 
@@ -346,9 +378,10 @@ func TestRefusedSubCommandNamesItsSession(t *testing.T) {
 	for name, sub := range map[string]struct {
 		replace map[string]string
 		cause   string
+		accepts int
 	}{
-		"store fails":      {map[string]string{"command": "/bin/id"}, "disk on fire"},
-		"field over bound": {map[string]string{"command": "/bin/id", "runuser": strings.Repeat("r", evlogLoginNameMax+1)}, "runuser is 256 bytes"},
+		"store fails":      {map[string]string{"command": "/bin/id"}, "disk on fire", 1},
+		"field over bound": {map[string]string{"command": "/bin/id", "runuser": strings.Repeat("r", protocol.LoginNameMax+1)}, "runuser is 256 bytes", 0},
 	} {
 		t.Run(name, func(t *testing.T) {
 			records := eventRecordsToFile(t)
@@ -364,11 +397,20 @@ func TestRefusedSubCommandNamesItsSession(t *testing.T) {
 			}
 			lh.expectReturned(t)
 
+			// A sub-command is logged as accepted before it is stored, so
+			// that record is there too unless the message itself was refused.
 			var alerts []map[string]any
+			subAccepts := 0
 			for _, record := range records() {
-				if record["event"] == "alert" {
+				switch {
+				case record["event"] == "alert":
 					alerts = append(alerts, record)
+				case record["event"] == "accept" && record["command"] == "/bin/id":
+					subAccepts++
 				}
+			}
+			if subAccepts != sub.accepts {
+				t.Errorf("sub-command accept records = %d, want %d", subAccepts, sub.accepts)
 			}
 			if len(alerts) != 1 {
 				t.Fatalf("alerts = %v, want one", alerts)

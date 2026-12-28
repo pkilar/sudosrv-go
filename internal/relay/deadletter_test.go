@@ -149,7 +149,8 @@ func TestIOSessionWithoutExitIsParkedNotRemoved(t *testing.T) {
 // TestEventOnlySessionStillRetires guards the boundary of the change above.
 // C sends no acknowledgement for an event-only session at all -- handle_exit
 // goes straight to FINISHED, "No commit point to send to client" -- so for
-// these the write IS the completion and the journal must still be removed.
+// these the upstream closing without a refusal is the completion, and the
+// journal must still be removed.
 // Parking them would leave a file per event-only session on disk forever.
 func TestEventOnlySessionStillRetires(t *testing.T) {
 	path := writeCacheFile(t, eventOnlyAccept(), exitMsg())

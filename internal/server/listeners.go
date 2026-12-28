@@ -50,8 +50,9 @@ func listenerSet(cfg *config.Config) []struct {
 	return want
 }
 
-// bindListener binds one listener and wraps it in TLS when required.
-func (s *Server) bindListener(addr string, isTLS bool) (*boundListener, error) {
+// bindListener binds one listener, wrapping it in TLS served by provider when
+// required.
+func (s *Server) bindListener(addr string, isTLS bool, provider *tlsConfigProvider) (*boundListener, error) {
 	base, err := listenTCP(s.ctx, addr)
 	if err != nil {
 		kind := "plaintext"
@@ -60,23 +61,41 @@ func (s *Server) bindListener(addr string, isTLS bool) (*boundListener, error) {
 		}
 		return nil, fmt.Errorf("failed to start %s listener on %s: %w", kind, addr, err)
 	}
-	bl := &boundListener{addr: addr, isTLS: isTLS, ln: base}
+	bl := &boundListener{addr: addr, isTLS: isTLS, ln: preSessionListener{base}}
 	if isTLS {
-		if s.tlsProvider == nil {
+		if provider == nil {
 			_ = base.Close()
 			return nil, fmt.Errorf("internal: TLS listener requested on %s with no TLS configuration built", addr)
 		}
-		bl.ln = tls.NewListener(base, s.tlsProvider.listenerConfig())
+		bl.ln = tls.NewListener(bl.ln, provider.listenerConfig())
 	}
 	return bl, nil
 }
 
-// reconcileListeners brings the live listener set in line with cfg, leaving
-// every established connection untouched.
+// listenerPlan is the change that brings the live listener set in line with a
+// configuration. Its new listeners are bound but not yet accepting.
+type listenerPlan struct {
+	listeners []*boundListener // the set in force once committed
+	added     []*boundListener // bound for this plan
+	removed   []*boundListener // live now, dropped by the configuration
+}
+
+// discard releases what planning bound, leaving the live listeners alone.
+func (p *listenerPlan) discard() {
+	for _, a := range p.added {
+		if err := a.ln.Close(); err != nil {
+			slog.Error("Failed to close unused listener", "address", a.addr, "error", err)
+		}
+	}
+}
+
+// planListeners binds every listener cfg asks for that is not already live,
+// without changing which listeners are serving. New TLS listeners are served by
+// provider.
 //
-// It binds every NEW address before closing any removed one, which is where it
-// deliberately parts company with C. C frees the departing listeners first and
-// binds afterwards, so a bind failure can leave the daemon with nothing
+// Every NEW address is bound before any removed one is closed, which is where
+// this deliberately parts company with C. C frees the departing listeners first
+// and binds afterwards, so a bind failure can leave the daemon with nothing
 // listening -- at which point server_reload() calls sudo_fatalx("unable to setup
 // listen socket") and the process exits (logsrvd/logsrvd.c:1809-1874). Binding
 // first means a reload that cannot be satisfied changes nothing and the daemon
@@ -88,14 +107,11 @@ func (s *Server) bindListener(addr string, isTLS bool) (*boundListener, error) {
 // released yet. That reload is refused with a clear error and needs either two
 // reloads or a restart.
 //
-// Closing a net.Listener stops accepts; it does not disturb connections already
-// accepted from it, so in-flight sessions survive a listener being removed.
 // Conformance: docs/logsrvd-reference/ ARCH-019, CONF-019.
-func (s *Server) reconcileListeners(cfg *config.Config) error {
+func (s *Server) planListeners(cfg *config.Config, provider *tlsConfigProvider) (*listenerPlan, error) {
 	want := listenerSet(cfg)
 
-	keep := make([]*boundListener, 0, len(want))
-	var added []*boundListener
+	plan := &listenerPlan{listeners: make([]*boundListener, 0, len(want))}
 	used := make(map[*boundListener]bool, len(s.listeners))
 
 	for _, w := range want {
@@ -108,27 +124,33 @@ func (s *Server) reconcileListeners(cfg *config.Config) error {
 		}
 		if match != nil {
 			used[match] = true
-			keep = append(keep, match)
+			plan.listeners = append(plan.listeners, match)
 			continue
 		}
-		bl, err := s.bindListener(w.addr, w.isTLS)
+		bl, err := s.bindListener(w.addr, w.isTLS, provider)
 		if err != nil {
-			// Roll back: close only what THIS call bound. Everything that was
-			// already serving keeps serving.
-			for _, a := range added {
-				_ = a.ln.Close()
-			}
-			return err
+			plan.discard()
+			return nil, err
 		}
-		added = append(added, bl)
-		keep = append(keep, bl)
+		plan.added = append(plan.added, bl)
+		plan.listeners = append(plan.listeners, bl)
 	}
 
-	// Every bind succeeded; retire the listeners the new configuration dropped.
 	for _, have := range s.listeners {
-		if used[have] {
-			continue
+		if !used[have] {
+			plan.removed = append(plan.removed, have)
 		}
+	}
+	return plan, nil
+}
+
+// commitListeners retires the listeners the plan drops and starts serving the
+// ones it added. Every established connection is left untouched: closing a
+// net.Listener stops accepts and nothing more, so in-flight sessions survive a
+// listener being removed.
+// Conformance: docs/logsrvd-reference/ ARCH-019, CONF-019.
+func (s *Server) commitListeners(plan *listenerPlan) {
+	for _, have := range plan.removed {
 		if err := have.ln.Close(); err != nil {
 			slog.Error("Failed to close listener removed by reload", "address", have.addr, "error", err)
 		} else {
@@ -136,13 +158,10 @@ func (s *Server) reconcileListeners(cfg *config.Config) error {
 		}
 	}
 
-	s.listeners = keep
+	s.listeners = plan.listeners
 
-	// Serve the newly bound ones only now, so a rolled-back reload never spawns
-	// an accept loop for a listener it then closed.
-	for _, bl := range added {
+	for _, bl := range plan.added {
 		s.waitGroup.Go(func() { s.acceptLoop(bl.ln) })
 		slog.Info("Started listener added by reload", "address", bl.addr, "tls", bl.isTLS)
 	}
-	return nil
 }

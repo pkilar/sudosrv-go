@@ -13,9 +13,10 @@ import (
 	"time"
 )
 
-// sink is a destination for formatted event lines.
+// sink is a destination for formatted event lines. breakable says whether a
+// destination with a length limit may split the line.
 type sink interface {
-	write(priority int, submitUser, line string, when time.Time)
+	write(priority int, submitUser, line string, when time.Time, breakable bool)
 	close() error
 }
 
@@ -120,7 +121,9 @@ func (s *syslogSink) writerFor(pri int) (*syslog.Writer, error) {
 }
 
 // write emits one event, splitting over-long sudo-format lines the way C does.
-func (s *syslogSink) write(pri int, submitUser, line string, _ time.Time) {
+// A line that must not be broken is sent whole; if syslog will not take it that
+// large, it is split after all rather than lost.
+func (s *syslogSink) write(pri int, submitUser, line string, _ time.Time, breakable bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
@@ -129,6 +132,13 @@ func (s *syslogSink) write(pri int, submitUser, line string, _ time.Time) {
 		// One warning per event is noisy but a silent audit hole is worse.
 		slog.Warn("Event log: cannot reach syslog", "error", err)
 		return
+	}
+	if !breakable {
+		_, err := w.Write([]byte(syslogPrefix(submitUser) + line))
+		if err == nil {
+			return
+		}
+		slog.Warn("Event log: cannot send the record whole, splitting it", "error", err, "bytes", len(line))
 	}
 	for _, part := range splitSyslogLine(submitUser, line, s.maxLen) {
 		if _, err := w.Write([]byte(part)); err != nil {
@@ -151,25 +161,32 @@ func (s *syslogSink) close() error {
 	return firstErr
 }
 
+// continuationMarker is how C marks every message after a record's first
+// (do_syslog_sudo). Without it the tail of a long argument or directory name
+// reads as a record of its own.
+const continuationMarker = "(command continued) "
+
+// syslogPrefix is the "%8s : " that opens every message of a record.
+func syslogPrefix(submitUser string) string {
+	return fmt.Sprintf("%8s : ", submitUser)
+}
+
 // splitSyslogLine reproduces do_syslog_sudo's line breaking: the record is
 // emitted as "%8s : %s" of submituser and the line, and anything longer than
 // maxlen is broken at the last space that fits, with the remainder emitted as
-// further messages under the same prefix.
+// further messages marked "(command continued)".
 //
 // C's budget subtracts the format overhead and the user name from maxlen
 // (lib/eventlog/eventlog.c do_syslog_sudo), which is what keeps the ASSEMBLED
 // message within the limit rather than just its tail.
 func splitSyslogLine(submitUser, line string, maxLen int) []string {
-	prefix := fmt.Sprintf("%8s : ", submitUser)
-	budget := maxLen - len(prefix)
-	if budget < 1 {
-		// A pathological maxlen/user combination. Emit whole rather than loop.
-		return []string{prefix + line}
-	}
-
+	prefix := syslogPrefix(submitUser)
 	var out []string
 	for len(line) > 0 {
-		if len(line) <= budget {
+		budget := maxLen - len(prefix)
+		// A pathological maxlen/user combination leaves no room at all: emit
+		// the rest whole rather than loop.
+		if budget < 1 || len(line) <= budget {
 			out = append(out, prefix+line)
 			break
 		}
@@ -179,6 +196,9 @@ func splitSyslogLine(submitUser, line string, maxLen int) []string {
 		}
 		out = append(out, prefix+line[:cut])
 		line = strings.TrimLeft(line[cut:], " ")
+		if len(out) == 1 {
+			prefix += continuationMarker
+		}
 	}
 	return out
 }
@@ -206,7 +226,7 @@ func newFileSink(path, timeFormat string, mode os.FileMode) (*fileSink, error) {
 	return &fileSink{path: path, timeFormat: timeFormat, f: f}, nil
 }
 
-func (s *fileSink) write(_ int, submitUser, line string, when time.Time) {
+func (s *fileSink) write(_ int, submitUser, line string, when time.Time, _ bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 

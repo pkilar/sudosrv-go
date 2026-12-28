@@ -72,7 +72,7 @@ func watchSuspend(fd uintptr, saved, raw *syscall.Termios, rec *Recorder) func()
 				name := signalName(sysSig)
 
 				if rec != nil {
-					_ = rec.Suspend(name)
+					rec.check(rec.Suspend(name))
 				}
 				// Hand the user back a usable terminal before going away.
 				if saved != nil {
@@ -92,7 +92,7 @@ func watchSuspend(fd uintptr, saved, raw *syscall.Termios, rec *Recorder) func()
 					_ = SetTermios(fd, raw)
 				}
 				if rec != nil {
-					_ = rec.Suspend("CONT")
+					rec.check(rec.Suspend("CONT"))
 				}
 			case <-done:
 				return

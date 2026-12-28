@@ -1,9 +1,18 @@
 // Filename: pkg/sudosrv_proto/sudo_logsrv.proto
-syntax = "proto3";
+edition = "2023";
 
 package sudosrv_proto;
 
 option go_package = "sudosrv/pkg/sudosrv_proto";
+
+// sudo's own schema is proto3. This one is the same schema written as an
+// edition so that UTF-8 validation of string fields can be turned off: sudo and
+// sudo_logsrvd treat strings as arbitrary bytes (file names and arguments need
+// not be UTF-8), and a validating decoder would refuse the whole message, so the
+// command could not be logged. The wire format is that of proto3.
+option features.utf8_validation = NONE;
+// proto3 presence: a scalar has no "unset" state and its zero is not sent.
+option features.field_presence = IMPLICIT;
 
 // From sudo_logsrv.proto - used for marshaling/unmarshaling
 // See https://www.sudo.ws/man/1.9.0/sudo_logsrv.proto.man.html

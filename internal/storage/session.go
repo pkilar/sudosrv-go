@@ -24,6 +24,7 @@ import (
 	"strconv"
 	"strings"
 	"sudosrv/internal/config"
+	"sudosrv/internal/eventlog"
 	"sudosrv/internal/protocol"
 	"sudosrv/internal/sessions"
 	pb "sudosrv/pkg/sudosrv_proto"
@@ -31,6 +32,7 @@ import (
 	"sync/atomic"
 	"syscall"
 	"time"
+	"unicode/utf8"
 	"uuid"
 
 	"google.golang.org/protobuf/proto"
@@ -120,22 +122,13 @@ var preCreateStreams = map[string]bool{
 	"stdout": true, "stderr": true, "ttyout": true,
 }
 
-// validSuspendSignals is the set of signal names allowed in CommandSuspend messages,
-// matching the C sudo_logsrvd validation (signals sent without "SIG" prefix).
-var validSuspendSignals = map[string]bool{
-	"STOP": true,
-	"TSTP": true,
-	"CONT": true,
-	"TTIN": true,
-	"TTOU": true,
+// validateAccept checks the accept that opens a session here.
+func validateAccept(acceptMsg *pb.AcceptMessage) error {
+	return protocol.ValidateClientMessage(&pb.ClientMessage{
+		Type: &pb.ClientMessage_AcceptMsg{AcceptMsg: acceptMsg},
+	}, protocol.NoSession)
 }
 
-// seqMutexMap holds per-directory mutexes for sequence file access to reduce
-// contention. Entries are never removed because the set of distinct log
-// directories is expected to be small and stable (typically one per
-// iolog_dir template). If the deployment creates directories dynamically
-// at a high rate, this map will grow unboundedly; in that scenario consider
-// adding an eviction policy.
 var seqMutexMap = make(map[string]*sync.Mutex)
 var seqMutexMapLock sync.RWMutex
 
@@ -181,27 +174,42 @@ func openSessionRoot(dir string) (*os.Root, error) {
 // while matching C sudo_logsrvd's strlcpy_no_slash() (lib/iolog/iolog_path.c),
 // which maps '/' to '_'. This both blocks traversal and produces the same
 // on-disk component a C server would (e.g. a submituser "a/b" -> "a_b").
+//
+// Every other byte is kept, valid UTF-8 or not, as C keeps it: a file name is
+// bytes, distinct values stay distinct, and sudoreplay lists and replays them.
+// NUL is the exception, since no file name can hold it. C's strings end there,
+// so it cannot arise; here it becomes '_' rather than refusing the session.
 func sanitizePathComponent(s string) string {
-	return strings.ReplaceAll(s, "/", "_")
+	return pathByteReplacer.Replace(s)
 }
+
+var pathByteReplacer = strings.NewReplacer("/", "_", "\x00", "_")
 
 // sanitizeLogSummaryField makes a client-supplied value safe for the plaintext
 // `log` summary file, whose first line is colon-delimited and whose records are
 // newline-delimited. Control characters (including CR/LF) are replaced with '?'
 // so a hostile client cannot split a record or forge additional ones, and ':'
 // is replaced with '_' in colon-delimited fields so field boundaries cannot be
-// shifted. log.json is unaffected — JSON encoding already escapes these.
+// shifted. A byte that is not part of valid UTF-8 is written in octal, #ooo, as
+// the event log writes it. log.json is unaffected by all of this: it is built
+// from the original value.
 func sanitizeLogSummaryField(s string, colonDelimited bool) string {
-	return strings.Map(func(r rune) rune {
+	var b strings.Builder
+	for i := 0; i < len(s); {
+		r, size := utf8.DecodeRuneInString(s[i:])
 		switch {
+		case r == utf8.RuneError && size == 1:
+			fmt.Fprintf(&b, "#%03o", s[i])
 		case colonDelimited && r == ':':
-			return '_'
+			b.WriteByte('_')
 		case r < 0x20 || r == 0x7f:
-			return '?'
+			b.WriteByte('?')
 		default:
-			return r
+			b.WriteString(s[i : i+size])
 		}
-	}, s)
+		i += size
+	}
+	return b.String()
 }
 
 // logSummaryCommand builds the third line of the plaintext `log` file: the
@@ -503,6 +511,10 @@ func generateLogID(sessionUUID uuid.UUID, relativePath string) string {
 
 // NewSession creates a new local storage session handler.
 func NewSession(sessionUUID uuid.UUID, acceptMsg *pb.AcceptMessage, cfg *config.LocalStorageConfig) (_ *Session, retErr error) {
+	// Nothing is created for a message that may not be stored.
+	if err := validateAccept(acceptMsg); err != nil {
+		return nil, err
+	}
 	// The directory is created before log_id is derived: an mkdtemp template
 	// (and the legacy-layout fallback of createUUIDSessionDir) makes the
 	// created path differ from the one buildSessionPath produced, and log_id
@@ -591,6 +603,9 @@ var _ sessions.MetadataProvider = (*EventSession)(nil)
 // NewEventSession creates a local metadata-only session for an accepted command
 // where ExpectIobufs is false.
 func NewEventSession(sessionUUID uuid.UUID, acceptMsg *pb.AcceptMessage, cfg *config.LocalStorageConfig) (_ *EventSession, retErr error) {
+	if err := validateAccept(acceptMsg); err != nil {
+		return nil, err
+	}
 	// Create the directory before deriving log_id; see NewSession for why the
 	// order matters when iolog_file is an mkdtemp template.
 	sessionDir, err := makeSessionDir(sessionUUID, cfg, acceptMsg)
@@ -633,9 +648,6 @@ func NewEventSession(sessionUUID uuid.UUID, acceptMsg *pb.AcceptMessage, cfg *co
 	event.logMeta["event_type"] = "accept"
 	event.logMeta["server_log_id"] = logID
 	event.logMeta["expect_iobufs"] = false
-	if acceptMsg.SubmitTime == nil {
-		return nil, fmt.Errorf("AcceptMessage missing required submit_time")
-	}
 	submitTime := time.Unix(acceptMsg.SubmitTime.TvSec, int64(acceptMsg.SubmitTime.TvNsec))
 	event.logMeta["submit_time"] = submitTime.UTC().Format(time.RFC3339Nano)
 
@@ -675,6 +687,9 @@ func (s *EventSession) HandleClientMessage(msg *pb.ClientMessage) (*pb.ServerMes
 	s.bytesReceived.Add(int64(proto.Size(msg)))
 	now := time.Now()
 	s.lastActivity.Store(&now)
+	if err := protocol.ValidateClientMessage(msg, protocol.EventSession); err != nil {
+		return nil, err
+	}
 	switch event := msg.Type.(type) {
 	case *pb.ClientMessage_ExitMsg:
 		s.finalize(event.ExitMsg)
@@ -733,7 +748,9 @@ func (s *EventSession) finalize(exitMsg *pb.ExitMessage) {
 }
 
 func (s *EventSession) updateLogJSON() (err error) {
-	data, err := json.MarshalIndent(s.logMeta, "", "  ")
+	// Escaped here and not when stored: the log summary and the session path
+	// are built from the bytes as they were sent.
+	data, err := json.MarshalIndent(eventlog.EscapeInvalidUTF8Map(s.logMeta), "", "  ")
 	if err != nil {
 		return fmt.Errorf("failed to encode JSON for event log.json: %w", err)
 	}
@@ -1240,6 +1257,14 @@ func (s *Session) HandleClientMessage(msg *pb.ClientMessage) (*pb.ServerMessage,
 	s.fileMux.Lock()
 	defer s.fileMux.Unlock()
 
+	open := protocol.IOSession
+	if !s.isInitialized {
+		open = protocol.NoSession
+	}
+	if err := protocol.ValidateClientMessage(msg, open); err != nil {
+		return nil, err
+	}
+
 	if !s.isInitialized {
 		acceptMsg := msg.GetAcceptMsg()
 		if acceptMsg == nil {
@@ -1332,7 +1357,8 @@ func (s *Session) initialize(acceptMsg *pb.AcceptMessage) (retErr error) {
 			s.logMeta[key] = list
 		}
 		infoMap[key] = value
-		slog.Debug("Received InfoMessage", "key", key, "value", value)
+		slog.Debug("Received InfoMessage",
+			"key", eventlog.EscapeInvalidUTF8(key), "value", eventlog.EscapeInvalidUTF8(value))
 	}
 	slog.Debug("--- End AcceptMessage InfoMsgs ---")
 
@@ -1360,9 +1386,6 @@ func (s *Session) initialize(acceptMsg *pb.AcceptMessage) (retErr error) {
 	}
 
 	s.logMeta["server_log_id"] = s.logID // Add our own server-side log ID for reference
-	if acceptMsg.SubmitTime == nil {
-		return fmt.Errorf("AcceptMessage missing required submit_time")
-	}
 	submitTime := time.Unix(acceptMsg.SubmitTime.TvSec, int64(acceptMsg.SubmitTime.TvNsec))
 	s.logMeta["submit_time"] = submitTime.UTC().Format(time.RFC3339Nano)
 	// `timestamp` is the session's START time and must be recorded HERE, at
@@ -1489,7 +1512,9 @@ func (s *Session) updateLogJSON() (err error) {
 		return fmt.Errorf("session files are not open")
 	}
 
-	data, err := json.MarshalIndent(s.logMeta, "", "  ")
+	// Escaped here and not when stored: the log summary and the session path
+	// are built from the bytes as they were sent.
+	data, err := json.MarshalIndent(eventlog.EscapeInvalidUTF8Map(s.logMeta), "", "  ")
 	if err != nil {
 		return fmt.Errorf("failed to encode JSON for log.json: %w", err)
 	}
@@ -1527,10 +1552,6 @@ func (s *Session) updateLogJSON() (err error) {
 
 // writeIoEntry writes I/O data and a corresponding timing entry.
 func (s *Session) writeIoEntry(streamName string, delay *pb.TimeSpec, data []byte) (*pb.ServerMessage, error) {
-	if delay == nil {
-		return nil, fmt.Errorf("missing delay in %s I/O buffer", streamName)
-	}
-
 	streamInfo, ok := streamMap[streamName]
 	if !ok {
 		return nil, fmt.Errorf("unknown stream name: %s", streamName)
@@ -1592,7 +1613,7 @@ func (s *Session) writeIoEntry(streamName string, delay *pb.TimeSpec, data []byt
 	}
 
 	// Write timing info using integer format matching C sudo_logsrvd: "%d %lld.%09d %zu\n"
-	s.cumulativeDelay += durationFromTimeSpec(delay)
+	s.cumulativeDelay = protocol.AddDelay(s.cumulativeDelay, protocol.DelayDuration(delay))
 
 	timingRecord := fmt.Sprintf("%d %d.%09d %d\n",
 		streamInfo.marker,
@@ -1614,11 +1635,6 @@ func (s *Session) writeIoEntry(streamName string, delay *pb.TimeSpec, data []byt
 	return nil, nil
 }
 
-// durationFromTimeSpec converts a protobuf TimeSpec delay into a time.Duration.
-func durationFromTimeSpec(ts *pb.TimeSpec) time.Duration {
-	return time.Duration(ts.GetTvSec())*time.Second + time.Duration(ts.GetTvNsec())*time.Nanosecond
-}
-
 // commitPointMsg builds a ServerMessage carrying the session's cumulative
 // elapsed time. The client compares this value against its own global elapsed
 // time; integer second/nanosecond split matches C's commit_point encoding.
@@ -1634,13 +1650,10 @@ func (s *Session) commitPointMsg() *pb.ServerMessage {
 }
 
 func (s *Session) handleWinsize(event *pb.ChangeWindowSize) (*pb.ServerMessage, error) {
-	if event.Delay == nil {
-		return nil, fmt.Errorf("missing delay in ChangeWindowSize event")
-	}
 	// Advance the cumulative elapsed clock, matching C's update_elapsed_time on
 	// winsize events. The value is reported by the next periodic commit and by
 	// the final commit on Exit; winsize itself emits no commit point.
-	s.cumulativeDelay += durationFromTimeSpec(event.Delay)
+	s.cumulativeDelay = protocol.AddDelay(s.cumulativeDelay, protocol.DelayDuration(event.Delay))
 
 	timingRecord := fmt.Sprintf("%d %d.%09d %d %d\n", IO_EVENT_WINSIZE, event.Delay.TvSec, event.Delay.TvNsec, event.Rows, event.Cols)
 	slog.Debug("Writing winsize entry", "log_id", s.logID, "record", strings.TrimSpace(timingRecord))
@@ -1652,17 +1665,9 @@ func (s *Session) handleWinsize(event *pb.ChangeWindowSize) (*pb.ServerMessage, 
 }
 
 func (s *Session) handleSuspend(event *pb.CommandSuspend) (*pb.ServerMessage, error) {
-	if event.Delay == nil {
-		return nil, fmt.Errorf("missing delay in CommandSuspend event")
-	}
-	// Validate signal against allowed set, matching C sudo_logsrvd behavior.
-	if !validSuspendSignals[event.Signal] {
-		return nil, fmt.Errorf("invalid CommandSuspend signal: %q", event.Signal)
-	}
-
 	// Advance the cumulative elapsed clock, matching C's update_elapsed_time on
 	// suspend events, so the final commit on Exit includes suspend/resume gaps.
-	s.cumulativeDelay += durationFromTimeSpec(event.Delay)
+	s.cumulativeDelay = protocol.AddDelay(s.cumulativeDelay, protocol.DelayDuration(event.Delay))
 
 	// Sudo uses marker 7 for all suspend/resume events; signal name differentiates them
 	timingRecord := fmt.Sprintf("%d %d.%09d %s\n", IO_EVENT_SUSPEND, event.Delay.TvSec, event.Delay.TvNsec, event.Signal)
@@ -1679,7 +1684,8 @@ func (s *Session) handleAlert(alertMsg *pb.AlertMessage) (*pb.ServerMessage, err
 	if err := s.events.append(eventAlert, alertRecord(alertMsg)); err != nil {
 		return nil, err
 	}
-	slog.Info("Recorded alert in session", "log_id", s.logID, "reason", alertMsg.GetReason())
+	slog.Info("Recorded alert in session", "log_id", s.logID,
+		"reason", eventlog.EscapeInvalidUTF8(alertMsg.GetReason()))
 	return nil, nil // No commit point for alerts
 }
 
@@ -1701,8 +1707,50 @@ func (s *Session) handleSubCommandReject(rejectMsg *pb.RejectMessage) (*pb.Serve
 	if err := s.events.append(eventSubCommandReject, subCommandRejectRecord(rejectMsg)); err != nil {
 		return nil, err
 	}
-	slog.Info("Recorded sub-command reject", "log_id", s.logID, "reason", rejectMsg.GetReason())
+	slog.Info("Recorded sub-command reject", "log_id", s.logID,
+		"reason", eventlog.EscapeInvalidUTF8(rejectMsg.GetReason()))
 	return nil, nil // No response for sub-command rejects
+}
+
+// OpeningAccept returns what the AcceptMessage that opened the session said,
+// as far as log.json keeps it: the string and list info values and the submit
+// time. A resumed session's accept arrived on an earlier connection, and this
+// is what its later events are identified by. The accept is returned with an
+// error when it is only partly readable.
+func (s *Session) OpeningAccept() (*pb.AcceptMessage, error) {
+	s.fileMux.Lock()
+	defer s.fileMux.Unlock()
+
+	accept := &pb.AcceptMessage{ExpectIobufs: true}
+	for key, value := range s.logMeta {
+		info := &pb.InfoMessage{Key: key}
+		switch v := value.(type) {
+		case string:
+			info.Value = &pb.InfoMessage_Strval{Strval: v}
+		case []any: // a list, as decoded from log.json
+			list := make([]string, 0, len(v))
+			for _, item := range v {
+				if text, ok := item.(string); ok {
+					list = append(list, text)
+				}
+			}
+			info.Value = &pb.InfoMessage_Strlistval{Strlistval: &pb.InfoMessage_StringList{Strings: list}}
+		default:
+			continue // numbers and objects identify nothing
+		}
+		accept.InfoMsgs = append(accept.InfoMsgs, info)
+	}
+
+	submitted, ok := s.logMeta["submit_time"].(string)
+	if !ok {
+		return accept, errors.New("log.json holds no submit_time")
+	}
+	at, err := time.Parse(time.RFC3339Nano, submitted)
+	if err != nil {
+		return accept, fmt.Errorf("log.json submit_time: %w", err)
+	}
+	accept.SubmitTime = &pb.TimeSpec{TvSec: at.Unix(), TvNsec: int32(at.Nanosecond())}
+	return accept, nil
 }
 
 // DecodeLogID decodes a log ID back into the UUID and relative path components.
@@ -1741,7 +1789,7 @@ func parseTimingDelay(s string) (time.Duration, error) {
 	if err != nil {
 		return 0, fmt.Errorf("bad nanoseconds in delay %q: %w", s, err)
 	}
-	return time.Duration(sec)*time.Second + time.Duration(nsec)*time.Nanosecond, nil
+	return protocol.DelayDuration(&pb.TimeSpec{TvSec: sec, TvNsec: int32(nsec)}), nil
 }
 
 // errResumePointMisaligned marks a resume_point that does not land on a record
@@ -1798,7 +1846,7 @@ func computeResumeOffsetsAt(root *os.Root, name string, target time.Duration) (i
 		if err != nil {
 			return 0, nil, err
 		}
-		elapsed += delay
+		elapsed = protocol.AddDelay(elapsed, delay)
 		if stream, isIO := markerToStream[marker]; isIO {
 			if len(fields) < 3 {
 				return 0, nil, fmt.Errorf("I/O timing record missing byte count: %q", line)
@@ -1872,6 +1920,11 @@ func NewRestartSession(restartMsg *pb.RestartMessage, cfg *config.LocalStorageCo
 	sessionUUID, relativePath, err := DecodeLogID(restartMsg.GetLogId())
 	if err != nil {
 		return nil, fmt.Errorf("invalid log_id in RestartMessage: %w", err)
+	}
+	if err := protocol.ValidateClientMessage(&pb.ClientMessage{
+		Type: &pb.ClientMessage_RestartMsg{RestartMsg: restartMsg},
+	}, protocol.NoSession); err != nil {
+		return nil, fmt.Errorf("invalid RestartMessage: %w", err)
 	}
 	resumeDur, err := resumeDuration(restartMsg.GetResumePoint())
 	if err != nil {
@@ -2084,16 +2137,9 @@ func timingFinalised(info fs.FileInfo) bool {
 	return info.Mode().Perm()&0200 == 0
 }
 
-// resumeDuration checks a RestartMessage's resume_point the way C does
-// (valid_timespec in logsrvd/logsrvd.c) and returns it as a duration.
+// resumeDuration returns a validated resume_point as a duration.
 func resumeDuration(ts *pb.TimeSpec) (time.Duration, error) {
-	if ts == nil {
-		return 0, errors.New("missing resume_point")
-	}
 	sec, nsec := ts.GetTvSec(), ts.GetTvNsec()
-	if sec < 0 || nsec < 0 || nsec >= int32(time.Second) {
-		return 0, fmt.Errorf("malformed resume_point [%d, %d]", sec, nsec)
-	}
 	// Past this the conversion would wrap, and no stored session is that long.
 	if sec >= int64(math.MaxInt64/time.Second) {
 		return 0, fmt.Errorf("%w: %d seconds is beyond the end of any session", errResumePointMisaligned, sec)

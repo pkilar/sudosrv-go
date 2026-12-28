@@ -44,6 +44,9 @@ type session struct {
 	// process ancestry and can be exercised with a chosen value.
 	Nesting logshell.Nesting
 
+	// Unrecorded reports that the matched route has record: false.
+	Unrecorded bool
+
 	// UID and Username identify the account. Both callers have already resolved
 	// these to reach their target, so they are passed rather than looked up a
 	// second time. Username is "" when it could not be resolved, which
@@ -100,6 +103,7 @@ func runSession(s session) int {
 		Invocation:     s.Invocation,
 		ShellPath:      s.Target.path,
 		Std:            logshell.StdStreams(),
+		Unrecorded:     s.Unrecorded,
 		Info:           s.Info,
 		EnvShell:       s.Target.envShell,
 		ExpiryDeadline: deadline,
@@ -176,6 +180,9 @@ func runSession(s session) int {
 			// Nothing was ever started, so the failure policy still has a
 			// meaningful choice to make.
 			return refuseRecording(err.Error())
+		}
+		if errors.Is(err, logshell.ErrFailureReported) {
+			return outcome.ExitCode
 		}
 		// The child ran. The audit gap has already happened and cannot be undone
 		// by refusing; the user's exit status is a fact they are owed. Report

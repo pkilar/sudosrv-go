@@ -3,6 +3,7 @@
 package relay
 
 import (
+	"bufio"
 	"context"
 	"encoding/base64"
 	"errors"
@@ -48,15 +49,20 @@ const (
 	// with the state still RUNNING, which is neither FINISHED nor CONNECTING, so
 	// the file is neither unlinked nor re-queued). Conformance: RELAY-049.
 	RejectedSuffix = ".rejected"
-	// IncompleteSuffix marks a journal that was transmitted in full but can never
-	// be acknowledged, because it holds an I/O session with no ExitMessage -- a
-	// client that died mid-session, or a cache file truncated by a crash. No
-	// commit point is coming for it however many times it is replayed.
+	// IncompleteSuffix marks a journal whose whole records were transmitted but
+	// which must not be retired: it holds an I/O session with no ExitMessage, so
+	// no commit point is coming for it however many times it is replayed (a
+	// client that died mid-session), or it holds a damaged record, so it was
+	// not read to its end.
 	//
 	// It is kept rather than removed so the bytes stay recoverable, and renamed
 	// rather than retried so a session that cannot complete does not replay
 	// itself upstream on every restart. Conformance: RELAY-042.
 	IncompleteSuffix = ".incomplete"
+	// FailedSuffix marks the journal of an unfinished session on which a write
+	// or sync failed here. What it holds may not all be on disk, so it is
+	// neither resumed nor delivered, only kept.
+	FailedSuffix = ".failed"
 	// commitPointInterval matches C sudo_logsrvd's ACK_FREQUENCY (10 seconds).
 	commitPointInterval = 10 * time.Second
 )
@@ -120,8 +126,10 @@ type Session struct {
 	// sub-command. Also pre-set for event-only sessions, which get no replay
 	// at all. See NewSession and HandleClientMessage.
 	initialAcceptSeen atomic.Bool
-	wg                sync.WaitGroup
-	cacheFileName     string
+	// eventOnly is set for a session that records no I/O.
+	eventOnly     bool
+	wg            sync.WaitGroup
+	cacheFileName string
 	// mu serializes everything that touches the journal: appends, syncs and the
 	// close. It protects the fields down to lastCommitTime.
 	mu        sync.Mutex
@@ -129,7 +137,8 @@ type Session struct {
 	closed    bool // Close was called
 	completed bool // the ExitMessage is in the journal
 	// claim is the ownership of the journal, held until nothing in this session
-	// will touch the file again.
+	// will touch the file again. Its file lock is dropped between delivery
+	// attempts; once the session completed only the runner uses it.
 	claim *journalClaim
 	// writeDone is closed, through endWrite, once no more messages will be
 	// appended because the session completed or was closed.
@@ -180,21 +189,74 @@ func (s *Session) IsDone() bool { return s.done.Load() }
 var ErrUpstreamUnreachable = errors.New("relay upstream is unreachable and require_upstream is set")
 
 func NewSession(ctx context.Context, sessionUUID uuid.UUID, acceptMsg *pb.AcceptMessage, cfg *config.RelayConfig, onDone func()) (*Session, error) {
+	// The AcceptMessage opens the journal, before the session is admitted: a
+	// journal that cannot take it refuses the command.
+	first := &pb.ClientMessage{Type: &pb.ClientMessage_AcceptMsg{AcceptMsg: acceptMsg}}
+	s, err := openSession(ctx, sessionUUID, first, cfg, onDone)
+	if err != nil {
+		return nil, err
+	}
+	// Only an I/O session's accept is replayed through HandleClientMessage (by
+	// handleAccept, to produce the log_id the client waits for). An event-only
+	// accept — expect_iobufs=false — is dispatched to handleEventOnlyAccept
+	// instead, which returns without that replay because sudo expects no log_id
+	// when I/O logging is off (C: logsrvd/logsrvd_journal.c:571 calls
+	// fmt_log_id_message only when msg->expect_iobufs). So consume the flag here:
+	// otherwise the FIRST sub-command accept of an event-only session would be
+	// mistaken for the session's own, answered with an unsolicited log_id, and
+	// returned before reaching the cache writer — i.e. never journalled. C
+	// journals every accept unconditionally (journal_accept), so a user running
+	// sudo with intercept/log_subcmds and I/O logging disabled would see the
+	// upstream audit trail silently lose the first intercepted command.
+	// Conformance: PROTO-015.
+	s.initialAcceptSeen.Store(!acceptMsg.GetExpectIobufs())
+	s.eventOnly = !acceptMsg.GetExpectIobufs()
+	s.phase.Store(&phaseWriting)
+
+	s.wg.Go(s.run) // Start the single, durable goroutine for this session.
+
+	return s, nil
+}
+
+// openSession creates the journal of a new exchange, with first as its opening
+// record, and returns a session that owns it and has no goroutine yet. With
+// require_upstream set it refuses, before anything is created, when the
+// upstream cannot be reached.
+func openSession(ctx context.Context, sessionUUID uuid.UUID, first *pb.ClientMessage, cfg *config.RelayConfig, onDone func()) (*Session, error) {
+	// Refused before the upstream is tried or anything is written: the server
+	// at the other end would refuse it after it had been acknowledged.
+	if err := protocol.ValidateClientMessage(first, protocol.NoSession); err != nil {
+		return nil, err
+	}
 	// Fail-closed check, before anything is created on disk: if the operator
 	// requires an auditable path to exist, prove one does before letting the
-	// command run. Full connect (including TLS) rather than a bare TCP dial, so
-	// a broken certificate or a wrong port is caught here too.
-	// Conformance: docs/logsrvd-reference/ RELAY-010.
+	// command run.
 	if cfg.RequireUpstream {
-		probe, err := connectToUpstream(ctx, cfg)
-		if err != nil {
+		if err := probeUpstream(ctx, cfg); err != nil {
 			slog.Error("Refusing session: require_upstream is set and the upstream is unreachable",
 				"upstream", cfg.UpstreamHost, "error", err)
-			return nil, fmt.Errorf("%w: %w", ErrUpstreamUnreachable, err)
+			return nil, err
 		}
-		_ = probe.Close()
 	}
+	return createSession(ctx, sessionUUID, first, cfg, onDone)
+}
 
+// probeUpstream reports, with an error matching ErrUpstreamUnreachable, that no
+// exchange with the upstream can be opened now. It is a full connect (including
+// TLS) rather than a bare TCP dial, so a broken certificate or a wrong port is
+// caught too.
+// Conformance: docs/logsrvd-reference/ RELAY-010.
+func probeUpstream(ctx context.Context, cfg *config.RelayConfig) error {
+	probe, err := connectToUpstream(ctx, cfg)
+	if err != nil {
+		return fmt.Errorf("%w: %w", ErrUpstreamUnreachable, err)
+	}
+	_ = probe.Close()
+	return nil
+}
+
+// createSession journals first, which the caller has validated.
+func createSession(ctx context.Context, sessionUUID uuid.UUID, first *pb.ClientMessage, cfg *config.RelayConfig, onDone func()) (*Session, error) {
 	// 0700: cache files and the directory carry raw sudo I/O (keystrokes,
 	// command output, sometimes passwords — the storage password filter
 	// does not apply to the relay cache writer). Group/other must not read.
@@ -209,13 +271,11 @@ func NewSession(ctx context.Context, sessionUUID uuid.UUID, acceptMsg *pb.Accept
 	// Relay has no local path, matching journal mode behavior (empty path).
 	logID := base64.StdEncoding.EncodeToString(sessionUUID[:])
 
-	// The AcceptMessage opens the journal, before the session is admitted: a
-	// journal that cannot take it refuses the command.
 	claim, err := claimJournal(cacheFileName, os.O_CREATE)
 	if err != nil {
 		return nil, err
 	}
-	j, err := startJournal(cacheFileName, acceptMsg)
+	j, err := startJournal(cacheFileName, first)
 	if err != nil {
 		claim.release()
 		return nil, err
@@ -233,24 +293,6 @@ func NewSession(ctx context.Context, sessionUUID uuid.UUID, acceptMsg *pb.Accept
 		cancel:        cancel,
 		onDone:        onDone,
 	}
-	// Only an I/O session's accept is replayed through HandleClientMessage (by
-	// handleAccept, to produce the log_id the client waits for). An event-only
-	// accept — expect_iobufs=false — is dispatched to handleEventOnlyAccept
-	// instead, which returns without that replay because sudo expects no log_id
-	// when I/O logging is off (C: logsrvd/logsrvd_journal.c:571 calls
-	// fmt_log_id_message only when msg->expect_iobufs). So consume the flag here:
-	// otherwise the FIRST sub-command accept of an event-only session would be
-	// mistaken for the session's own, answered with an unsolicited log_id, and
-	// returned before reaching the cache writer — i.e. never journalled. C
-	// journals every accept unconditionally (journal_accept), so a user running
-	// sudo with intercept/log_subcmds and I/O logging disabled would see the
-	// upstream audit trail silently lose the first intercepted command.
-	// Conformance: PROTO-015.
-	s.initialAcceptSeen.Store(!acceptMsg.GetExpectIobufs())
-	s.phase.Store(&phaseWriting)
-
-	s.wg.Go(s.run) // Start the single, durable goroutine for this session.
-
 	return s, nil
 }
 
@@ -268,9 +310,14 @@ func NewSession(ctx context.Context, sessionUUID uuid.UUID, acceptMsg *pb.Accept
 //
 // The restart is refused while anything owns the journal (the original session,
 // a flush, orphan recovery, or another daemon), when there is no journal (it was
-// delivered or parked, or the log_id is unknown; one is never created), when the
-// journal already holds the ExitMessage, and when resume_point is malformed or
-// beyond the elapsed time the journal holds.
+// delivered or parked, or the log_id is unknown; one is never created), when a
+// write or sync of the journal has failed, when the journal is event-only or
+// already holds the ExitMessage, and when resume_point is malformed or beyond
+// the elapsed time the journal holds.
+//
+// A record torn by a crash at the end of the journal, or a run of zeros left
+// there, is cut off before anything is appended, and the client's resume_point
+// decides what it sends again.
 //
 // resume_point is otherwise advisory: any I/O cached past it (cached but not yet
 // flushed, then re-sent by the client) is appended, so the overlap region can
@@ -284,13 +331,22 @@ func NewRestartSession(ctx context.Context, restartMsg *pb.RestartMessage, cfg *
 	var sessionUUID uuid.UUID
 	copy(sessionUUID[:], decoded[:16])
 
-	resumePoint := restartMsg.GetResumePoint()
-	if err := checkResumePoint(resumePoint); err != nil {
+	if err := protocol.ValidateClientMessage(&pb.ClientMessage{
+		Type: &pb.ClientMessage_RestartMsg{RestartMsg: restartMsg},
+	}, protocol.NoSession); err != nil {
 		return nil, fmt.Errorf("relay restart: %w", err)
 	}
+	resumePoint := restartMsg.GetResumePoint()
 
 	cacheFileName := filepath.Join(cfg.RelayCacheDirectory, fmt.Sprintf("%s.log", sessionUUID.String()))
 	claim, err := claimJournal(cacheFileName, 0)
+	// Asked after the claim: an owner marks a journal before it gives it up.
+	if journalHasFailed(cacheFileName) {
+		if err == nil {
+			claim.release()
+		}
+		return nil, fmt.Errorf("relay restart: log_id %s: %w", restartMsg.GetLogId(), errJournalFailed)
+	}
 	if errors.Is(err, fs.ErrNotExist) {
 		return nil, fmt.Errorf("relay restart: no cached session for log_id %s (cannot resume): %w", restartMsg.GetLogId(), err)
 	}
@@ -300,8 +356,13 @@ func NewRestartSession(ctx context.Context, restartMsg *pb.RestartMessage, cfg *
 
 	// The journal already opens with the original AcceptMessage, so the resumed
 	// I/O is appended to it and the upstream receives one continuous session.
+	// A torn record is dropped only once nothing else refuses the restart.
 	var j *journal
-	if err = checkResumable(claim.file, resumePoint); err == nil {
+	end, err := checkResumable(claim.file, resumePoint)
+	if err == nil {
+		err = dropTornTail(claim.file, end, restartMsg.GetLogId())
+	}
+	if err == nil {
 		j, err = openJournal(cacheFileName, os.O_APPEND|os.O_WRONLY)
 	}
 	if err != nil {
@@ -327,7 +388,7 @@ func NewRestartSession(ctx context.Context, restartMsg *pb.RestartMessage, cfg *
 	s.initialAcceptSeen.Store(true)
 	// Restore the single elapsed clock from resume_point so the synthesized
 	// commit points continue from where the interrupted session left off.
-	s.cumulativeDelay = durationFromTimeSpec(resumePoint)
+	s.cumulativeDelay = protocol.DelayDuration(resumePoint)
 	s.phase.Store(&phaseWriting)
 
 	s.wg.Go(s.run)
@@ -371,6 +432,8 @@ func (s *Session) run() {
 	}
 
 	// Phase 2: The client session is complete. Now, persistently try to flush the file.
+	// The journal is not held open while waiting for the upstream.
+	s.claim.unlock()
 	s.phase.Store(&phaseFlushing)
 	slog.Info("Client session complete, beginning persistent flush attempts.", "log_id", s.logID, "file", s.cacheFileName)
 	// Pre-connect splay (0–1s) so many concurrently-completing sessions don't
@@ -399,7 +462,12 @@ func (s *Session) run() {
 		// Connection successful, now flush the file. Protocol operations use
 		// context-aware reads/writes, so shutdown can interrupt stalled upstream I/O.
 		slog.Info("Upstream connection successful, flushing cache.", "log_id", s.logID, "file", s.cacheFileName)
-		err = flushAndClose(s.ctx, proc, s.cacheFileName, s.config)
+		err = s.deliver(proc)
+		if journalGone(s.cacheFileName, err) {
+			slog.Warn("Relay journal is no longer there to deliver; another process moved or removed it",
+				"log_id", s.logID, "file", s.cacheFileName, "error", err)
+			return
+		}
 		if err != nil {
 			// If ctx was cancelled, the error is expected (we closed the conn).
 			if s.ctx.Err() != nil {
@@ -412,8 +480,7 @@ func (s *Session) run() {
 			// already refused for as long as the process lives.
 			// Conformance: docs/logsrvd-reference/ RELAY-049.
 			if errors.Is(err, ErrUpstreamRejected) {
-				deadLetter(s.cacheFileName, RejectedSuffix, err.Error())
-				return
+				return // parked by deliver
 			}
 			slog.Error("Failed during cache flush, will retry.", "log_id", s.logID, "error", err)
 			// Back off here too, not only on the connect branch. A flush that
@@ -442,6 +509,22 @@ func (s *Session) run() {
 	if s.config.ReconnectAttempts != -1 {
 		slog.Error("Relay session has exhausted all reconnect attempts. The cached log remains on disk.", "log_id", s.logID, "attempts", s.config.ReconnectAttempts)
 	}
+}
+
+// deliver makes one delivery attempt over proc, which it closes, holding the
+// journal's lock for as long as the attempt lasts. A journal the upstream
+// refuses is parked before the lock is given up.
+func (s *Session) deliver(proc protocol.Processor) error {
+	if err := s.claim.relock(s.cacheFileName); err != nil {
+		_ = proc.Close() // nothing was sent over it
+		return err
+	}
+	defer s.claim.unlock()
+	err := flushAndClose(s.ctx, proc, s.cacheFileName, s.config)
+	if errors.Is(err, ErrUpstreamRejected) && s.ctx.Err() == nil {
+		deadLetter(s.cacheFileName, RejectedSuffix, err.Error())
+	}
+	return err
 }
 
 // waitForWritePhase blocks until the session stops taking messages, seals the
@@ -547,11 +630,6 @@ func isExitMessage(msg *pb.ClientMessage) bool {
 	return ok
 }
 
-// durationFromTimeSpec converts a protobuf TimeSpec into a time.Duration.
-func durationFromTimeSpec(ts *pb.TimeSpec) time.Duration {
-	return time.Duration(ts.GetTvSec())*time.Second + time.Duration(ts.GetTvNsec())*time.Nanosecond
-}
-
 // commitPointMsg builds a commit_point ServerMessage carrying the cumulative
 // elapsed time d. Integer second/nanosecond split matches C's encoding and the
 // value the client compares against its own global elapsed time.
@@ -598,6 +676,21 @@ func (s *Session) HandleClientMessage(msg *pb.ClientMessage) (*pb.ServerMessage,
 		return nil, fmt.Errorf("relay session cancelled: %w", s.ctx.Err())
 	}
 
+	// Nothing is journalled or acknowledged that the upstream would refuse.
+	open := protocol.IOSession
+	if s.eventOnly {
+		open = protocol.EventSession
+	}
+	if _, ok := msg.Type.(*pb.ClientMessage_AcceptMsg); ok && !s.initialAcceptSeen.Load() {
+		open = protocol.NoSession // the session's own accept
+	}
+	if err := protocol.ValidateClientMessage(msg, open); err != nil {
+		if errors.Is(err, protocol.ErrNoMessage) {
+			err = fmt.Errorf("%w: %w", errNoMessage, err)
+		}
+		return nil, err
+	}
+
 	s.msgCount.Add(1)
 	s.bytesReceived.Add(int64(proto.Size(msg)))
 	now := time.Now()
@@ -624,6 +717,9 @@ func (s *Session) HandleClientMessage(msg *pb.ClientMessage) (*pb.ServerMessage,
 	}
 
 	if err := s.journal.append(msg); err != nil {
+		if errors.Is(err, errNoMessage) {
+			return nil, err // refused, and the journal is as it was
+		}
 		return nil, s.journalFailed(err)
 	}
 
@@ -634,20 +730,15 @@ func (s *Session) HandleClientMessage(msg *pb.ClientMessage) (*pb.ServerMessage,
 	// because the client compares the final commit_point against its own global
 	// elapsed time.
 	if delay := messageDelay(msg); delay != nil {
-		s.cumulativeDelay += durationFromTimeSpec(delay)
+		s.cumulativeDelay = protocol.AddDelay(s.cumulativeDelay, protocol.DelayDuration(delay))
 	}
 
 	// Unconditional FINAL commit on Exit (matches C handle_exit). Exit carries no
 	// delay; without this the stock client stalls in CLOSING until
 	// log_server_timeout (default 30s).
 	if isExitMessage(msg) {
-		// The record is in the journal, so the session is complete and gets
-		// forwarded even if sealing fails; only the acknowledgement is withheld.
-		s.completed = true
-		err := s.journal.close()
-		s.endWrite()
-		if err != nil {
-			return nil, s.journalFailed(err)
+		if err := s.seal(); err != nil {
+			return nil, err
 		}
 		return commitPointMsg(s.cumulativeDelay), nil
 	}
@@ -671,6 +762,20 @@ func (s *Session) journalFailed(err error) error {
 	slog.Error("CRITICAL: relay journal failed; refusing further messages for this session",
 		"log_id", s.logID, "file", s.cacheFileName, "error", err)
 	return fmt.Errorf("relay journal failed: %w", err)
+}
+
+// seal marks the exchange complete and makes its journal durable. The record is
+// in the journal, so it gets forwarded even if this fails; an error only means
+// that nothing may be acknowledged. The caller holds s.mu, or has the session to
+// itself.
+func (s *Session) seal() error {
+	s.completed = true
+	err := s.journal.close()
+	s.endWrite()
+	if err != nil {
+		return s.journalFailed(err)
+	}
+	return nil
 }
 
 // Close is called by the connection handler when the client disconnects. It
@@ -982,21 +1087,52 @@ func deadLetter(filePath, suffix, reason string) {
 //     new_session && log_io) and a final commit_point once the ExitMessage is
 //     stored (logsrvd/logsrvd.c handle_exit → state EXITED → commit_ev). The
 //     commit point is the durability signal, and we wait for it.
-//   - Event-only session (expect_iobufs=false) and sub-command accepts: the
-//     upstream sends NOTHING — handle_exit goes straight to FINISHED with the
-//     comment "No commit point to send to client, we are finished." Waiting for
-//     an acknowledgement here would fail every flush and re-deliver the accept
-//     event on each retry, forever. Matching C, the write is the completion.
+//   - Event-only session (expect_iobufs=false): the upstream acknowledges
+//     nothing — handle_exit goes straight to FINISHED with the comment "No
+//     commit point to send to client, we are finished." There is no reply to
+//     wait for, but there may be a refusal, so the flush ends its side of the
+//     connection, reads until the upstream closes it and checks that the
+//     upstream's TCP stack took everything (AwaitClose).
 //
-// Any error/abort ServerMessage aborts the flush with the cache file intact, so
-// an upstream that rejects the session (disk full, iolog permission failure)
-// causes a retry rather than a silent discard.
+// An error or abort from the upstream, wherever it is read, fails the flush with
+// ErrUpstreamRejected and the caller parks the journal. A reset, a timeout or
+// any other failure leaves it for another attempt.
+//
+// The event-only case cannot tell a close by an upstream that stored the session
+// from one by an upstream killed after reading it: the protocol has no message
+// that would.
 func flushFile(ctx context.Context, proc protocol.Processor, filePath string, cfg *config.RelayConfig) error {
 	f, err := os.Open(filePath)
 	if err != nil {
 		return fmt.Errorf("failed to open cache file for flushing: %w", err)
 	}
 	defer f.Close()
+	return flushRecords(ctx, proc, f, filePath, cfg)
+}
+
+// flushRecords is flushFile once the journal at filePath is open.
+//
+// The whole journal is read before any of it is sent. Damage is then known
+// before an attempt puts anything upstream, so the records before it are sent
+// once and the file is parked, and a failure to read the file costs the upstream
+// nothing.
+func flushRecords(ctx context.Context, proc protocol.Processor, journal io.ReadSeeker, filePath string, cfg *config.RelayConfig) (outcome error) {
+	whole, damage, err := scanJournal(journal)
+	if err != nil {
+		return err
+	}
+	if damage != nil {
+		slog.Warn("Relay journal is damaged; only the records before the damage are sent",
+			"file", journalKey(filePath), "offset", whole, "error", damage)
+		if whole == 0 {
+			deadLetter(filePath, IncompleteSuffix, fmt.Sprintf("damaged at offset 0, so nothing of it was sent: %v", damage))
+			return nil
+		}
+	}
+	if _, err := journal.Seek(0, io.SeekStart); err != nil {
+		return fmt.Errorf("rewind relay journal: %w", err)
+	}
+	records := bufio.NewReader(io.LimitReader(journal, whole))
 
 	var (
 		sawAccept bool // first AcceptMessage seen; later ones are sub-commands
@@ -1006,26 +1142,30 @@ func flushFile(ctx context.Context, proc protocol.Processor, filePath string, cf
 		// exactly the clock the upstream accumulates and reports back in commit
 		// points. It is what tells the final commit point apart from the interim
 		// ones emitted during the replay.
-		elapsed    time.Duration
-		incomplete bool // cache file was truncated; no Exit will ever be sent
+		elapsed time.Duration
+		sent    bool // at least one record was written to the upstream
 	)
+	defer func() {
+		if sent {
+			noteSend(filePath, outcome)
+		}
+	}()
 
 	for {
-		msg, readErr := readProtoMessage(f)
+		msg, readErr := readProtoMessage(records)
 		if errors.Is(readErr, io.EOF) {
-			break
-		}
-		if errors.Is(readErr, io.ErrUnexpectedEOF) {
-			// Truncated tail (e.g. crash mid-write). Everything we could parse has
-			// been sent; there is no Exit and therefore no commit point coming.
-			// Stop here rather than looping forever on corrupt trailing bytes.
-			slog.Warn("Cache file has truncated trailing record; flushing what was read",
-				"path", filePath, "error", readErr)
-			incomplete = true
 			break
 		}
 		if readErr != nil {
 			return fmt.Errorf("error reading message from cache during flush: %w", readErr)
+		}
+
+		// Released sudo_logsrvd refuses an ExitMessage with no run_time, which
+		// the C source now allows and sudo_sendlog sends for logs that predate
+		// JSON. A zero run_time says the same and every server takes it. Only
+		// what is sent is changed; the journal keeps the client's message.
+		if exit := msg.GetExitMsg(); exit != nil && exit.RunTime == nil {
+			exit.RunTime = &pb.TimeSpec{}
 		}
 
 		if err := withOperationTimeout(ctx, cfg, func(opCtx context.Context) error {
@@ -1033,6 +1173,7 @@ func flushFile(ctx context.Context, proc protocol.Processor, filePath string, cf
 		}); err != nil {
 			return fmt.Errorf("failed to send flushed message to upstream: %w", err)
 		}
+		sent = true
 
 		if accept := msg.GetAcceptMsg(); accept != nil {
 			if !sawAccept {
@@ -1052,7 +1193,7 @@ func flushFile(ctx context.Context, proc protocol.Processor, filePath string, cf
 		if msg.GetExitMsg() != nil {
 			sentExit = true
 		}
-		elapsed += durationFromTimeSpec(messageDelay(msg))
+		elapsed = protocol.AddDelay(elapsed, protocol.DelayDuration(messageDelay(msg)))
 	}
 
 	switch {
@@ -1065,7 +1206,7 @@ func flushFile(ctx context.Context, proc protocol.Processor, filePath string, cf
 
 	case expectAck:
 		// An I/O session whose journal holds no ExitMessage: the client died
-		// mid-session, or `incomplete` says the tail was truncated by a crash.
+		// mid-session, or damage hides the rest of it.
 		// The upstream is still waiting for more of a session that has no more,
 		// so no commit point is coming -- not on this attempt and not on any
 		// future one.
@@ -1078,18 +1219,26 @@ func flushFile(ctx context.Context, proc protocol.Processor, filePath string, cf
 		// stay on disk for an operator, and the loop ends.
 		// Conformance: docs/logsrvd-reference/ RELAY-042.
 		reason := "I/O session journal has no ExitMessage, so the upstream can never acknowledge it"
-		if incomplete {
-			reason = "cache file was truncated, so the session has no ExitMessage and can never be acknowledged"
+		if damage != nil {
+			reason = fmt.Sprintf("cache file is damaged at offset %d, so the session has no ExitMessage and can never be acknowledged: %v", whole, damage)
 		}
 		deadLetter(filePath, IncompleteSuffix, reason)
 		return nil
 
-	case incomplete:
-		// Event-only session with a truncated tail. C sends no acknowledgement
-		// for these at all, so the write IS the completion and there is nothing
-		// further to wait for; only the truncated remainder is lost.
-		slog.Warn("Retiring a truncated event-only cache file; the records that parsed were sent",
-			"path", filePath)
+	default:
+		// Never acknowledged, so the upstream closing the connection once it
+		// has read everything is all the answer there is. Writing the records
+		// is not one: a refusal, or a reset, can still be on its way.
+		if err := logsrvclient.AwaitClose(ctx, proc, clientConfig(cfg)); err != nil {
+			return fmt.Errorf("upstream did not take the session; keeping cache file: %w", err)
+		}
+	}
+
+	// A journal is retired only if it parsed to its end. Behind the records
+	// that were sent this one holds bytes nothing has read, so it is kept.
+	if damage != nil {
+		deadLetter(filePath, IncompleteSuffix, fmt.Sprintf("cache file is damaged at offset %d; the records before it were sent: %v", whole, damage))
+		return nil
 	}
 
 	retireCacheFile(filePath)
@@ -1121,7 +1270,7 @@ func flushFile(ctx context.Context, proc protocol.Processor, filePath string, cf
 // ends up in no log server anywhere with no retry scheduled: silent audit loss.
 //
 // Event-only sessions are unaffected: they are never acknowledged at all, so
-// flushFile does not call this function for them.
+// flushFile waits for the upstream to close instead of calling this.
 //
 // An error or abort from the upstream is always a failure.
 // readUpstreamCommit waits for a commit point covering the WHOLE replayed
@@ -1201,7 +1350,17 @@ func writeProtoMessage(w io.Writer, msg *pb.ClientMessage) error {
 	return logsrvclient.WriteMessage(w, msg)
 }
 
+// errNoMessage marks an empty record, or a ClientMessage of no type. The
+// journal never holds one (see journal.append), so reading one is damage: the
+// zeros a crash can leave where blocks were allocated but not written read as
+// empty records.
+var errNoMessage = errors.New("relay journal record holds no message")
+
 // readProtoMessage reads a single length-prefixed message back from a journal.
 func readProtoMessage(r io.Reader) (*pb.ClientMessage, error) {
-	return logsrvclient.ReadMessage(r)
+	msg, err := logsrvclient.ReadMessage(r)
+	if err == nil && msg.GetType() == nil {
+		return nil, errNoMessage
+	}
+	return msg, err
 }

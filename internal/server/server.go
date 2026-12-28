@@ -4,6 +4,7 @@ package server
 
 import (
 	"context"
+	"crypto/tls"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -131,10 +132,11 @@ func (s *Server) Start() error {
 			return err
 		}
 		s.tlsProvider = provider
+		logClientAuth(cfg)
 	}
 
 	for _, w := range listenerSet(cfg) {
-		bl, err := s.bindListener(w.addr, w.isTLS)
+		bl, err := s.bindListener(w.addr, w.isTLS, s.tlsProvider)
 		if err != nil {
 			s.closeListeners()
 			return err
@@ -228,9 +230,27 @@ func (s *Server) closeListeners() {
 	s.listeners = s.listeners[:0]
 }
 
-// acceptLoop continuously accepts new connections on a listener.
+// Bounds of the pause between retries of a failing Accept.
+const (
+	minAcceptRetryDelay = 5 * time.Millisecond
+	maxAcceptRetryDelay = time.Second
+)
+
+// nextAcceptRetryDelay is the pause after another failed Accept, given the one
+// before it; zero means the previous Accept succeeded. The delays double up to
+// a cap, as in net/http.Server.Serve.
+func nextAcceptRetryDelay(previous time.Duration) time.Duration {
+	if previous == 0 {
+		return minAcceptRetryDelay
+	}
+	return min(2*previous, maxAcceptRetryDelay)
+}
+
+// acceptLoop accepts new connections on a listener until that listener is
+// closed or the server shuts down.
 // Launched via waitGroup.Go, which owns the Done call.
 func (s *Server) acceptLoop(listener net.Listener) {
+	var retryDelay time.Duration
 	for {
 		select {
 		case <-s.ctx.Done():
@@ -241,23 +261,28 @@ func (s *Server) acceptLoop(listener net.Listener) {
 
 		conn, err := listener.Accept()
 		if err != nil {
-			// Check if the error is due to the listener being closed.
+			if s.ctx.Err() != nil {
+				return // shutting down; the listener was closed under us
+			}
+			// A closed listener never accepts again. This is how the loop of a
+			// listener dropped by a reload ends; it is not a failed connection.
+			if errors.Is(err, net.ErrClosed) {
+				slog.Debug("Stopping accept loop of closed listener", "address", listener.Addr())
+				return
+			}
+			// Anything else, such as running out of file descriptors, may pass.
+			retryDelay = nextAcceptRetryDelay(retryDelay)
+			metrics.Global.IncrementFailedConnections()
+			slog.Error("Failed to accept connection", "error", err, "address", listener.Addr(),
+				"retry_in", retryDelay, "failed_connections", metrics.Global.GetFailedConnections())
 			select {
 			case <-s.ctx.Done():
-				return // Context cancelled, listener was closed
-			default:
-				metrics.Global.IncrementFailedConnections()
-				slog.Error("Failed to accept connection", "error", err, "failed_connections", metrics.Global.GetFailedConnections())
-				// Brief backoff to avoid tight error loop on transient failures.
-				// Honour ctx so shutdown is not held up for 100ms per accept loop.
-				select {
-				case <-s.ctx.Done():
-					return
-				case <-time.After(100 * time.Millisecond):
-				}
+				return
+			case <-time.After(retryDelay):
 			}
 			continue
 		}
+		retryDelay = 0
 
 		// Enforce the connection cap, if configured. We attempt a non-blocking
 		// acquire first so an oversubscribed server rejects the connection
@@ -285,7 +310,16 @@ func (s *Server) acceptLoop(listener net.Listener) {
 		slog.Info("Accepted new connection", "remote_addr", conn.RemoteAddr(), "local_addr", conn.LocalAddr(),
 			"total_connections", metrics.Global.GetTotalConnections(), "active_connections", metrics.Global.GetActiveConnections())
 
+		// Bound how long the peer may take to say what it is here for.
+		guard := preSessionConnOf(conn)
+		if guard != nil {
+			guard.arm(s.config.Load().Server.ServerTimeout)
+		}
+
 		s.waitGroup.Go(func() {
+			if guard != nil {
+				defer guard.disarm()
+			}
 			defer func() {
 				if s.connSem != nil {
 					<-s.connSem
@@ -410,10 +444,16 @@ func (s *Server) Wait(shutdownTimeout time.Duration) {
 // reload re-reads the configuration file and applies changes that can be
 // updated at runtime. New connections pick up the updated config; existing
 // connections continue with the config they were created with.
+//
+// A reload is all or nothing, as in C, where a failed apply leaves the running
+// configuration in place (logsrvd/logsrvd.c:1879-1890). Everything that can
+// fail is done first, by prepareReload, without touching the running server;
+// only when all of it has succeeded is it put in force.
 func (s *Server) reload() {
 	newCfg, err := config.LoadConfigRequired(s.configPath)
 	if err != nil {
-		slog.Error("Config reload failed: could not load config", "path", s.configPath, "error", err)
+		slog.Error("Config reload failed: could not load config; keeping previous config",
+			"path", s.configPath, "error", err)
 		return
 	}
 	if err := config.Validate(newCfg); err != nil {
@@ -429,78 +469,108 @@ func (s *Server) reload() {
 		return
 	}
 
-	// Update log level dynamically
-	if s.logLevel != nil {
-		newLevelStr := newCfg.Server.ServerOperationalLogLevel
-		if newLevelStr == "" {
-			newLevelStr = "info"
-		}
-		newLevel, err := config.ParseLogLevel(newLevelStr)
-		if err != nil {
-			slog.Error("Config reload: invalid log level, keeping current", "level", newLevelStr, "error", err)
-		} else if s.logLevel.Level() != newLevel {
-			oldLevel := s.logLevel.Level()
-			s.logLevel.Set(newLevel)
-			slog.Info("Config reload: log level changed", "old", oldLevel.String(), "new", newLevel.String())
-		}
-	}
-
-	// Swap the TLS parameters BEFORE touching listeners, so a newly bound TLS
-	// listener is created against the new configuration rather than the old one.
-	// A failure here leaves the previous TLS configuration serving and abandons
-	// the reload, matching C: a failed apply leaves the running configuration in
-	// place (logsrvd/logsrvd.c:1879-1890).
-	switch {
-	case s.tlsProvider != nil:
-		changed, err := s.tlsProvider.update(newCfg)
-		if err != nil {
-			slog.Error("Config reload rejected: new TLS parameters could not be applied; keeping previous config",
-				"path", s.configPath, "error", err)
-			return
-		}
-		if changed {
-			slog.Info("Config reload: TLS parameters updated; the next handshake uses them",
-				"min_version", newCfg.Server.TLSMinVersion,
-				"check_peer", newCfg.Server.TLSCheckPeer)
-		}
-	case newCfg.Server.ListenAddressTLS != "":
-		// A TLS listener is being turned on for the first time, so there is no
-		// provider yet to update.
-		provider, err := newTLSConfigProvider(newCfg)
-		if err != nil {
-			slog.Error("Config reload rejected: TLS listener could not be configured; keeping previous config",
-				"path", s.configPath, "error", err)
-			return
-		}
-		s.tlsProvider = provider
-	}
-
-	if err := eventlog.Global.Configure(eventlog.SettingsFrom(newCfg)); err != nil {
-		slog.Error("Config reload rejected: event log could not be reconfigured; keeping previous config",
-			"path", s.configPath, "error", err)
+	plan, err := s.prepareReload(newCfg)
+	if err != nil {
+		slog.Error("Config reload rejected; keeping previous config", "path", s.configPath, "error", err)
 		return
 	}
-
-	// Rebuild the listener set. Established connections are untouched: closing a
-	// listener stops accepts and nothing more.
-	// Conformance: docs/logsrvd-reference/ ARCH-019, CONF-019.
-	if err := s.reconcileListeners(newCfg); err != nil {
-		slog.Error("Config reload rejected: listeners could not be rebuilt; keeping previous listeners",
-			"path", s.configPath, "error", err)
-		return
-	}
-
-	// Update config pointer — new connections will use the new config
-	s.config.Store(newCfg)
+	s.commitReload(newCfg, plan)
 
 	slog.Info("Config reload complete", "path", s.configPath)
+}
+
+// reloadPlan is everything a new configuration needs, built but not in force.
+type reloadPlan struct {
+	logLevel slog.Level
+	// tlsProvider and tlsConfig are nil when no TLS listener is wanted. The
+	// provider is the running one when there is one, because the listeners
+	// already bound are served by it.
+	tlsProvider *tlsConfigProvider
+	tlsConfig   *tls.Config
+	eventLog    *eventlog.Pending
+	listeners   *listenerPlan
+}
+
+// prepareReload builds what cfg asks for. On error it has released whatever it
+// built, and the running server is as it was.
+func (s *Server) prepareReload(cfg *config.Config) (*reloadPlan, error) {
+	plan := &reloadPlan{}
+
+	levelName := cfg.Server.ServerOperationalLogLevel
+	if levelName == "" {
+		levelName = "info"
+	}
+	level, err := config.ParseLogLevel(levelName)
+	if err != nil {
+		return nil, fmt.Errorf("server.server_operational_log_level: %w", err)
+	}
+	plan.logLevel = level
+
+	if cfg.Server.ListenAddressTLS != "" {
+		// Built on every reload, whether or not the settings changed: the files
+		// behind unchanged paths may have been replaced.
+		tlsConfig, err := buildTLSConfig(cfg)
+		if err != nil {
+			return nil, fmt.Errorf("TLS parameters could not be applied: %w", err)
+		}
+		plan.tlsConfig = tlsConfig
+		plan.tlsProvider = s.tlsProvider
+		if plan.tlsProvider == nil {
+			// TLS is being turned on by this reload.
+			plan.tlsProvider = &tlsConfigProvider{}
+			plan.tlsProvider.use(tlsConfig)
+		}
+	}
+
+	eventLog, err := eventlog.Global.Prepare(eventlog.SettingsFrom(cfg))
+	if err != nil {
+		return nil, fmt.Errorf("event log could not be reconfigured: %w", err)
+	}
+	plan.eventLog = eventLog
+
+	// Bound last: a failure here has only the event log left to release.
+	// Conformance: docs/logsrvd-reference/ ARCH-019, CONF-019.
+	listeners, err := s.planListeners(cfg, plan.tlsProvider)
+	if err != nil {
+		eventLog.Discard()
+		return nil, fmt.Errorf("listeners could not be rebuilt: %w", err)
+	}
+	plan.listeners = listeners
+
+	return plan, nil
+}
+
+// commitReload puts a prepared configuration in force. Nothing here can fail.
+func (s *Server) commitReload(cfg *config.Config, plan *reloadPlan) {
+	plan.eventLog.Commit()
+
+	if plan.tlsProvider != nil {
+		plan.tlsProvider.use(plan.tlsConfig)
+		slog.Info("Config reload: TLS files re-read; the next handshake uses them",
+			"min_version", cfg.Server.TLSMinVersion,
+			"check_peer", cfg.Server.TLSCheckPeer)
+		logClientAuth(cfg)
+	}
+	s.tlsProvider = plan.tlsProvider
+
+	// New connections use the new config from here on.
+	s.config.Store(cfg)
+
+	if s.logLevel != nil && s.logLevel.Level() != plan.logLevel {
+		oldLevel := s.logLevel.Level()
+		s.logLevel.Set(plan.logLevel)
+		slog.Info("Config reload: log level changed", "old", oldLevel.String(), "new", plan.logLevel.String())
+	}
+
+	// Last, so that whatever a new listener accepts sees all of the above.
+	s.commitListeners(plan.listeners)
 }
 
 // restartRequiredReloadChange names the first setting whose new value cannot be
 // applied to a running server, or "" when the reload can proceed.
 //
 // The listen addresses and the TLS material used to be listed here. They are
-// not any more: reconcileListeners rebinds the address set and tlsConfigProvider
+// not any more: planListeners rebinds the address set and tlsConfigProvider
 // swaps the handshake parameters, both without disturbing established
 // connections, which is what C does on SIGHUP (logsrvd/logsrvd.c:1809-1874).
 // Conformance: docs/logsrvd-reference/ ARCH-019, CONF-019.

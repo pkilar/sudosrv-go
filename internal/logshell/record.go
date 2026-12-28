@@ -4,14 +4,18 @@ package logshell
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"log/syslog"
 	"net"
 	"os"
 	"os/user"
+	"slices"
 	"strconv"
 	"strings"
 	pb "sudosrv/pkg/sudosrv_proto"
 	"sync"
+	"syscall"
 	"time"
 )
 
@@ -74,6 +78,10 @@ type SessionMeta struct {
 	SubmitUID   int
 	SubmitGroup string
 	SubmitGID   int
+
+	// SudoClaim is what SUDO_USER said where it could not be verified. It is
+	// recorded as a claim and attributes nothing.
+	SudoClaim string
 
 	// Nested and ParentSession describe an enclosing recorder, if any.
 	Nested        string
@@ -216,16 +224,28 @@ func timezoneName(localtime, timezoneFile string) string {
 	return name
 }
 
-// ApplyNesting records an enclosing recorder and, under sudo, corrects the
-// submitter to the account that escalated.
+// ApplyNesting records an enclosing recorder and, under a verified sudo,
+// corrects the submitter to the account that escalated.
+//
+// SUDO_USER is believed only when a sudo ancestor was verified and was run by
+// the user SUDO_UID names. Verifying one takes permission to inspect it, in
+// practice root, so under sudo to another account the claim is kept beside the
+// submitter instead of replacing it: neither trusted nor lost.
 func (m *SessionMeta) ApplyNesting(n Nesting) {
 	m.Nested = n.Kind.String()
 	m.ParentSession = n.ParentSession
 
-	if n.Kind != NestedSudo || n.SudoUser == "" {
+	if n.SudoUser == "" {
 		return
 	}
-	m.SubmitUser = n.SudoUser
+	if n.Kind != NestedSudo || !slices.Contains(n.sudoUIDs, n.SudoUID) {
+		m.SudoClaim = n.SudoUser
+		return
+	}
+	m.SubmitUser = accountName(n.SudoUser, n.SudoUID)
+	if m.SubmitUser != n.SudoUser {
+		m.SudoClaim = n.SudoUser
+	}
 	if n.SudoUID >= 0 {
 		m.SubmitUID = n.SudoUID
 	}
@@ -237,6 +257,25 @@ func (m *SessionMeta) ApplyNesting(n Nesting) {
 			m.SubmitGroup = ""
 		}
 	}
+}
+
+// accountName reconciles the name SUDO_USER claims with the uid sudo was
+// verifiably run by. The name is kept unless it demonstrably is not that uid's.
+// For an account that neither lookup knows, as with LDAP and a static binary,
+// the name is as the environment gave it and only the uid is verified.
+func accountName(claimed string, uid int) string {
+	id := strconv.Itoa(uid)
+	named, namedErr := user.Lookup(claimed)
+	if namedErr == nil && named.Uid == id {
+		return claimed
+	}
+	if u, err := user.LookupId(id); err == nil {
+		return u.Username
+	}
+	if namedErr == nil {
+		return "#" + id // the claimed name is somebody else's
+	}
+	return claimed
 }
 
 // ApplyAuthInfo records what sshd reported and, for a certificate, names the
@@ -378,6 +417,9 @@ func (m SessionMeta) InfoMessages() []*pb.InfoMessage {
 	if m.Source != "" {
 		msgs = append(msgs, strInfo("source", m.Source))
 	}
+	if m.SudoClaim != "" {
+		msgs = append(msgs, strInfo("logsh_unverified_sudo_user", m.SudoClaim))
+	}
 	if len(m.RunEnv) > 0 {
 		msgs = append(msgs, &pb.InfoMessage{Key: "runenv", Value: &pb.InfoMessage_Strlistval{
 			Strlistval: &pb.InfoMessage_StringList{Strings: m.RunEnv},
@@ -456,6 +498,122 @@ type Recorder struct {
 	elapsed time.Duration
 
 	logID string
+	// info describes the session, for the alerts raised against it.
+	info []*pb.InfoMessage
+
+	// failure is the first error that kept something out of the record.
+	// failed is closed once it is set.
+	failMu  sync.Mutex
+	failed  chan struct{}
+	failure error
+	// reported is set once the failure has been alerted and the user told.
+	reported bool
+}
+
+// ErrFailureReported marks an error for a recording failure that was alerted,
+// and shown to the user, when it happened: a caller need not say it again.
+var ErrFailureReported = errors.New("recording failure already reported")
+
+// newRecorder wraps a sink that has accepted the session.
+func newRecorder(sink Sink, cfg *Config, start time.Time, logID string, accept *pb.ClientMessage) *Recorder {
+	r := &Recorder{sink: sink, cfg: cfg, start: start, last: start, logID: logID,
+		info: accept.GetAcceptMsg().GetInfoMsgs()}
+	if s, ok := sink.(interface {
+		onFailure(func(error) *pb.ClientMessage)
+	}); ok {
+		s.onFailure(func(err error) *pb.ClientMessage {
+			r.fail(err)
+			return r.gapMarker(err)
+		})
+	}
+	return r
+}
+
+// Failed is closed as soon as anything could not be recorded.
+func (r *Recorder) Failed() <-chan struct{} {
+	r.failMu.Lock()
+	defer r.failMu.Unlock()
+	if r.failed == nil {
+		r.failed = make(chan struct{})
+	}
+	return r.failed
+}
+
+// Err is the first recording failure, or nil.
+func (r *Recorder) Err() error {
+	r.failMu.Lock()
+	defer r.failMu.Unlock()
+	return r.failure
+}
+
+func (r *Recorder) fail(err error) {
+	r.Failed() // make the channel
+	r.failMu.Lock()
+	defer r.failMu.Unlock()
+	if r.failure == nil {
+		r.failure = err
+		close(r.failed)
+	}
+}
+
+// conclude is what a runner returns for a session that ended with o and err:
+// under fail_closed, one that lost part of its record is never a success.
+func (r *Recorder) conclude(o Outcome, err error) (Outcome, error) {
+	r.failMu.Lock()
+	failure, reported := r.failure, r.reported
+	r.failMu.Unlock()
+	if failure != nil && o.ExitCode == 0 && r.cfg.FailClosed {
+		o.ExitCode = 1
+	}
+	if err != nil && reported {
+		// Whether what was left of the record got through is still worth knowing.
+		expiryAuditf(syslog.LOG_WARNING, "session ended after the recording failure: %v", err)
+		err = fmt.Errorf("%w: %w", ErrFailureReported, err)
+	}
+	return o, err
+}
+
+func (r *Recorder) markReported() {
+	r.failMu.Lock()
+	defer r.failMu.Unlock()
+	r.reported = true
+}
+
+// check is for the callers of TTYOut and its like, which carry on whatever the
+// error: it is acted on by whoever watches Failed.
+func (r *Recorder) check(err error) {
+	if err != nil {
+		r.fail(err)
+	}
+}
+
+func (r *Recorder) alertMessage(reason string) *pb.ClientMessage {
+	return &pb.ClientMessage{Type: &pb.ClientMessage_AlertMsg{AlertMsg: &pb.AlertMessage{
+		AlertTime: timeSpec(time.Now()),
+		Reason:    reason,
+		InfoMsgs:  r.info,
+	}}}
+}
+
+// gapMarker is the alert that says a record has a gap. It is written when there
+// may be hardly any room left, so it is kept small: the fault without the
+// paths, and of the session only what a server requires of an alert that says
+// whose it is.
+func (r *Recorder) gapMarker(cause error) *pb.ClientMessage {
+	reason := "recording failed, this record is incomplete"
+	if errno, ok := errors.AsType[syscall.Errno](cause); ok {
+		reason += ": " + errno.Error()
+	}
+	marker := r.alertMessage(reason)
+	var identity []*pb.InfoMessage
+	for _, info := range r.info {
+		switch info.GetKey() {
+		case "submituser", "submithost", "runuser", "command":
+			identity = append(identity, info)
+		}
+	}
+	marker.GetAlertMsg().InfoMsgs = identity
+	return marker
 }
 
 // StartRecorder opens a sink for the session and delivers its AcceptMessage.
@@ -483,7 +641,19 @@ func StartRecorder(ctx context.Context, cfg *Config, meta SessionMeta) (*Recorde
 		return nil, err
 	}
 
-	return &Recorder{sink: sink, cfg: cfg, start: now, last: now, logID: logID}, nil
+	return newRecorder(sink, cfg, now, logID, accept), nil
+}
+
+// Alert records that something happened to the session itself, as opposed to
+// something it did. Like every event, it is dropped once the exit is recorded.
+func (r *Recorder) Alert(reason string) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.sent {
+		return nil
+	}
+	// An alert has no delay: it takes no part in the elapsed clock.
+	return r.sink.Send(r.alertMessage(reason))
 }
 
 // LogID is the server-assigned identifier for this session.
@@ -501,11 +671,25 @@ func durationSpec(d time.Duration) *pb.TimeSpec {
 }
 
 // send writes one message, stamping it with the delay since the previous event.
+//
+// Under fail_closed it returns only once the message is written, so that the
+// caller passes on no byte whose record might still fail. Otherwise the message
+// is queued, and a failure is found out later.
 func (r *Recorder) send(build func(delay *pb.TimeSpec) *pb.ClientMessage) error {
+	confirm, err := r.queue(build)
+	if err != nil || confirm == nil {
+		return err
+	}
+	return confirm()
+}
+
+// queue puts the message in order. It does not wait for the write, which would
+// make the other streams wait behind r.mu: confirm does, where it is wanted.
+func (r *Recorder) queue(build func(delay *pb.TimeSpec) *pb.ClientMessage) (confirm func() error, err error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if r.sent {
-		return nil
+		return nil, nil
 	}
 	now := time.Now()
 	// Clamped: a backwards clock step would otherwise make the elapsed total
@@ -514,7 +698,12 @@ func (r *Recorder) send(build func(delay *pb.TimeSpec) *pb.ClientMessage) error 
 	msg := build(durationSpec(delta))
 	r.last = now
 	r.elapsed += delta
-	return r.sink.Send(msg)
+	if q, ok := r.sink.(interface {
+		queue(*pb.ClientMessage) (func() error, error)
+	}); ok && r.cfg.FailClosed {
+		return q.queue(msg)
+	}
+	return nil, r.sink.Send(msg)
 }
 
 // TTYOut records terminal output.
@@ -602,11 +791,32 @@ func (r *Recorder) Exit(ctx context.Context, code int, signal string, coreDumped
 	r.mu.Lock()
 	elapsed := r.elapsed
 	r.mu.Unlock()
-	return r.sink.Finish(ctx, elapsed)
+	err := r.sink.Finish(ctx, elapsed)
+	// Delivery that failed leaves the record whole. A journal that may not be
+	// on disk does not.
+	if errors.Is(err, ErrRecordNotDurable) {
+		r.fail(err)
+	}
+	// A failure found only now, while the record was being finished, has had
+	// nobody watching for it.
+	r.failMu.Lock()
+	failure, reported := r.failure, r.reported
+	r.failMu.Unlock()
+	if failure != nil && !reported {
+		recordingAlert("session recording failed while the record was being finished: " + failure.Error())
+	}
+	return err
 }
 
 // Close releases the sink. Safe to call after Exit.
 func (r *Recorder) Close() error { return r.sink.Close() }
+
+// release is Close for a runner, whose session is over either way.
+func (r *Recorder) release() {
+	if err := r.Close(); err != nil {
+		expiryAuditf(syslog.LOG_WARNING, "closing the session recorder: %v", err)
+	}
+}
 
 // hostsPath is the static name table, consulted before DNS to match the
 // "hosts: files dns" order of a default nsswitch.conf.

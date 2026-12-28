@@ -27,8 +27,10 @@ server:
   # above without dropping established connections. Certificates renewed IN PLACE
   # (certbot, cert-manager) need no signal at all -- the key pair is re-read per
   # handshake.
-  # server_timeout: 30s          # bounds writes to the client and the TLS
-  #                              # handshake (NOT an idle deadline). 0 disables.
+  # server_timeout: 30s          # bounds writes to the client, and the time from
+  #                              # accept to its first Accept, Reject or Restart
+  #                              # message (NOT an idle deadline for sessions).
+  #                              # 0 disables.
   server_operational_log_level: "debug"
 
 # Settings for when server.mode is "local"
@@ -89,13 +91,16 @@ local_storage:
 #eventlog:
 #  log_type: "syslog"       # none | syslog | logfile
 #  log_format: "sudo"       # sudo (KEY=value line) | json (one compact object per line)
+#                           # Both record the command's arguments; json also records
+#                           # the run and submit environments, which may hold secrets.
 #  log_exit: false          # add a record when the command exits
 #syslog:
 #  facility: "authpriv"     # authpriv | auth | daemon | user | local0-7
 #  accept_priority: "notice"  # "none" disables that class entirely
 #  reject_priority: "alert"
 #  alert_priority: "alert"  # also reports commands the server refused to record
-#  maxlen: 960              # sudo-format lines longer than this are split
+#  maxlen: 960              # sudo-format lines longer than this are split, each further
+#                           # message marked "(command continued)"; json is not split
 #logfile:
 #  path: "/var/log/sudo.log"
 #  time_format: "Jan _2 15:04:05"   # Go layout, NOT strftime ("%h %e %T" in sudo)

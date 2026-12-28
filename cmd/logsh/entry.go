@@ -131,7 +131,8 @@ func runForceCommand(cfg *logshell.Config) int {
 			LoginShell: target.Kind == logshell.RouteInteractive,
 			Args:       tgt.args,
 		},
-		Info: info,
+		Info:       info,
+		Unrecorded: target.Unrecorded,
 		// Under sshd nothing above us is recording, so this is normally
 		// NestedNone and NestedMode returns "record" -- the same branch this
 		// path took before it shared a runner. "Normally" is doing real work:

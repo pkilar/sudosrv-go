@@ -8,11 +8,13 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"net"
 	"os"
 	"sudosrv/internal/config"
 	"sudosrv/internal/eventlog"
+	"sudosrv/internal/logsrvclient"
 	"sudosrv/internal/metrics"
 	"sudosrv/internal/protocol"
 	"sudosrv/internal/relay"
@@ -34,14 +36,21 @@ type Handler struct {
 	logID     string
 	sessionID string // registry key; matches sessionUUID.String() for new sessions
 	session   SessionHandler
-	// acceptInfo is the accepted command's info_msgs, kept so the ExitMessage --
+	// eventOnly says the session records no I/O (expect_iobufs=false), which
+	// decides what may still be sent in it.
+	eventOnly bool
+	// acceptInfo is what the accepted command's info_msgs said, kept so the ExitMessage --
 	// which carries only a run time and an exit value -- can be logged against
 	// the command it belongs to. Written once at accept, read on exit, both from
 	// this connection's single goroutine.
-	acceptInfo map[string]string
-	registry   *sessions.Registry // optional; nil when the management API is disabled
-	startedAt  time.Time          // server-side connection start time
-	isTLS      bool
+	acceptInfo *eventInfo
+	// ioStart is the submit_time of the accept that opened this connection's
+	// I/O log. A sub-command's event records its offset from it. Nil for an
+	// event-only session, and after a restart.
+	ioStart   *pb.TimeSpec
+	registry  *sessions.Registry // optional; nil when the management API is disabled
+	startedAt time.Time          // server-side connection start time
+	isTLS     bool
 	// finished is set once a reject or alert that opened no session has been
 	// stored: C's FINISHED state, in which every further message is refused.
 	finished bool
@@ -262,12 +271,26 @@ func (h *Handler) Handle() {
 		return
 	}
 
+	// Shutdown has to reach a handler waiting in a read as well, or its peer is
+	// only ever told by the connection closing when the process exits. Writes
+	// are not cancelled, since there is still something to say, but bounded.
+	stopWake := context.AfterFunc(h.ctx, func() {
+		if err := errors.Join(
+			h.conn.SetReadDeadline(time.Now()),
+			h.conn.SetWriteDeadline(time.Now().Add(shutdownWriteTimeout)),
+		); err != nil {
+			slog.Debug("Failed to set the deadlines for shutdown", "error", err, "remote_addr", h.conn.RemoteAddr())
+		}
+	})
+	defer stopWake()
+
 	// Main message loop
 	for {
 		// Check if context is cancelled
 		select {
 		case <-h.ctx.Done():
 			slog.Info("Connection handler stopping due to context cancellation", "remote_addr", h.conn.RemoteAddr())
+			h.announceShutdown()
 			return
 		default:
 		}
@@ -307,12 +330,22 @@ func (h *Handler) Handle() {
 			}
 		}
 
+		// The deadline just set would have replaced the one that shutdown sets.
+		if h.ctx.Err() != nil {
+			continue
+		}
+
 		clientMsg, err := h.processor.ReadClientMessage()
 		if err != nil {
 			// Check if the error is due to context cancellation
 			select {
 			case <-h.ctx.Done():
 				slog.Info("Connection handler stopping due to context cancellation during read", "remote_addr", h.conn.RemoteAddr())
+				// A client that ended its stream has had everything it sent
+				// read, so this close answers it.
+				if !errors.Is(err, io.EOF) {
+					h.announceShutdown()
+				}
 				return
 			default:
 				slog.Debug("Failed to read client message", "error", err, "remote_addr", h.conn.RemoteAddr())
@@ -327,6 +360,7 @@ func (h *Handler) Handle() {
 		// the handler past shutdown — see Server.Wait's bounded grace period.
 		if err := h.waitForRateToken(h.ctx); err != nil {
 			slog.Debug("Connection handler stopping while rate-limited", "remote_addr", h.conn.RemoteAddr(), "error", err)
+			h.announceShutdown()
 			return
 		}
 
@@ -344,6 +378,13 @@ func (h *Handler) Handle() {
 				errText = stateMachineErrorText
 			} else if errors.Is(err, errRejectNotStored) {
 				errText = errRejectNotStored.Error()
+			} else if errors.Is(err, errAlertNotStored) {
+				errText = errAlertNotStored.Error()
+			}
+			// A failure caused by the shutdown itself says nothing against what
+			// was sent, and must not be taken for a refusal.
+			if h.ctx.Err() != nil && errText == "Internal Server Error" {
+				errText = logsrvclient.ShutdownReason
 			}
 			errMsg := &pb.ServerMessage{Type: &pb.ServerMessage_Error{Error: errText}}
 			_ = h.writeServerMessage(errMsg)
@@ -388,14 +429,36 @@ func (h *Handler) Handle() {
 	}
 }
 
+// shutdownWriteTimeout bounds the last message to a client at shutdown, so that
+// one that has stopped reading cannot hold the shutdown up.
+const shutdownWriteTimeout = time.Second
+
+// announceShutdown tells a client whose exchange is not finished that it is
+// being cut off. Without this the close looks like a server that took
+// everything, which for a session it never acknowledges is all a client has to
+// go on. C sends nothing here (logsrvd/logsrvd.c, server_shutdown).
+func (h *Handler) announceShutdown() {
+	if h.finished {
+		return
+	}
+	msg := &pb.ServerMessage{Type: &pb.ServerMessage_Error{Error: logsrvclient.ShutdownReason}}
+	if err := h.writeServerMessage(msg); err != nil {
+		slog.Debug("Failed to tell the client of the shutdown", "error", err, "remote_addr", h.conn.RemoteAddr())
+	}
+}
+
 // serverTimeoutContext derives a context bounded by server_timeout. A
 // non-positive server_timeout disables the bound, matching C's "A value of 0
 // will disable the timeout". The returned cancel must always be called.
 func (h *Handler) serverTimeoutContext() (context.Context, context.CancelFunc) {
+	return h.boundByServerTimeout(h.ctx)
+}
+
+func (h *Handler) boundByServerTimeout(parent context.Context) (context.Context, context.CancelFunc) {
 	if t := h.config.Server.ServerTimeout; t > 0 {
-		return context.WithTimeout(h.ctx, t)
+		return context.WithTimeout(parent, t)
 	}
-	return context.WithCancel(h.ctx)
+	return context.WithCancel(parent)
 }
 
 // writeServerMessage writes one ServerMessage, bounded by server_timeout.
@@ -408,7 +471,10 @@ func (h *Handler) serverTimeoutContext() (context.Context, context.CancelFunc) {
 //
 // Conformance: docs/logsrvd-reference/ ARCH-032, ARCH-045.
 func (h *Handler) writeServerMessage(msg *pb.ServerMessage) error {
-	ctx, cancel := h.serverTimeoutContext()
+	// Not cancelled by shutdown, which bounds the write through its deadline:
+	// the answer to a message already handled, or the news that the server is
+	// going, still has to be sent.
+	ctx, cancel := h.boundByServerTimeout(context.WithoutCancel(h.ctx))
 	defer cancel()
 	return h.processor.WriteServerMessageContext(ctx, msg)
 }
@@ -432,51 +498,6 @@ func (h *Handler) handshakeTLS() error {
 	ctx, cancel := h.serverTimeoutContext()
 	defer cancel()
 	return tlsConn.HandshakeContext(ctx)
-}
-
-// validTimeSpec reports whether ts is a delay the protocol permits: present,
-// non-negative and with nanoseconds normalised into [0, 1e9).
-//
-// Mirrors C's valid_timespec() macro (logsrvd/logsrvd.h:49-50).
-func validTimeSpec(ts *pb.TimeSpec) bool {
-	return ts != nil && ts.GetTvSec() >= 0 && ts.GetTvNsec() >= 0 && ts.GetTvNsec() < 1000000000
-}
-
-// validateIoBuffer rejects an IoBuffer whose delay is not a normalised
-// non-negative timespec or whose data is empty. Non-IoBuffer messages pass
-// through untouched.
-//
-// C sudo_logsrvd does this in handle_iobuf before handing the buffer to either
-// the local or the relay store, and drops the connection with "invalid IoBuffer"
-// (logsrvd/logsrvd.c:756-760). Without the check the delay reaches the timing
-// file verbatim: a negative tv_nsec is formatted as "0.-00000005", which
-// iolog_parse_delay cannot parse (lib/iolog/iolog_timing.c:216-232 scans digits
-// only), so sudoreplay reports "invalid timing file line" and stops there —
-// every record written afterwards is on disk but permanently unreplayable. In
-// relay mode the poisoned record is cached and then rejected by the upstream
-// server on every flush attempt, so the cache file is retried forever.
-//
-// Conformance: docs/logsrvd-reference/ PROTO-027.
-func validateIoBuffer(msg *pb.ClientMessage) error {
-	var buf *pb.IoBuffer
-	switch event := msg.Type.(type) {
-	case *pb.ClientMessage_TtyinBuf:
-		buf = event.TtyinBuf
-	case *pb.ClientMessage_TtyoutBuf:
-		buf = event.TtyoutBuf
-	case *pb.ClientMessage_StdinBuf:
-		buf = event.StdinBuf
-	case *pb.ClientMessage_StdoutBuf:
-		buf = event.StdoutBuf
-	case *pb.ClientMessage_StderrBuf:
-		buf = event.StderrBuf
-	default:
-		return nil
-	}
-	if buf == nil || len(buf.GetData()) == 0 || !validTimeSpec(buf.GetDelay()) {
-		return fmt.Errorf("invalid IoBuffer")
-	}
-	return nil
 }
 
 // stateMachineErrorText is the error string C sudo_logsrvd puts on the wire for
@@ -532,19 +553,6 @@ func (h *Handler) dispatchMessage(clientMsg *pb.ClientMessage) (*pb.ServerMessag
 		}
 	}
 
-	// Field bounds first, before the active-session branch below can hand a
-	// message straight to the store or the relay cache. Accept, Reject and
-	// Alert all arrive DURING a session as well as before one: C says so in
-	// handle_accept ("We can get an AcceptMessage for a sub-command during a
-	// session", logsrvd/logsrvd.c:514-545), which gates only on EXITED/FINISHED
-	// and then calls cms->accept unconditionally, so every sub-command accept
-	// still reaches evlog_new and its bounds. Validating inside handleAccept /
-	// handleReject instead would cover only the pre-session messages and leave
-	// the mid-session ones unchecked.
-	if err := validateMessageEvlogInfo(clientMsg); err != nil {
-		return nil, err
-	}
-
 	// If a session (relay or local) is active, pass the message to it.
 	if h.session != nil {
 		// ClientHello and RestartMessage are valid only in INITIAL, so with a
@@ -558,22 +566,35 @@ func (h *Handler) dispatchMessage(clientMsg *pb.ClientMessage) (*pb.ServerMessag
 				detail: fmt.Sprintf("%T received during an active session", clientMsg.Type),
 			}
 		}
-		if err := validateIoBuffer(clientMsg); err != nil {
+		// Before the event log or the store sees it. Accept, Reject and Alert
+		// all arrive DURING a session as well as before one (logsrvd/logsrvd.c,
+		// handle_accept).
+		open := protocol.IOSession
+		if h.eventOnly {
+			open = protocol.EventSession
+		}
+		if err := protocol.ValidateClientMessage(clientMsg, open); err != nil {
 			return nil, err
 		}
-		if exit, ok := clientMsg.Type.(*pb.ClientMessage_ExitMsg); ok {
-			h.emitExitEvent(exit.ExitMsg)
-		}
+		h.emitSessionEvent(clientMsg)
 		return h.session.HandleClientMessage(clientMsg)
+	}
+
+	// These are recorded or acted on, so they are checked before anything is
+	// done with them. Every other type gets its answer from the state machine
+	// below.
+	switch clientMsg.Type.(type) {
+	case *pb.ClientMessage_HelloMsg, *pb.ClientMessage_AcceptMsg, *pb.ClientMessage_AlertMsg,
+		*pb.ClientMessage_RejectMsg, *pb.ClientMessage_RestartMsg:
+		if err := protocol.ValidateClientMessage(clientMsg, protocol.NoSession); err != nil {
+			return nil, err
+		}
 	}
 
 	// Handle pre-session messages
 	switch event := clientMsg.Type.(type) {
 	case *pb.ClientMessage_HelloMsg:
-		if event.HelloMsg.ClientId == "" {
-			return nil, fmt.Errorf("ClientHello missing required client_id")
-		}
-		slog.Info("Received ClientHello", "client_id", event.HelloMsg.ClientId, "remote_addr", h.conn.RemoteAddr())
+		slog.Info("Received ClientHello", "client_id", eventlog.EscapeInvalidUTF8(event.HelloMsg.ClientId), "remote_addr", h.conn.RemoteAddr())
 		return h.handleHello()
 
 	case *pb.ClientMessage_AcceptMsg:
@@ -582,27 +603,37 @@ func (h *Handler) dispatchMessage(clientMsg *pb.ClientMessage) (*pb.ServerMessag
 
 	case *pb.ClientMessage_AlertMsg:
 		slog.Info("Received pre-session AlertMessage",
-			"reason", event.AlertMsg.GetReason(),
+			"reason", eventlog.EscapeInvalidUTF8(event.AlertMsg.GetReason()),
 			"remote_addr", h.conn.RemoteAddr())
 		if alertTime := event.AlertMsg.GetAlertTime(); alertTime != nil {
 			slog.Info("Alert details", "alert_time", time.Unix(alertTime.TvSec, int64(alertTime.TvNsec)).UTC())
 		}
 		for _, info := range event.AlertMsg.GetInfoMsgs() {
-			slog.Info("Alert info", "key", info.GetKey(), "value", info.GetStrval())
+			slog.Info("Alert info", "key", eventlog.EscapeInvalidUTF8(info.GetKey()),
+				"value", eventlog.EscapeInvalidUTF8(info.GetStrval()))
 		}
-		h.emitEvent(eventlog.Alert, infoStrings(protocol.InfoMsgsToMap(event.AlertMsg.GetInfoMsgs())),
-			event.AlertMsg.GetReason())
+		h.emitEvent(eventlog.Alert, newEventInfo(event.AlertMsg.GetInfoMsgs()), event.AlertMsg.GetReason())
+		// In local mode the event log is the whole record, as in C. A relay
+		// has the upstream's event log to reach too.
+		if h.config.Server.Mode == "relay" {
+			resp, err := h.forwardRecord(clientMsg)
+			if err != nil {
+				return nil, fmt.Errorf("%w: %w", errAlertNotStored, err)
+			}
+			h.finished = true
+			return resp, nil
+		}
 		h.finished = true
 		return nil, nil // No response needed for alerts
 
 	case *pb.ClientMessage_RejectMsg:
-		slog.Info("Received RejectMessage", "reason", event.RejectMsg.Reason, "remote_addr", h.conn.RemoteAddr())
+		slog.Info("Received RejectMessage", "reason", eventlog.EscapeInvalidUTF8(event.RejectMsg.Reason), "remote_addr", h.conn.RemoteAddr())
 		resp, err := h.handleReject(event.RejectMsg)
 		h.finished = err == nil
 		return resp, err
 
 	case *pb.ClientMessage_RestartMsg:
-		slog.Info("Received RestartMessage", "log_id", event.RestartMsg.GetLogId(), "remote_addr", h.conn.RemoteAddr())
+		slog.Info("Received RestartMessage", "log_id", eventlog.EscapeInvalidUTF8(event.RestartMsg.GetLogId()), "remote_addr", h.conn.RemoteAddr())
 		return h.handleRestart(event.RestartMsg)
 
 	case *pb.ClientMessage_ExitMsg:
@@ -622,40 +653,90 @@ func (h *Handler) dispatchMessage(clientMsg *pb.ClientMessage) (*pb.ServerMessag
 	}
 }
 
-// infoStrings narrows an info_msgs map to its string-valued entries. The
-// protocol carries ints and string lists too, but every field the event log
-// names (submituser, command, ttyname, ...) is a plain string.
-func infoStrings(info map[string]any) map[string]string {
-	out := make(map[string]string, len(info))
-	for k, v := range info {
-		if sv, ok := v.(string); ok {
-			out[k] = sv
-		}
-	}
-	return out
-}
-
 // emitEvent writes one record to the process-wide event log. It is a no-op when
 // no sink is configured, so call sites need no guard.
 //
 // This is sudo's EVENT log -- the audit line naming who ran what -- and not the
 // daemon's operational slog output. Conformance: docs/logsrvd-reference/ CONF-058.
-func (h *Handler) emitEvent(t eventlog.EventType, info map[string]string, reason string) {
-	e := eventlog.FromInfoMap(t, info)
+func (h *Handler) emitEvent(t eventlog.EventType, info *eventInfo, reason string) {
+	e := info.event(t)
 	e.Reason = reason
 	e.TSID = h.logID
 	eventlog.Global.Log(e)
 }
 
+// emitSessionEvent records what a message inside a running session reports: a
+// sub-command's accept or reject, an alert, or the command's exit. C logs each
+// of them (logsrvd/logsrvd_local.c). It runs before the session stores the
+// message, so a failure to store does not lose the audit line too.
+func (h *Handler) emitSessionEvent(clientMsg *pb.ClientMessage) {
+	switch m := clientMsg.Type.(type) {
+	case *pb.ClientMessage_AcceptMsg:
+		h.emitSubCommandEvent(eventlog.Accept, m.AcceptMsg.GetInfoMsgs(), m.AcceptMsg.GetSubmitTime(), "")
+	case *pb.ClientMessage_RejectMsg:
+		h.emitSubCommandEvent(eventlog.Reject, m.RejectMsg.GetInfoMsgs(), m.RejectMsg.GetSubmitTime(), m.RejectMsg.GetReason())
+	case *pb.ClientMessage_AlertMsg:
+		h.emitEvent(eventlog.Alert, newEventInfo(m.AlertMsg.GetInfoMsgs()), m.AlertMsg.GetReason())
+	case *pb.ClientMessage_ExitMsg:
+		h.emitExitEvent(m.ExitMsg)
+	}
+}
+
+// emitSubCommandEvent is emitEvent for a command run within a session, which C
+// places in the session's I/O log by its time since the session began.
+func (h *Handler) emitSubCommandEvent(t eventlog.EventType, msgs []*pb.InfoMessage, submitted *pb.TimeSpec, reason string) {
+	e := newEventInfo(msgs).event(t)
+	e.Reason = reason
+	e.TSID = h.logID
+	if h.ioStart != nil && submitted != nil {
+		e.Offset = time.Unix(submitted.TvSec, int64(submitted.TvNsec)).
+			Sub(time.Unix(h.ioStart.TvSec, int64(h.ioStart.TvNsec)))
+	}
+	eventlog.Global.Log(e)
+}
+
+// resumedSession is a session that can say what the accept that opened it
+// carried.
+type resumedSession interface {
+	OpeningAccept() (*pb.AcceptMessage, error)
+}
+
+// incompleteEventReason marks an event written without the identity of the
+// command, so that it cannot pass for the record of an anonymous one.
+const incompleteEventReason = "incomplete record: the session's accept could not be read"
+
+// recallAccept restores, on the connection that resumes a session, what its
+// events are identified and placed by.
+func (h *Handler) recallAccept() {
+	var accept *pb.AcceptMessage
+	err := errors.New("session keeps no record of its accept")
+	if s, ok := h.session.(resumedSession); ok {
+		accept, err = s.OpeningAccept()
+	}
+	h.acceptInfo = newEventInfo(accept.GetInfoMsgs())
+	h.ioStart = accept.GetSubmitTime()
+	if err == nil && !h.acceptInfo.identifies() {
+		err = errors.New("the stored accept does not name the user, host and command")
+	}
+	if err != nil {
+		h.acceptInfo.incomplete = true
+		slog.Warn("Events of this resumed session will be incomplete", "log_id", h.logID, "error", err)
+	}
+}
+
 // emitExitEvent records a command's completion. The ExitMessage identifies
 // nothing by itself, so the command is recovered from the accept that opened
-// this connection; without one there is nothing meaningful to log.
+// the session.
 func (h *Handler) emitExitEvent(exitMsg *pb.ExitMessage) {
-	if h.acceptInfo == nil {
-		return
+	info := h.acceptInfo
+	if info == nil {
+		info = newEventInfo(nil)
 	}
-	e := eventlog.FromInfoMap(eventlog.Exit, h.acceptInfo)
+	e := info.event(eventlog.Exit)
 	e.TSID = h.logID
+	if info.incomplete {
+		e.Reason = incompleteEventReason
+	}
 	e.ExitValue = fmt.Sprintf("%d", exitMsg.GetExitValue())
 	e.Signal = exitMsg.GetSignal()
 	eventlog.Global.Log(e)
@@ -883,18 +964,26 @@ func (h *Handler) setOrUpdateInfoMessage(acceptMsg *pb.AcceptMessage, key, value
 }
 
 // handleReject logs a rejected command event. In local mode, it persists a
-// log.json event record to disk. In relay mode, it only logs via slog.
+// log.json event record to disk. In relay mode, it journals the message and
+// forwards it upstream.
 //
 // A record that cannot be stored is an error: it is counted, the client is told
 // "error logging reject event" and the connection ends, as with sudo_logsrvd.
 func (h *Handler) handleReject(rejectMsg *pb.RejectMessage) (*pb.ServerMessage, error) {
 	// Emitted before the mode check: a refused command is an audit event in
-	// every mode, and only local mode writes the metadata-only log.json below.
-	h.emitEvent(eventlog.Reject, infoStrings(protocol.InfoMsgsToMap(rejectMsg.GetInfoMsgs())), rejectMsg.GetReason())
+	// every mode, whether or not the record below can be stored.
+	h.emitEvent(eventlog.Reject, newEventInfo(rejectMsg.GetInfoMsgs()), rejectMsg.GetReason())
 
-	if h.config.Server.Mode != "local" {
-		slog.Info("Reject event in non-local mode, logging only", "reason", rejectMsg.GetReason())
-		return nil, nil
+	switch h.config.Server.Mode {
+	case "local":
+	case "relay":
+		resp, err := h.forwardRecord(&pb.ClientMessage{Type: &pb.ClientMessage_RejectMsg{RejectMsg: rejectMsg}})
+		if err != nil {
+			return nil, fmt.Errorf("%w: %w", errRejectNotStored, err)
+		}
+		return resp, nil
+	default:
+		return nil, fmt.Errorf("unknown server mode: %s", h.config.Server.Mode)
 	}
 
 	// Build the event record
@@ -916,7 +1005,7 @@ func (h *Handler) handleReject(rejectMsg *pb.RejectMessage) (*pb.ServerMessage, 
 		eventRecord[k] = v
 	}
 
-	data, err := json.MarshalIndent(eventRecord, "", "  ")
+	data, err := json.MarshalIndent(eventlog.EscapeInvalidUTF8Map(eventRecord), "", "  ")
 	if err != nil {
 		return nil, fmt.Errorf("%w: %w", errRejectNotStored, err)
 	}
@@ -929,8 +1018,20 @@ func (h *Handler) handleReject(rejectMsg *pb.RejectMessage) (*pb.ServerMessage, 
 		return nil, fmt.Errorf("%w: %w", errRejectNotStored, err)
 	}
 
-	slog.Info("Wrote reject event log", "path", logJSONPath, "reason", rejectMsg.GetReason())
+	slog.Info("Wrote reject event log", "path", logJSONPath, "reason", eventlog.EscapeInvalidUTF8(rejectMsg.GetReason()))
 	return nil, nil
+}
+
+// forwardRecord journals a reject, or an alert outside a session, for the
+// upstream. The record is durable when it returns without an error. The
+// response is nil unless require_upstream refuses the record, as it would an
+// accept.
+func (h *Handler) forwardRecord(msg *pb.ClientMessage) (*pb.ServerMessage, error) {
+	_, err := relay.ForwardRecord(h.ctx, h.newRecordID(), msg, &h.config.Relay)
+	if errors.Is(err, relay.ErrUpstreamUnreachable) {
+		return h.refuseUnauditable(), nil
+	}
+	return nil, err
 }
 
 // handleRestart resumes an existing session from a RestartMessage.
@@ -943,6 +1044,7 @@ func (h *Handler) handleRestart(restartMsg *pb.RestartMessage) (*pb.ServerMessag
 		}
 		h.session = session
 		h.logID = restartMsg.GetLogId()
+		h.recallAccept()
 		h.registerRestartSession(restartMsg, "local")
 		metrics.Global.IncrementSessions()
 		metrics.Global.IncrementLocalSessions()
@@ -961,6 +1063,7 @@ func (h *Handler) handleRestart(restartMsg *pb.RestartMessage) (*pb.ServerMessag
 		}
 		h.session = session
 		h.logID = restartMsg.GetLogId()
+		h.recallAccept()
 		h.registerRestartSession(restartMsg, "relay")
 		metrics.Global.IncrementSessions()
 		metrics.Global.IncrementRelaySessions()
@@ -974,78 +1077,6 @@ func (h *Handler) handleRestart(restartMsg *pb.RestartMessage) (*pb.ServerMessag
 	default:
 		return nil, fmt.Errorf("restart not supported in %s mode", h.config.Server.Mode)
 	}
-}
-
-// Upper bounds on the info values a client may send, from C's evlog_new
-// (logsrvd/iolog_writer.c, upstream 5e3b8b04a). The limits are inclusive: 255
-// bytes of user name is accepted, 256 is refused. They are documented in
-// sudo_logsrv.proto(5), so a conforming client already respects them; refusing
-// the rest keeps an oversized value out of the path expander, the event line
-// and log.json rather than letting it through to produce an ENAMETOOLONG or a
-// multi-kilobyte audit record.
-const (
-	evlogLoginNameMax = 255  // user and group names
-	evlogHostNameMax  = 1023 // host names
-	evlogPathMax      = 4095 // paths and other long strings
-)
-
-// evlogStringLimits maps an info key to its maximum length in bytes. Keys that
-// are absent are unbounded, which is what C does too -- it bounds only the
-// values that reach a log line or a path.
-var evlogStringLimits = map[string]int{
-	"command":     evlogPathMax,
-	"runchroot":   evlogPathMax,
-	"runcwd":      evlogPathMax,
-	"source":      evlogPathMax,
-	"submitcwd":   evlogPathMax,
-	"ttyname":     evlogPathMax,
-	"submithost":  evlogHostNameMax,
-	"runuser":     evlogLoginNameMax,
-	"rungroup":    evlogLoginNameMax,
-	"submituser":  evlogLoginNameMax,
-	"submitgroup": evlogLoginNameMax,
-}
-
-// evlogIDMax is the exclusive upper bound on runuid/rungid, matching C's
-// "numval < 0 || numval >= UINT_MAX". The bound is exclusive so (uid_t)-1,
-// the "no such ID" sentinel, is refused.
-const evlogIDMax = 4294967295
-
-// validateMessageEvlogInfo applies the evlog_new bounds to whichever client
-// messages carry an eventlog record. Returning nil for every other type is
-// deliberate: ExitMessage, IoBuffer and the rest never reach evlog_new.
-func validateMessageEvlogInfo(clientMsg *pb.ClientMessage) error {
-	switch event := clientMsg.Type.(type) {
-	case *pb.ClientMessage_AcceptMsg:
-		return validateEvlogInfo("AcceptMessage", event.AcceptMsg.GetInfoMsgs())
-	case *pb.ClientMessage_RejectMsg:
-		return validateEvlogInfo("RejectMessage", event.RejectMsg.GetInfoMsgs())
-	case *pb.ClientMessage_AlertMsg:
-		return validateEvlogInfo("AlertMessage", event.AlertMsg.GetInfoMsgs())
-	}
-	return nil
-}
-
-// validateEvlogInfo applies the evlog_new bounds to the info list of an
-// Accept, Reject or Alert message -- the same three message types C validates,
-// since all of them build an eventlog record.
-func validateEvlogInfo(msgType string, infoMsgs []*pb.InfoMessage) error {
-	for _, info := range infoMsgs {
-		key := info.GetKey()
-		if maxLen, bounded := evlogStringLimits[key]; bounded {
-			if n := len(info.GetStrval()); n > maxLen {
-				return fmt.Errorf("%s: %s is %d bytes, limit is %d", msgType, key, n, maxLen)
-			}
-		}
-		if key == "runuid" || key == "rungid" {
-			// Only the run-as IDs, matching C. submituid/submitgid are stored
-			// unchecked there, so they are left alone here too.
-			if v := info.GetNumval(); v < 0 || v >= evlogIDMax {
-				return fmt.Errorf("%s: %s is %d, must be 0 <= id < %d", msgType, key, v, evlogIDMax)
-			}
-		}
-	}
-	return nil
 }
 
 // refuseUnauditable is the answer to a command that require_upstream forbids.
@@ -1063,26 +1094,15 @@ func (h *Handler) handleAccept(acceptMsg *pb.AcceptMessage) (*pb.ServerMessage, 
 	// Apply the three-tier runcwd fallback logic before processing
 	h.applyRuncwdFallback(acceptMsg)
 
-	// Validate required fields, matching C sudo_logsrvd behavior.
-	infoMap := make(map[string]string)
-	for _, info := range acceptMsg.InfoMsgs {
-		if strval := info.GetStrval(); strval != "" {
-			infoMap[info.GetKey()] = strval
-		}
-	}
-	for _, field := range []string{"submituser", "submithost", "runuser", "command"} {
-		if infoMap[field] == "" {
-			return nil, fmt.Errorf("AcceptMessage missing required field: %s", field)
-		}
-	}
-
+	info := newEventInfo(acceptMsg.InfoMsgs)
 	sessionUUID := uuid.NewV4()
 	h.logID = sessionUUID.String() // Store UUID string for logging
 	// Retained so the ExitMessage, which carries no identifying fields of its
 	// own, can be logged against the command it belongs to.
-	h.acceptInfo = infoMap
+	h.acceptInfo = info
 
-	if !acceptMsg.ExpectIobufs {
+	h.eventOnly = !acceptMsg.ExpectIobufs
+	if h.eventOnly {
 		resp, evErr := h.handleEventOnlyAccept(sessionUUID, acceptMsg)
 		// A refused session was not stored, so it is not logged as accepted;
 		// processMessage records it as an alert instead. The refusal does not
@@ -1090,7 +1110,7 @@ func (h *Handler) handleAccept(acceptMsg *pb.AcceptMessage) (*pb.ServerMessage, 
 		// without waiting for an answer and by default ignores log errors
 		// (def_ignore_logfile_errors).
 		if evErr == nil && resp.GetError() == "" {
-			h.emitEvent(eventlog.Accept, infoMap, "")
+			h.emitEvent(eventlog.Accept, info, "")
 		}
 		return resp, evErr
 	}
@@ -1133,6 +1153,7 @@ func (h *Handler) handleAccept(acceptMsg *pb.AcceptMessage) (*pb.ServerMessage, 
 	default:
 		return nil, fmt.Errorf("unknown server mode: %s", h.config.Server.Mode)
 	}
+	h.ioStart = acceptMsg.GetSubmitTime()
 
 	// The first message to the session handler is the AcceptMessage itself
 	// to allow it to initialize and send back the initial log_id. The log_id
@@ -1143,7 +1164,7 @@ func (h *Handler) handleAccept(acceptMsg *pb.AcceptMessage) (*pb.ServerMessage, 
 	// to be stored. The event is emitted after the session exists so that TSID
 	// carries its log ID, which ties an audit line to its transcript.
 	if err == nil && resp.GetError() == "" {
-		h.emitEvent(eventlog.Accept, infoMap, "")
+		h.emitEvent(eventlog.Accept, info, "")
 	}
 	return resp, err
 }

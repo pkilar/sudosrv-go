@@ -163,10 +163,10 @@
   },
   {
    "id": "ARCH-024",
-   "status": "MATCH",
-   "severity": "none",
-   "go_source": "internal/connection/handler.go:231-236, internal/config/con…",
-   "notes": ""
+   "status": "INTENTIONAL",
+   "severity": "informational",
+   "go_source": "internal/connection/handler.go:231-236, internal/config/con…, internal/server/presession.go",
+   "notes": "Identical once a session is established: no read deadline unless idle_timeout asks for one. Deliberately different before that: a peer has server_timeout from accept to deliver its first Accept, Reject or Restart message, where C arms no read timeout at all, so that silent peers cannot hold max_connections slots. Guarded by TestEstablishedSessionsOutliveServerTimeout and TestPeersWithoutASessionAreDisconnected."
   },
   {
    "id": "ARCH-025",
@@ -240,10 +240,10 @@
   },
   {
    "id": "ARCH-035",
-   "status": "PARTIAL",
-   "severity": "low",
-   "go_source": "internal/storage/session.go:941-953, internal/connection/ha…",
-   "notes": "A non-stock client can place arbitrary UTF-8 in the audit record's signal field where sudo_logsrvd would have replied 'invalid ExitMessage' and closed. JSON-encoded, so no structural corrup…"
+   "status": "MATCH",
+   "severity": "none",
+   "go_source": "internal/protocol/validate.go (validateExit)",
+   "notes": "A negative exit_value or a signal longer than 10 characters or outside C's alphabet is refused."
   },
   {
    "id": "ARCH-036",
@@ -716,17 +716,17 @@
   },
   {
    "id": "CONF-058",
-   "status": "MATCH",
-   "severity": "none",
-   "go_source": "internal/eventlog/, internal/connection/handler.go (emitEvent, emitExitEvent), internal/server/server.go:114-121",
-   "notes": ""
+   "status": "DIVERGENT",
+   "severity": "informational",
+   "go_source": "internal/eventlog/, internal/connection/handler.go (emitEvent, emitSessionEvent, emitExitEvent), internal/server/server.go:114-121",
+   "notes": "Sub-command accepts and rejects and alerts inside a session are logged, with the session's TSID and, for I/O sessions, C's @offset. The exit of a resumed session is identified from the stored log.json or journal head, and marked \"incomplete record\" if that cannot be read. Unlike C, an in-session alert carries the TSID."
   },
   {
    "id": "CONF-059",
    "status": "INTENTIONAL",
    "severity": "low",
    "go_source": "internal/eventlog/eventlog.go (SudoLine, JSONLine)",
-   "notes": "log_format accepts sudo (the default, matching C's field order and octal control-character escaping) and json. Deliberately different for json: this emits one compact object per line, where C's json is currently an alias for json_pretty and rewrites the entire file as a single object on every event. That shape cannot be tailed, appended to by two writers, or shipped line-by-line, which is what an event stream is for. C's json_compact and json_pretty spellings are not accepted."
+   "notes": "log_format accepts sudo (the default, matching C's field order and octal control-character escaping, with COMMAND rendered as new_logline does: path, then argv[1:], quoted and blank-escaped) and json, which carries runargv, runenv and submitenv and, over syslog, is sent as one unsplit message like do_syslog_json. Deliberately different for json: this emits one compact object per line, where C's json is currently an alias for json_pretty and rewrites the entire file as a single object on every event. That shape cannot be tailed, appended to by two writers, or shipped line-by-line, which is what an event stream is for. C's json_compact and json_pretty spellings are not accepted. A byte that is not part of valid UTF-8 is written in octal (#ooo) in sudo format, where C copies it raw, and as the text \\xHH in json format."
   },
   {
    "id": "CONF-060",
@@ -740,7 +740,7 @@
    "status": "MATCH",
    "severity": "none",
    "go_source": "internal/eventlog/sink.go (splitSyslogLine); internal/config/config.go (SyslogConfig.MaxLen)",
-   "notes": ""
+   "notes": "Messages after a record's first carry C's \"(command continued)\" marker."
   },
   {
    "id": "CONF-062",
@@ -957,7 +957,7 @@
    "status": "DIVERGENT",
    "severity": "low",
    "go_source": "internal/storage/session.go:1293-1440",
-   "notes": "sudoreplay parses Go-written log.json. Go-only keys (server_log_id, submit_time) are unknown scalars it ignores. Alerts, sub-commands and restarts go to events.jsonl: arrays of objects stop it."
+   "notes": "sudoreplay parses Go-written log.json. Go-only keys (server_log_id, submit_time) are unknown scalars it ignores. Alerts, sub-commands and restarts go to events.jsonl: arrays of objects stop it. C writes a byte that is not valid UTF-8 into log.json raw (lib/util/json.c). Go writes it as the text \\xHH, because encoding/json would otherwise replace it with U+FFFD; the plain log file has it in octal. Path components keep the raw byte, as C does."
   },
   {
    "id": "IOLOG-024",
@@ -1283,10 +1283,10 @@
   },
   {
    "id": "PROTO-019",
-   "status": "PARTIAL",
-   "severity": "low",
-   "go_source": "internal/connection/handler.go:382-385,614-667",
-   "notes": "A content-free RejectMessage is persisted as a log.json audit record instead of being refused; audit noise only, and no shipped client sends one."
+   "status": "MATCH",
+   "severity": "none",
+   "go_source": "internal/protocol/validate.go (validateReject)",
+   "notes": "A RejectMessage without submit_time, a reason or the four required info values is refused before anything is stored or relayed."
   },
   {
    "id": "PROTO-020",
@@ -1346,17 +1346,17 @@
   },
   {
    "id": "PROTO-028",
-   "status": "PARTIAL",
-   "severity": "low",
-   "go_source": "internal/storage/session.go:1248-1264; internal/relay/sessi…",
-   "notes": "Same timing-file corruption vector as PROTO-027 via a winsize delay; a pre-Accept ChangeWindowSize is answered with an error but not disconnected."
+   "status": "DIVERGENT",
+   "severity": "informational",
+   "go_source": "internal/protocol/validate.go (validateWinsize)",
+   "notes": "Delay, sign and log_io are checked as in C. Rows or cols above 65535 are also refused; C accepts any non-negative value."
   },
   {
    "id": "PROTO-029",
    "status": "PARTIAL",
    "severity": "low",
-   "go_source": "internal/storage/session.go:119-125,1266-1287; internal/rel…",
-   "notes": "Wrong error string on the wire, and the same unvalidated-delay corruption as PROTO-027 through the suspend record."
+   "go_source": "internal/protocol/validate.go (validateSuspend)",
+   "notes": "Delay and signal are checked as in C; the wire error is \"Internal Server Error\" rather than \"invalid CommandSuspend\"."
   },
   {
    "id": "PROTO-030",
@@ -1432,15 +1432,15 @@
    "id": "PROTO-040",
    "status": "PARTIAL",
    "severity": "low",
-   "go_source": "internal/connection/handler.go:390-393; internal/storage/se…",
-   "notes": "An arbitrary client-supplied signal string lands JSON-encoded in log.json where C would refuse the message; a pre-Accept Exit gets a silent close instead of \"state machine error\"."
+   "go_source": "internal/connection/handler.go; internal/protocol/validate.go (validateExit)",
+   "notes": "A pre-Accept Exit gets a silent close instead of \"state machine error\"."
   },
   {
    "id": "PROTO-041",
-   "status": "PARTIAL",
-   "severity": "low",
-   "go_source": "internal/connection/handler.go:370-380; internal/storage/se…",
-   "notes": "A content-free AlertMessage is recorded as an audit entry instead of drawing \"invalid AlertMessage\" and a close. Audit noise only."
+   "status": "MATCH",
+   "severity": "none",
+   "go_source": "internal/protocol/validate.go (validateAlert)",
+   "notes": "An AlertMessage without alert_time or a reason is refused, as is one whose info messages lack the required values."
   },
   {
    "id": "PROTO-042",
@@ -1565,35 +1565,35 @@
    "id": "RELAY-005",
    "status": "MATCH",
    "severity": "none",
-   "go_source": "internal/relay/session.go:1029-1035",
+   "go_source": "internal/relay/session.go:1042-1048",
    "notes": ""
   },
   {
    "id": "RELAY-006",
    "status": "PARTIAL",
    "severity": "low",
-   "go_source": "internal/config/config.go:62; internal/relay/session.go:1005…",
+   "go_source": "internal/config/config.go:62; internal/relay/session.go:1018…",
    "notes": "A two-upstream deployment cannot be expressed. With one host configured the observable behavior is identical to C — a missing option, not a behavioral divergence."
   },
   {
    "id": "RELAY-007",
    "status": "MATCH",
    "severity": "none",
-   "go_source": "internal/relay/session.go:1005-1021",
+   "go_source": "internal/relay/session.go:1018-1034",
    "notes": ""
   },
   {
    "id": "RELAY-008",
    "status": "PARTIAL",
    "severity": "low",
-   "go_source": "internal/relay/session.go:1005-1021,1046-1060; internal/confi…",
+   "go_source": "internal/relay/session.go:1018-1034,1059-1073; internal/confi…",
    "notes": "An upstream slower than 5s fails the connect (or a flush operation) where C would have waited 30s. The cache file is retained and retried, so nothing is lost; C's at-least-once duplicate-on…"
   },
   {
    "id": "RELAY-009",
    "status": "PARTIAL",
    "severity": "informational",
-   "go_source": "internal/relay/session.go:314-331,1005-1044",
+   "go_source": "internal/relay/session.go:323-340,1018-1057",
    "notes": "None beyond RELAY-006; scoring it twice inflates the count."
   },
   {
@@ -1607,14 +1607,14 @@
    "id": "RELAY-011",
    "status": "PARTIAL",
    "severity": "informational",
-   "go_source": "internal/relay/session.go:1065-1078,1081-1099",
-   "notes": "None observable to a real sudo client or a real sudo_logsrvd upstream; only a byte-exact proxy test would see it. 'low' overstates a difference with no reachable outcome."
+   "go_source": "internal/relay/session.go:1078-1091,1094-1120",
+   "notes": "None observable to a real sudo client or a real sudo_logsrvd upstream; only a byte-exact proxy test would see it. 'low' overstates a difference with no reachable outcome. One field is filled in on the way out: an ExitMessage with no run_time, which the C source now allows and sudo_sendlog sends for pre-JSON logs, is forwarded with run_time {0,0} because released sudo_logsrvd (1.9.17p2) refuses it without one. The journal keeps the message as the client sent it."
   },
   {
    "id": "RELAY-012",
    "status": "MATCH",
    "severity": "none",
-   "go_source": "internal/relay/session.go:555-562,402-421,905-947",
+   "go_source": "internal/relay/session.go:564-571,411-430,914-956",
    "notes": ""
   },
   {
@@ -1628,21 +1628,21 @@
    "id": "RELAY-014",
    "status": "NA",
    "severity": "none",
-   "go_source": "internal/relay/session.go:564-593; README.md:145-157",
+   "go_source": "internal/relay/session.go:573-602; README.md:145-157",
    "notes": "none"
   },
   {
    "id": "RELAY-015",
    "status": "NA",
    "severity": "none",
-   "go_source": "internal/relay/session.go:949-1003",
+   "go_source": "internal/relay/session.go:958-1016",
    "notes": "none"
   },
   {
    "id": "RELAY-016",
    "status": "NA",
    "severity": "none",
-   "go_source": "internal/relay/session.go:976-1003",
+   "go_source": "internal/relay/session.go:985-1016",
    "notes": "No downstream forwarding of upstream commit points exists, and the flush has no connection state machine to violate, so 'commit_point received before RUNNING' has no meaning. readUpstreamAc…"
   },
   {
@@ -1656,28 +1656,28 @@
    "id": "RELAY-018",
    "status": "NA",
    "severity": "none",
-   "go_source": "internal/relay/session.go:929-942; internal/relay/session.g…",
+   "go_source": "internal/relay/session.go:938-951; internal/relay/session.g…",
    "notes": "none"
   },
   {
    "id": "RELAY-019",
    "status": "MATCH",
    "severity": "none",
-   "go_source": "internal/relay/session.go:932-940,976-1003",
+   "go_source": "internal/relay/session.go:941-949,985-1016",
    "notes": ""
   },
   {
    "id": "RELAY-020",
    "status": "MATCH",
    "severity": "none",
-   "go_source": "internal/relay/session.go:991-995,949-963",
+   "go_source": "internal/relay/session.go:1000-1008,958-972",
    "notes": ""
   },
   {
    "id": "RELAY-021",
    "status": "MATCH",
    "severity": "none",
-   "go_source": "internal/relay/session.go:994-995",
+   "go_source": "internal/relay/session.go:1007-1008",
    "notes": ""
   },
   {
@@ -1691,7 +1691,7 @@
    "id": "RELAY-023",
    "status": "DIVERGENT",
    "severity": "low",
-   "go_source": "internal/relay/session.go:1046-1060,923-927,976-989",
+   "go_source": "internal/relay/session.go:1059-1073,932-936,985-998",
    "notes": "Strictly better for liveness: a mute upstream fails the flush and is retried instead of stalling forever. The operator-visible cost is a retry — and therefore a full re-send/duplicate upstr…"
   },
   {
@@ -1705,35 +1705,35 @@
    "id": "RELAY-025",
    "status": "NA",
    "severity": "none",
-   "go_source": "internal/connection/handler.go:686-705; internal/relay/session.go:279-336; internal/relay/restart.go:14-56",
-   "notes": "Streaming relay mode is not implemented. Store-and-forward resumes locally and refuses a restart if the journal is owned, missing, complete or unparseable, or resume_point is missing, malformed or past its end."
+   "go_source": "internal/connection/handler.go:686-705; internal/relay/session.go:283-345; internal/relay/restart.go:16-114",
+   "notes": "Streaming relay mode is not implemented. Store-and-forward resumes locally and refuses a restart if the journal is owned, missing, event-only, complete or unparseable, a write or sync of the journal has failed, or resume_point is missing, malformed or past its end."
   },
   {
    "id": "RELAY-026",
    "status": "DIVERGENT",
    "severity": "low",
-   "go_source": "internal/relay/session.go:151-160; internal/config/config.g…",
+   "go_source": "internal/relay/session.go:152-161; internal/config/config.g…",
    "notes": "Operator-visible layout only — no client or upstream contract depends on it, and the tighter 0700 is a security improvement over C's 0711-masked default."
   },
   {
    "id": "RELAY-027",
    "status": "PARTIAL",
    "severity": "low",
-   "go_source": "internal/relay/ownership.go:65-83; internal/relay/journal.go:42-54; internal/relay/session.go:201-203",
+   "go_source": "internal/relay/ownership.go:65-83; internal/relay/journal.go:42-54; internal/relay/session.go:202-204",
    "notes": "A symlink planted in the cache directory would be followed on create/append/flush. Exploitation requires write access to a daemon-owned 0700 directory, so the practical exposure is small, b…"
   },
   {
    "id": "RELAY-028",
    "status": "MATCH",
    "severity": "none",
-   "go_source": "internal/relay/ownership.go:41-100; internal/relay/session.go:214,293",
-   "notes": "Each journal has one owner: an in-process registry plus a non-blocking flock. Creation and restart fail on a held journal; orphan recovery skips it."
+   "go_source": "internal/relay/ownership.go:41-100; internal/relay/session.go:215,297",
+   "notes": "Each journal has one owner: an in-process registry plus a non-blocking flock. Creation and restart fail on a held journal; orphan recovery skips it. A session waiting for the upstream keeps the registry entry only and takes the flock for each delivery attempt, proceeding only if the name still leads to the same file."
   },
   {
    "id": "RELAY-029",
    "status": "MATCH",
    "severity": "none",
-   "go_source": "internal/relay/session.go:1065-1078,1081-1099",
+   "go_source": "internal/relay/session.go:1078-1091,1094-1120",
    "notes": ""
   },
   {
@@ -1747,7 +1747,7 @@
    "id": "RELAY-031",
    "status": "INTENTIONAL",
    "severity": "informational",
-   "go_source": "internal/relay/journal.go:88-130; internal/relay/session.go:589-666",
+   "go_source": "internal/relay/journal.go:88-130; internal/relay/session.go:598-675",
    "notes": "Stricter than C: the relay fsyncs the journal and its directory before every commit_point, so a client is never told a record is stored while it is only buffered. Cost: a stalled cache disk stalls the client."
   },
   {
@@ -1761,63 +1761,63 @@
    "id": "RELAY-033",
    "status": "MATCH",
    "severity": "none",
-   "go_source": "internal/relay/session.go:158-160,530-536; internal/connect…",
+   "go_source": "internal/relay/session.go:159-161,539-545; internal/connect…",
    "notes": ""
   },
   {
    "id": "RELAY-034",
    "status": "MATCH",
    "severity": "none",
-   "go_source": "internal/relay/session.go:602-620; internal/connection/handler.go:435-447 (processMessage routes to the active session)",
+   "go_source": "internal/relay/session.go:611-629; internal/connection/handler.go:435-447 (processMessage routes to the active session)",
    "notes": ""
   },
   {
    "id": "RELAY-035",
    "status": "PARTIAL",
    "severity": "low",
-   "go_source": "internal/relay/session.go:589-666,60-61,523-542",
+   "go_source": "internal/relay/session.go:598-675,61-62,532-551",
    "notes": "Benign for the stock client, which only needs the final value to leave CLOSING (log_client.c handle_commit_point); an idle session simply gets its next commit late."
   },
   {
    "id": "RELAY-036",
    "status": "PARTIAL",
    "severity": "low",
-   "go_source": "internal/relay/session.go:279-336; internal/relay/ownership.go:41-83",
+   "go_source": "internal/relay/session.go:283-345; internal/relay/ownership.go:41-83",
    "notes": "A malformed log_id yields 'no cached session for log_id' instead of 'unable to parse log_id'. No behavioral difference beyond the message."
   },
   {
    "id": "RELAY-037",
    "status": "INTENTIONAL",
    "severity": "low",
-   "go_source": "internal/relay/restart.go:14-56; internal/relay/session.go:279-336",
+   "go_source": "internal/relay/restart.go:16-92; internal/relay/session.go:283-345",
    "notes": "Refuses a resume_point that is missing, malformed or past the elapsed time held, and an owned, missing, complete or unparseable journal. One inside the journal need not be a record boundary, so resent I/O can be duplicated."
   },
   {
    "id": "RELAY-038",
    "status": "INTENTIONAL",
    "severity": "low",
-   "go_source": "internal/relay/session.go:279-336; internal/relay/restart.go:28-56",
-   "notes": "C's garbage-trailing-record wart cannot occur; the trade is the duplicated overlap scored under RELAY-037."
+   "go_source": "internal/relay/session.go:283-345; internal/relay/restart.go:94-114",
+   "notes": "C's garbage-trailing-record wart cannot occur: a torn last record, or a tail of zero bytes (which would read as empty records), is truncated away before anything is appended. An empty or untyped record with other data behind it refuses the restart instead. What is truncated is first copied to <journal>.cut<n> and synced, since a damaged length prefix can look like a torn record with whole records behind it, and the restart is refused if the copy fails. The trade is the duplicated overlap scored under RELAY-037."
   },
   {
    "id": "RELAY-039",
    "status": "DIVERGENT",
    "severity": "low",
-   "go_source": "internal/relay/session.go:402-421,255-364",
+   "go_source": "internal/relay/session.go:411-430,256-373",
    "notes": "Operator-visible layout, plus a narrow race in which a restart against an already-exited, mid-flush session appends to an inode that retireCacheFile then removes, losing the appended record…"
   },
   {
    "id": "RELAY-040",
    "status": "MATCH",
    "severity": "none",
-   "go_source": "internal/relay/session.go:255-364,277-285",
+   "go_source": "internal/relay/session.go:256-373,281-289",
    "notes": ""
   },
   {
    "id": "RELAY-041",
    "status": "PARTIAL",
    "severity": "low",
-   "go_source": "internal/relay/session.go:892-947,1081-1099",
+   "go_source": "internal/relay/session.go:901-956,1094-1120",
    "notes": "A cache file poisoned with an out-of-state record (see RELAY-030) is forwarded to the upstream and rejected there rather than being caught locally, converting a local parse failure into a p…"
   },
   {
@@ -1825,13 +1825,13 @@
    "status": "INTENTIONAL",
    "severity": "low",
    "go_source": "internal/relay/session.go (flushFile retirement switch, deadLetter)",
-   "notes": "The unlink condition now matches: a journal is removed only after the upstream's final commit_point for an I/O session, or after a fully transmitted event-only session, which C treats as complete because it sends no acknowledgement for those at all. Deliberately different for a journal that can NEVER be acknowledged -- an I/O session with no ExitMessage, from a client that died or a crash-truncated cache file. C leaves those to be retried on every daemon start; here they are renamed to *.incomplete, so the bytes survive for an operator and nothing replays them forever. Guarded by TestIOSessionWithoutExitIsParkedNotRemoved."
+   "notes": "A journal is removed only after it parsed to its end and the upstream's final commit_point arrived (I/O), or the upstream took the whole of it and closed without an error (event-only, which C never acknowledges; over TLS the close must carry close_notify, and on Linux the upstream's TCP stack must have acknowledged everything sent and not ended its side before the last record was written). One that can never get there -- an I/O session with no ExitMessage, or any journal holding a damaged record (a length over the limit, content that does not parse, no message type, or an end inside it) -- has the records before the damage sent once and is renamed to *.incomplete, so the bytes survive for an operator and nothing replays them forever; C retries such a journal on every start. The journal of an unfinished session on which a write or fsync failed here is renamed to *.failed at once: it is neither resumed nor replayed, since what it holds may not be on disk. Guarded by TestIOSessionWithoutExitIsParkedNotRemoved, TestFlushParksTornJournalWithItsWholeRecords, TestEventOnlyJournalIsKeptWhenTheCloseIsNotClean and TestAwaitCloseWaitsForTheRecordsToBeAcknowledged. The wait for that close is relay.response_timeout plus 100ms for each record sent, extended while the upstream goes on acknowledging data, and a journal sent without being confirmed is logged at WARN with the number of times it has been sent."
   },
   {
    "id": "RELAY-043",
    "status": "DIVERGENT",
    "severity": "low",
-   "go_source": "internal/relay/session.go:310-363",
+   "go_source": "internal/relay/session.go:319-372",
    "notes": "Failures C strands until the next daemon start are retried here, which is more delivery — but see RELAY-044: those in-process retries carry no backoff, so 'strictly better' is only true for…"
   },
   {
@@ -1845,7 +1845,7 @@
    "id": "RELAY-045",
    "status": "DIVERGENT",
    "severity": "low",
-   "go_source": "internal/relay/session.go:715-771,255-364",
+   "go_source": "internal/relay/session.go:724-780,256-373",
    "notes": "Higher upstream concurrency after an outage than C would produce, capped at 5 for the recovery path; C's stall-until-some-other-event failure mode is absent."
   },
   {
@@ -1859,14 +1859,14 @@
    "id": "RELAY-047",
    "status": "DIVERGENT",
    "severity": "low",
-   "go_source": "internal/relay/session.go:637-700; internal/server/server.g…",
+   "go_source": "internal/relay/session.go:646-709; internal/server/server.g…",
    "notes": "A stray foo.log would be attempted and fail at parse. The substantive difference favours Go: sessions still open when the daemon died are recovered and their cached prefix delivered, wherea…"
   },
   {
    "id": "RELAY-048",
    "status": "MATCH",
    "severity": "none",
-   "go_source": "internal/relay/session.go:640-662; internal/server/server.g…",
+   "go_source": "internal/relay/session.go:649-671; internal/server/server.g…",
    "notes": ""
   },
   {
@@ -1874,14 +1874,14 @@
    "status": "INTENTIONAL",
    "severity": "informational",
    "go_source": "internal/relay/session.go (ErrUpstreamRejected, deadLetter, FlushOrphanedFile)",
-   "notes": "This requirement documents a C behavior rather than a contract: a journal the upstream answers with an error stays in outgoing/ and is retried on every subsequent start, forever, with no poison-message or dead-letter handling. Deliberately NOT reproduced. An error or abort ServerMessage is a definitive refusal -- the upstream parsed the session and said no -- and is now distinguished from a failure to be reached: the journal is renamed to *.rejected, which matches neither orphan-recovery glob, and the retry loop ends. Transient failures still retry forever, which is the store-and-forward behavior operators expect. Guarded by TestRejectedOrphanIsParkedNotRetried."
+   "notes": "This requirement documents a C behavior rather than a contract: a journal the upstream answers with an error stays in outgoing/ and is retried on every subsequent start, forever, with no poison-message or dead-letter handling. Deliberately NOT reproduced. An error or abort ServerMessage is a definitive refusal -- the upstream parsed the session and said no -- and is distinguished from a failure to be reached: the journal is renamed to *.rejected, which matches neither orphan-recovery glob, and the retry loop ends. That includes a refusal of an event-only session, read while waiting for the upstream to close. Transient failures still retry forever, which is the store-and-forward behavior operators expect. The one error that is not a refusal is 'server shutting down', which this project's server sends to an unfinished exchange at shutdown (C sends nothing); the journal is kept and retried. Guarded by TestRejectedOrphanIsParkedNotRetried and TestRefusedEventOnlyJournalIsParkedAsRejected."
   },
   {
    "id": "RELAY-050",
-   "status": "MATCH",
-   "severity": "none",
-   "go_source": "internal/connection/handler.go:370-384,614-618",
-   "notes": ""
+   "status": "INTENTIONAL",
+   "severity": "informational",
+   "go_source": "internal/connection/handler.go (forwardRecord), internal/relay/record.go",
+   "notes": "C's store_first relay journals a reject or pre-session alert and never delivers it. This relay syncs the journal and forwards the record, retiring and parking it like an event-only session. With require_upstream set and the upstream down it refuses the record instead."
   },
   {
    "id": "RELAY-051",
@@ -1908,7 +1908,7 @@
    "id": "RELAY-054",
    "status": "MATCH",
    "severity": "none",
-   "go_source": "internal/relay/session.go:849-891,892-963,310-363",
+   "go_source": "internal/relay/session.go:858-900,901-972,319-372",
    "notes": ""
   },
   {

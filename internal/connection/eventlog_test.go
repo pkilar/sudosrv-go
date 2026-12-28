@@ -111,6 +111,8 @@ func TestEventLogRecordsRejectedCommand(t *testing.T) {
 		Reason:     "user NOT in sudoers",
 		InfoMsgs: []*pb.InfoMessage{
 			{Key: "submituser", Value: &pb.InfoMessage_Strval{Strval: "eve"}},
+			{Key: "submithost", Value: &pb.InfoMessage_Strval{Strval: "web01"}},
+			{Key: "runuser", Value: &pb.InfoMessage_Strval{Strval: "root"}},
 			{Key: "command", Value: &pb.InfoMessage_Strval{Strval: "/bin/sh"}},
 		},
 	}); err != nil {

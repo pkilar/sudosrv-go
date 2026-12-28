@@ -6,6 +6,7 @@ import (
 	"errors"
 	"io"
 	"os"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -294,29 +295,43 @@ func TestExpiryNoticeTerminalDoesNotCorruptStdout(t *testing.T) {
 }
 
 func TestExpiryNoticeNonInteractivePipesRemainClean(t *testing.T) {
-	inR, inW, err := os.Pipe()
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer inR.Close()
-	_ = inW.Close()
-	outR, outW, err := os.Pipe()
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer outR.Close()
-	defer outW.Close()
-	data := make(chan string, 1)
-	go func() { b, _ := io.ReadAll(outR); data <- string(b) }()
-	spec := RunSpec{Config: testConfig(newMockServer(t).addr), ShellPath: "/bin/sh", EnvShell: "/bin/sh",
-		Invocation: Invocation{Args: []string{"-c", "printf payload; printf error >&2"}},
-		Std:        StdIO{In: inR, Out: outW, Err: outW}, ExpiryDeadline: time.Now().Add(30 * time.Second)}
-	outcome, err := RunNonInteractive(t.Context(), spec)
-	if err != nil || outcome.ExitCode != 0 {
-		t.Fatalf("outcome %+v, error %v", outcome, err)
-	}
-	_ = outW.Close()
-	if got := <-data; got != "payloaderror" {
-		t.Fatalf("pipe output = %q, want payloaderror", got)
+	// Recorded streams are relayed separately, so only the passed-through case
+	// promises the order of stdout relative to stderr.
+	for name, test := range map[string]struct {
+		record *bool
+		want   []string
+	}{
+		"passed through": {new(false), []string{"payloaderror"}},
+		"recorded":       {nil, []string{"payloaderror", "errorpayload"}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			inR, inW, err := os.Pipe()
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer inR.Close()
+			_ = inW.Close()
+			outR, outW, err := os.Pipe()
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer outR.Close()
+			defer outW.Close()
+			data := make(chan string, 1)
+			go func() { b, _ := io.ReadAll(outR); data <- string(b) }()
+			cfg := testConfig(newMockServer(t).addr)
+			cfg.LogStdin, cfg.LogStdout, cfg.LogStderr = test.record, test.record, test.record
+			spec := RunSpec{Config: cfg, ShellPath: "/bin/sh", EnvShell: "/bin/sh",
+				Invocation: Invocation{Args: []string{"-c", "printf payload; printf error >&2"}},
+				Std:        StdIO{In: inR, Out: outW, Err: outW}, ExpiryDeadline: time.Now().Add(30 * time.Second)}
+			outcome, err := RunNonInteractive(t.Context(), spec)
+			if err != nil || outcome.ExitCode != 0 {
+				t.Fatalf("outcome %+v, error %v", outcome, err)
+			}
+			_ = outW.Close()
+			if got := <-data; !slices.Contains(test.want, got) {
+				t.Fatalf("pipe output = %q, want one of %q", got, test.want)
+			}
+		})
 	}
 }

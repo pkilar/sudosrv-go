@@ -37,9 +37,25 @@ client helper and SSH Unix-socket forwarding setup.
 ## What it does and does not record
 
 **Records:** interactive SSH sessions, local console logins, `su -`, `sudo -i` —
-anything that execs the shell named in the account's passwd entry. Non-interactive
-sessions (`ssh host cmd`, scp, rsync, git-over-ssh) are recorded as a
-metadata-only record naming the command.
+anything that execs the shell named in the account's passwd entry. Sessions
+without a terminal (`ssh -T host`, `ssh host bash`, `ssh host cmd`, scp, rsync,
+git-over-ssh) have their stdin, stdout and stderr recorded. As a login shell that
+includes every transferred byte, and sftp where sshd runs an external
+`sftp-server` through the shell. Forced-command deployments record routed programs
+too, and can set `record: false` on a route to keep a transfer program's session as
+[metadata only](logsh-forcecommand.md#7-what-gets-recorded), which also lists what
+capture costs.
+
+**Routes written for an earlier release are now recorded.** No routed command's
+streams used to be recorded. Add `record: false` to a route for a bulk transfer
+program if you want it to stay that way, and never to one for a shell or
+`git-shell`.
+
+**A configuration from an earlier release may switch this off.** The example
+`logsh.yaml` used to set `log_stdin`, `log_stdout` and `log_stderr` to `false`, and
+an upgrade does not replace your file. Those lines keep their meaning, so a shell
+with no terminal stays unrecorded until you delete them. `logsh -validate` warns
+while they are there. Before deleting them, check the log store has room.
 
 **Does not record:**
 
@@ -81,6 +97,7 @@ Alongside the identity, tty and command fields sudo also sends, each session's
 | `submitenv` | Always present, always empty. logsh has no separate submit environment: it *is* the login shell, so the environment it is exec'd with is the session's. The key is sent so a consumer walking C's field set finds it, rather than having to guess whether an absent key means "empty" or "this recorder does not send it". |
 | `logsh_session` | logsh's own session UUID, which the command log stamps on every line. |
 | `logsh_nested`, `logsh_parent_session` | The enclosing recorder, if any. |
+| `logsh_unverified_sudo_user` | A `SUDO_USER` that could not be verified, or did not match the uid sudo was run by. Absent otherwise. See [Nested sessions](#nested-sessions-sudo--i-and-friends). |
 
 **`runenv` is deliberately not the whole environment.** sudo can be configured
 to log it, and doing so here would be a privacy regression rather than a
@@ -252,14 +269,39 @@ sshd pty
 Four pseudo-terminals for one session, the same keystrokes stored three times,
 and the raw-mode keystroke-timing regression stacked at every layer.
 
-`nested_sessions` controls it. Detection is by **process ancestry** (walking the
-`PPid` chain), not by environment: sudo's `env_reset` strips `LOGSH_SESSION`, and
-`SUDO_USER` — which sudo sets *after* the reset, so it does survive — is
-forgeable by anyone who controls their environment. The ancestry walk is not.
+`nested_sessions` controls it.
 
-**Inside another logsh it always skips**, whatever the setting says. There is no
-ambiguity: the outer logsh is certainly recording, because the bytes pass through
-its pty to reach here.
+**Inside another logsh it skips**, whatever the setting says, but only on proof
+that the outer logsh is recording this very session. Otherwise it records.
+
+**How an enclosing recorder is recognised.** Skipping and attribution are things
+a user would want to fake, so neither rests on an environment variable or a
+process name. `LOGSH_SESSION` is published for correlation and never read.
+
+- *Another logsh*: an ancestor process that runs the same binary, as the same
+  user, and answers on a local socket with the files it records. The kernel has
+  to confirm that the answer came from that process, and the files have to
+  include this process's standard input, output and error.
+- *sudo*: an ancestor whose executable is the installed sudo binary (by device
+  and inode, at `/usr/bin/sudo` and the other usual paths, including sudo-rs).
+
+Whatever cannot be verified counts as absent, so the session is recorded in
+full. That includes a `/proc` that cannot be read, and these ordinary cases,
+which therefore produce a second transcript:
+
+- logsh started with any of its three standard streams redirected or piped to
+  something the outer logsh does not record;
+- a logsh inside `tmux`, `screen`, `script` or anything else that allocates its
+  own terminal;
+- a logsh under `su` to a different account, or an outer logsh that keeps no
+  transcript (not in `record_users`, metadata only, `log_ttyout: false`, or a
+  stream of a session without a terminal switched off);
+- a shell that outlives an upgrade of the logsh binary.
+
+**What this does not guarantee.** logsh runs as the recorded user. That user can
+still interfere with a recorder of their own, for instance by running one under
+a debugger, or by stopping it. The checks above only mean that faking a recorder
+takes that, not setting a variable or renaming a file.
 
 **Under sudo it is a judgement call, and logsh cannot make it.** sudo records I/O
 only when the matched sudoers rule carries `log_output`, and nothing visible from
@@ -288,8 +330,17 @@ non-default value is set.
 
 **Who escalated.** Under sudo, logsh records `submituser` as the account that
 escalated (alice) and `runuser` as the account the session runs as (root),
-matching sudo's own convention. Before this, both said root, and the record could
-not answer the only question anybody asks of it.
+matching sudo's own convention.
+
+`SUDO_USER` and `SUDO_UID` are environment variables, so they are believed only
+when a sudo ancestor is verified *and* the kernel says it was run by
+`SUDO_UID`. A name that belongs to a different uid is replaced by the uid's own.
+(For an account that `/etc/passwd` does not list, such as an LDAP account, only
+the uid is verified.) Inspecting sudo takes root, so under `sudo -u` to an
+ordinary account nothing can be verified: `submituser` stays the account the
+session runs as, the claim is recorded as `logsh_unverified_sudo_user`, and
+`nested_sessions` does not apply. The same field holds any other claim that was
+not believed.
 
 ---
 
@@ -350,6 +401,118 @@ refusable session. The audit gap has happened and cannot be undone by refusing;
 logsh parks the journal, alerts at `crit`, and returns the user's real exit
 status.
 
+### Hangups and termination signals
+
+A dropped connection, `systemctl stop` or a `kill` does not end the recorder
+before the record does. On `SIGHUP`, `SIGTERM`, `SIGINT` or `SIGQUIT` logsh:
+
+1. stops taking input from the user;
+2. hangs up the session — with a terminal, `SIGHUP` and `SIGCONT` go to the
+   shell's process group and to the foreground job, as losing the terminal would;
+   without one, the signal is passed to the command and its input ends;
+3. keeps recording what is still written. A shell that has not exited after 5
+   seconds is killed (with its whole session where it has one of its own). If
+   something else still holds the terminal or the output streams a second later,
+   they are closed under it;
+4. sends the exit record, delivers or parks the journal, and exits with 128 plus
+   the signal number. The record carries the shell's own exit status or signal.
+
+Jobs that were detached from the terminal (`nohup`, `setsid`) keep running, as
+after any logout; certificate expiry still applies to them. A session hung up
+while logsh is still connecting to the log server starts no shell. Each hangup is
+noted in syslog as `session_hangup`, and each forced kill as
+`session_hangup_killed`.
+
+#### When the user's output fails
+
+Output is recorded before it is written to the user, and a write that fails does
+not stop the recording. It does end the session: logsh hangs it up as above,
+records an alert saying which stream failed, notes `session_output_lost` in
+syslog and exits 129. A shell nobody can see is not left running.
+
+One case is left to the command first. In a session without a terminal, a
+consumer that stops reading (`ssh host yes | head -1`) gives the command a
+broken pipe, as it would without logsh, after what it had already written is
+recorded. Only if it is still running 5 seconds later is the session hung up.
+
+Closing standard output (`>&-`) is not a failure: the Go runtime puts
+`/dev/null` in its place, and the record is complete.
+
+`SIGKILL` and `SIGSTOP` cannot be handled. The recorded user owns the recorder
+process and can send either; the journal is then left as `*.journal`.
+
+### Recording that fails during a session
+
+A session does not carry on unnoticed once part of it could not be recorded: a
+write to the journal fails (a full or broken spool), or the connection of a
+streamed session does.
+
+| `fail_closed` | What happens |
+|---|---|
+| `true` (default) | From the moment the failure is known nothing more passes in either direction: input is not handed to the shell, output is read and discarded, and the shell is killed (`SIGKILL`, with no grace period) together with its session or process group. The user is told why, one `crit` alert goes to local syslog, and the exit status is not 0 (129 when logsh ended the session). |
+| `false` | The session carries on, **unrecorded**. The user is told once and one `crit` alert goes to local syslog. |
+
+In both cases:
+
+- Nothing is appended behind the gap. After the failure only an alert record
+  saying the recording is incomplete and the record of how the session ended are
+  still written, **in that order**: the record of how it ended is never written
+  without the alert ahead of it, so a record with a hole cannot look complete.
+  The alert is kept small (it names the user, host and command) so that it fits
+  where little else does.
+- A journal keeps everything before the failure and is delivered as usual once
+  it holds the alert; a half-written record is removed first. If the alert still
+  cannot be written, or a session with I/O has no exit record, the journal is not
+  delivered: it is renamed to `*.journal.incomplete` and a second `crit` alert
+  says where it is. The same happens to a finished journal that cannot be synced
+  to disk.
+- A streamed session keeps the alert and tries it again before sending the exit
+  record. A broken stream cannot take either, so the server is left with a
+  session that never exited.
+- A `logsh` started inside the session records itself again instead of relying on
+  the recorder that failed.
+
+A command log line that cannot be written is reported the same way (once), but
+does not end the session.
+
+What this cannot see:
+
+- A streamed session notices a lost server only when it next has something to
+  record, and the buffer written as the connection broke may be lost without an
+  error. An idle session notices nothing. The journal does not have either
+  limit.
+- A server that stops reading without closing the connection produces no error;
+  the session stalls instead.
+- Under `fail_closed` a record is confirmed written (to the journal, or sent on
+  the stream) before the bytes it covers are passed on, so a failure is known
+  before they are acted on or shown. This adds some tens of microseconds to
+  each keystroke and burst of output. "Sent" on a stream means handed to the
+  network, not stored by the server.
+- What is not relayed cannot be withheld, only cut short by the kill: the
+  streams of a route that is not recorded, `log_stdin` or `log_stdout`
+  set to false, and with `log_ttyin: false` the keystrokes themselves, whose
+  only record is the echo that follows them.
+- The kill reaches the shell's session when it has a terminal, and its process
+  group when it has none. A job that left them (`setsid`) is not reached,
+  though nothing more passes to or from it through `logsh`. Where `logsh`
+  itself was run from a terminal without one on its standard input, the shell
+  stays in `logsh`'s process group and only the processes still descended from
+  it are killed.
+- A recorder that is killed between a failed write and the alert leaves a
+  journal with no exit record. Delivery refuses such a journal of a session with
+  I/O as `.corrupt`; an event-only one is delivered and shows no exit.
+
+#### File size limits
+
+The limit on file size (`ulimit -f`) is one the user can set before `logsh`
+starts, through `su` or from a shell of their own. While it records, `logsh`
+raises its own soft limit to the hard one; the shell is still started with the
+limits `logsh` was given. A hard limit that leaves no room for a session's
+record is a failure to record from the start: a limit under 4096 bytes makes the
+spool unusable and the server is tried instead, and a session refused for it is
+subject to `fail_closed` like any other. A hard limit large enough to start with
+can still be reached during a long session, which is then handled as above.
+
 ### Parked journals
 
 A journal is never deleted on failure — it is frequently the only copy of a
@@ -360,6 +523,7 @@ tell them apart:
 |---|---|
 | `.undelivered` | Definitely not delivered; the retry budget ran out. Safe for a sweeper to replay. |
 | `.indeterminate` | Transmitted, but no acknowledgement came back. **Do not blindly replay.** The server may already hold it, and the protocol carries no idempotency key, so a second attempt can store the same transcript under a different log id. Reconcile against the server first. |
+| `.incomplete` | Recording failed and the journal could not be completed: a gap that nothing marks, no exit record, or a failed sync. **Never delivered automatically**; read it with `wiredump` and decide. |
 | `.corrupt` | Failed to parse — truncated, bad framing, or no opening AcceptMessage. Never replayable; kept because whatever survived is still evidence. |
 | `.rejected` | The server parsed it and refused. It stored nothing, so there is no duplication risk and no point retrying. |
 

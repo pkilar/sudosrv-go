@@ -20,6 +20,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"time"
+	"unicode/utf8"
 )
 
 // EventType selects the syslog priority and appears in JSON output.
@@ -46,14 +47,24 @@ type Event struct {
 	RunUser    string
 	RunGroup   string
 	Command    string
-	TSID       string // the server's log ID for the session, C's iolog_file
-	Reason     string // reject/alert text
-	ExitValue  string
-	Signal     string
+	// RunArgv is the command's argument vector, argv[0] included. Nil means
+	// the client sent none.
+	RunArgv []string
+	// RunEnv and SubmitEnv appear in JSON output only, as in C. An empty,
+	// non-nil list is written as such; nil is omitted.
+	RunEnv    []string
+	SubmitEnv []string
+	TSID      string // the server's log ID for the session, C's iolog_file
+	// Offset is a sub-command's time since its session's I/O log began, C's
+	// iolog_offset. Zero or negative means none.
+	Offset    time.Duration
+	Reason    string // reject/alert text
+	ExitValue string
+	Signal    string
 }
 
-// FromInfoMap builds an Event from an AcceptMessage's info_msgs, which arrive
-// as the flat key/value map the protocol layer produces.
+// FromInfoMap builds an Event from the string-valued entries of a message's
+// info_msgs. The caller sets the list-valued fields.
 func FromInfoMap(t EventType, info map[string]string) *Event {
 	return &Event{
 		Type:       t,
@@ -77,7 +88,9 @@ func shortTTY(tty string) string {
 
 // escapeControl renders control characters as C does, in octal #0nn form
 // (LBUF_ESC_CNTRL). Without this a command name containing a newline could
-// forge additional log lines, which is the whole reason C escapes here.
+// forge additional log lines, which is the whole reason C escapes here. A byte
+// that is not part of valid UTF-8 is written the same way, so that the record is
+// text and still says which byte it was.
 // EscapeControl is exported because logsh writes its own command-log records to
 // syslog and must escape them identically. Duplicating this would risk the two
 // drifting, and the consequence of getting it wrong is not cosmetic: an
@@ -87,12 +100,69 @@ func EscapeControl(s string) string { return escapeControl(s) }
 
 func escapeControl(s string) string {
 	var b strings.Builder
-	for _, r := range s {
-		if r < 0x20 || r == 0x7f {
+	for i := 0; i < len(s); {
+		r, size := utf8.DecodeRuneInString(s[i:])
+		switch {
+		case r == utf8.RuneError && size == 1:
+			// A byte that is not part of valid UTF-8, shown the same way.
+			fmt.Fprintf(&b, "#%03o", s[i])
+		case r < 0x20 || r == 0x7f:
 			fmt.Fprintf(&b, "#%03o", r)
-			continue
+		default:
+			b.WriteString(s[i : i+size])
 		}
-		b.WriteRune(r)
+		i += size
+	}
+	return b.String()
+}
+
+// offsetSuffix renders Offset after the TSID as new_logline does: "@seconds",
+// with two decimals when the fraction exceeds a hundredth of a second.
+func (e *Event) offsetSuffix() string {
+	if e.TSID == "" || e.Offset <= 0 {
+		return ""
+	}
+	seconds, nanos := e.Offset/time.Second, e.Offset%time.Second
+	switch {
+	case nanos > 10*time.Millisecond:
+		return fmt.Sprintf("@%d.%02d", seconds, nanos/(10*time.Millisecond))
+	case seconds != 0:
+		return fmt.Sprintf("@%d", seconds)
+	}
+	return ""
+}
+
+// quoteEscaper is C's LBUF_ESC_QUOTE.
+var quoteEscaper = strings.NewReplacer(`\`, `\\`, `'`, `\'`)
+
+// escapeBlank is escapeControl plus C's LBUF_ESC_BLANK: a tab is already a
+// control character, which leaves the space.
+func escapeBlank(s string) string {
+	return strings.ReplaceAll(escapeControl(s), " ", "#040")
+}
+
+// commandField renders the COMMAND value as new_logline does: the command path
+// followed by argv[1:]. argv[0] is the invoked name, which the path stands for.
+// Spaces in the path and in unquoted arguments are escaped, and an argument
+// containing a space is single-quoted with its own quotes escaped, so the
+// word boundaries survive and no argument can pass for another field.
+func (e *Event) commandField() string {
+	if e.Command == "" {
+		return ""
+	}
+	if e.RunArgv == nil {
+		return escapeControl(e.Command)
+	}
+	var b strings.Builder
+	b.WriteString(escapeBlank(e.Command))
+	for i := 1; i < len(e.RunArgv); i++ {
+		arg := escapeControl(quoteEscaper.Replace(e.RunArgv[i]))
+		b.WriteByte(' ')
+		if strings.Contains(arg, " ") {
+			b.WriteString("'" + arg + "'")
+		} else {
+			b.WriteString(arg)
+		}
 	}
 	return b.String()
 }
@@ -118,12 +188,16 @@ func (e *Event) SudoLine() string {
 	add("PWD", e.RunCwd)
 	add("USER", e.RunUser)
 	add("GROUP", e.RunGroup)
-	add("TSID", e.TSID)
+	add("TSID", e.TSID+e.offsetSuffix())
 	if e.ExitValue != "" {
 		add("EXIT", e.ExitValue)
 	}
 	add("SIGNAL", e.Signal)
-	add("COMMAND", e.Command)
+	// Last, and escaped by its own rules: whatever an argument contains stays
+	// to the right of COMMAND=.
+	if command := e.commandField(); command != "" {
+		parts = append(parts, "COMMAND="+command)
+	}
 	return strings.Join(parts, " ; ")
 }
 
@@ -159,8 +233,23 @@ func (e *Event) JSONLine() string {
 			rec[k] = v
 		}
 	}
-	// Only map[string]any of strings, so marshalling cannot fail.
-	b, _ := json.Marshal(rec)
+	for k, v := range map[string][]string{
+		"runargv":   e.RunArgv,
+		"runenv":    e.RunEnv,
+		"submitenv": e.SubmitEnv,
+	} {
+		if v != nil {
+			rec[k] = v
+		}
+	}
+	if e.Offset > 0 {
+		rec["iolog_offset"] = map[string]int64{
+			"seconds":     int64(e.Offset / time.Second),
+			"nanoseconds": int64(e.Offset % time.Second),
+		}
+	}
+	// Only strings, string slices and integers, so marshalling cannot fail.
+	b, _ := json.Marshal(EscapeInvalidUTF8Map(rec))
 	return string(b)
 }
 
@@ -216,7 +305,9 @@ func (l *Logger) Log(e *Event) {
 	// Escaping before the sink also makes splitSyslogLine budget against the
 	// ESCAPED length, which is what C does (its maxlen subtracts
 	// strlen(submituser) after escaping).
-	active.sink.write(pri, escapeControl(e.SubmitUser), line, e.Time)
+	// Only a sudo-format line may be broken up: the pieces of a JSON object
+	// are not JSON, and C sends it in one message (do_syslog_json).
+	active.sink.write(pri, escapeControl(e.SubmitUser), line, e.Time, active.format != FormatJSON)
 }
 
 // Close releases the current sink. Safe to call when none is installed.

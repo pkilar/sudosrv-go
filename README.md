@@ -8,7 +8,7 @@ The server captures complete transcripts of user sessions run via sudo, includin
 
 ## Features
 
-- **Protocol Compatibility**: Implements the `sudo_logsrv.proto` protocol buffer specification used by sudo for remote logging.
+- **Protocol Compatibility**: Implements the `sudo_logsrv.proto` protocol buffer specification used by sudo for remote logging. Strings are accepted as arbitrary bytes, as sudo sends them (a command argument or working directory need not be UTF-8): file names on disk and relayed messages keep the bytes, and text records name each invalid byte (see [Strings That Are Not UTF-8](#strings-that-are-not-utf-8)).
 - **Dual-Mode Operation**:
   - **Local Storage Mode**: Saves I/O logs to the local filesystem in a format **100% compatible with `sudoreplay`**.
   - **Relay Mode**: Forwards logs to an upstream `sudo_logsrvd` or compatible server with **store-and-forward caching** and exponential backoff reconnection to handle network interruptions without data loss.
@@ -24,7 +24,7 @@ The server captures complete transcripts of user sessions run via sudo, includin
 ### Prerequisites
 
 - Go 1.27+
-- Protocol Buffer Compiler (`protoc`) and `protoc-gen-go`
+- Protocol Buffer Compiler (`protoc`) 27.0 or newer, which the schema's edition 2023 syntax requires (`make build` regenerates the Go code; with an older `protoc`, build the committed code with `go build ./cmd/sudosrv`). `protoc-gen-go` is pinned in `go.mod` and needs no separate install.
 - `make`
 
 ### Building
@@ -86,6 +86,10 @@ In local mode each rejected command is stored as a `log.json` in a new directory
 is written, so a failed write leaves no partial record. If it fails, the client is sent `error logging reject event`, the connection is
 closed and `message_errors` is incremented.
 
+In relay mode a rejected command, and an alert sent outside a session (such as for repeated wrong
+passwords), are journalled to `relay_cache_directory`, synced to disk and forwarded upstream. See
+[relay mode](#a-note-on-relay-mode-store-and-forward-only).
+
 ## Configuration
 
 Example `config.yaml`:
@@ -100,7 +104,7 @@ server:
   # tls_check_peer: false         # require + verify client certificates (mutual TLS)
   # tls_cacert_file: "ca.pem"     # CA bundle for them; empty = system trust store
   # idle_timeout: 30m             # off by default; see note below
-  # server_timeout: 30s           # write + TLS handshake deadline (default 30s)
+  # server_timeout: 30s           # write deadline, and time to the first Accept (default 30s)
   server_operational_log_level: "info"
 
 # Settings for when server.mode is "local"
@@ -119,6 +123,14 @@ local_storage:
 
 # sudo's event log: one audit line per command. Defaults to syslog/authpriv,
 # as sudo_logsrvd does. Set log_type: "none" to turn it off.
+# Sub-command accepts, rejects and alerts inside a session are logged too.
+# After a restart the exit is logged with the user, host and command, taken from
+# the stored session. If they cannot be read, the line says "incomplete record".
+# Lines carry the command with its arguments. The json format also carries the
+# run and submit environments, which may hold secrets: restrict who reads it.
+# Over syslog, long sudo-format lines are split and each further message is
+# marked "(command continued)"; a json record is sent as one message, so raise
+# your syslog daemon's maximum message size to keep large ones whole.
 #eventlog:
 #  log_type: "syslog"            # none | syslog | logfile
 #  log_format: "sudo"            # sudo | json
@@ -240,6 +252,26 @@ still presenting `host.crt` — if it were all-or-nothing, that config would sil
 presenting any certificate and every flush would fail at the upstream handshake while the
 local cache grew.
 
+### Reloading the configuration (SIGHUP)
+
+Every SIGHUP reads the configuration file again and, when a TLS listener is configured,
+the TLS certificate, key and CA bundle as well, whether or not their paths changed. So
+rotating the CA bundle is: replace the file, then reload. A CA removed from the bundle
+is refused from the next handshake on, including by clients trying to resume an earlier
+TLS session. Connections that are already open are not dropped, even if their
+certificate is no longer trusted; restart the daemon to close them.
+
+A reload is all or nothing. If anything in it fails (the file does not load or validate,
+a TLS file cannot be read or parsed, the event log cannot be opened, a new listen
+address cannot be bound, the log level is unknown), the reload is rejected, the error is
+logged and the whole previous configuration stays in force: listeners, TLS settings,
+event log and log level. A logfile named by a rejected configuration may already have
+been created, empty. Replace a CA bundle atomically (write a new file, then rename it
+into place): a bundle cut short after its first certificate still parses.
+
+(A certificate and key renewed in place are also picked up without a signal, at the next
+handshake. The CA bundle is read at startup and on SIGHUP only.)
+
 ### A note on `idle_timeout`
 
 **It is off by default, and you should usually leave it off.**
@@ -259,12 +291,30 @@ Any value `<= 0` (including omitting the key) disables the deadline. Set a
 positive duration only if you accept the above and specifically need idle
 connections reclaimed sooner than TCP keepalive does.
 
+#### Connections that never start a session
+
+Before a session starts there is nothing to protect, so there is a bound: a client has
+`server_timeout` (default 30s), counted from the connection being accepted, to deliver
+its first `AcceptMessage`, `RejectMessage` or `RestartMessage`. That includes the TLS
+handshake and the hello. A client that has not is disconnected and its
+`max_connections` slot freed, and the daemon logs `No Accept, Reject or Restart message
+within server_timeout`. From that message on the connection has no read deadline, as
+above. `server_timeout: 0` removes the bound. `sudo_logsrvd` has no such limit.
+
 ### A note on relay mode: store-and-forward only
 
 Relay mode is **always store-and-forward**, and deliberately so. Every session is
 journalled to `relay_cache_directory` as it happens and forwarded upstream only
-after the client's `ExitMessage`. There is no streaming mode and no knob to
+after the client's `ExitMessage`. A rejected command, or an alert outside a
+session, is a whole record by itself: it is journalled, synced and forwarded at
+once, then retried, deleted or kept by the same rules as an event-only session
+(below). If it cannot be journalled, the client is sent `error logging reject
+event` or `error logging alert event`. There is no streaming mode and no knob to
 select one.
+
+Records go upstream as the client sent them, with one addition: an `ExitMessage`
+with no `run_time` is sent with a zero one, which means the same and which
+released `sudo_logsrvd` requires. The journal keeps the client's message.
 
 `sudo_logsrvd` offers both: its default relay streams each message upstream as it
 arrives, and `store_first = true` switches it to journal-then-forward. This
@@ -296,7 +346,10 @@ The journal is what the server's acknowledgements rest on:
   session: nothing further is accepted for it, and nothing is acknowledged that
   is not on disk. Messages sent after the `ExitMessage` are refused.
 - A journal has one owner at a time. A lock on the file keeps out a second
-  daemon sharing the cache directory.
+  daemon sharing the cache directory. A finished session waiting for the
+  upstream keeps neither the file open nor the lock, so a long outage does not
+  use up file descriptors; it locks the journal again for each delivery attempt
+  and gives up if another process has meanwhile moved or removed it.
 
 A `RestartMessage` resumes a session from its journal, and is refused when the
 journal
@@ -304,9 +357,70 @@ journal
 - still has an owner: the old connection, which the server keeps until it
   notices it is gone, a flush in progress, or another daemon;
 - does not exist (it was delivered or parked, or the `log_id` is unknown);
+- has had a failed write or fsync;
+- is event-only, so there was never I/O to resume;
 - already holds the `ExitMessage`, or cannot be parsed;
 - is asked to resume at a `resume_point` that is missing, malformed, or beyond
   the elapsed time it holds.
+
+A crash or a full disk can leave the last record of a journal torn, or a run of
+zero bytes where blocks were never written. A restart cuts that off before
+appending; the client resends from its `resume_point`. Damage with other data
+behind it is left alone: the restart is refused, and delivery sends what
+precedes it and keeps the file.
+
+A torn last record cannot always be told from a damaged length prefix with whole
+records behind it, so a restart first copies what it is about to cut to
+`<journal>.cut<n>` (`<uuid>.log.cut1`, `.cut2`, ...) and syncs it, and refuses the
+restart if that fails. A `WARN` names the copy and how many bytes it holds. The
+relay never sends or removes these files: look for them, along with the parked
+journals below, check them for records that did not reach the upstream, and
+delete them yourself.
+
+A journal is deleted only once it has been read to its end and delivered. One
+that cannot get that far is renamed and kept, and nothing retries or removes it:
+
+- `*.log.incomplete`: an I/O session with no `ExitMessage`, or a journal with a
+  damaged record: a length over the limit, content that does not parse, no
+  message type, or an end inside it. The journal is read through before any of it
+  is sent; the records before the damage are then sent upstream and the file is
+  set aside, and a `WARN` gives the offset of the damage. Only a failure to read
+  the file is retried.
+- `*.log.rejected`: the upstream answered with an error or abort.
+- `*.log.failed`: a write or fsync of the journal of an unfinished session
+  failed on the relay (a full or failing disk). Acknowledged records may not be
+  on disk, so the session cannot be resumed and nothing of it is sent upstream.
+  If even the rename fails, an `ERROR` says so: restarts are refused until the
+  daemon is restarted, and repair the disk before restarting it.
+
+The upstream acknowledges nothing for an event-only session (one with I/O
+logging off), a reject or an alert. After sending one the relay ends its side of
+the connection and waits for the upstream to close it. The upstream gets
+`response_timeout`, plus 100ms for each record sent, since it stores them one at
+a time, and on Linux `response_timeout` again for as long as it goes on
+acknowledging data. Each time a journal is sent and not confirmed, a `WARN`
+says how many times that has happened since the daemon started: a number that
+keeps growing means the upstream is being sent the same records over and over.
+The journal is deleted only if the close is clean and the upstream's TCP stack
+had acknowledged everything sent to it (read from `TCP_INFO`, so on Linux; on
+other systems the relay can only wait a second for a reset). A reset, a timeout,
+an upstream that had ended its side before the last record was sent, one that
+says it is shutting down or, over TLS, a close without `close_notify` keeps the
+journal for another attempt, so the upstream can receive such a session twice. A
+TLS terminator in front of the upstream that drops connections without
+`close_notify` makes every such journal stay and be resent.
+
+One limit remains, because the protocol has no acknowledgement for these
+sessions: an upstream that receives a record and then fails or dies before
+storing it, yet closes the connection normally, cannot be detected.
+
+A server of this project that shuts down (a relay is another one's upstream)
+tells every client whose exchange is unfinished `server shutting down` before it
+closes the connection, and a relay treats that as a reason to try again.
+`sudo_logsrvd` sends nothing then, and sudo treats the message as it does a lost
+connection. A relay built before this message existed takes it for a refusal and
+parks the journal as `*.log.rejected`, so upgrade relays no later than the
+servers they forward to.
 
 A panic while a journal is being forwarded does not stop the server. It is
 logged at `ERROR` with its stack, that journal stays in the cache directory, and
@@ -324,6 +438,12 @@ connection is closed; the event log gets an alert for it, not an accept. Use it
 where policy requires an auditable path to exist before privileged execution, and
 accept the consequence: while the upstream is down, sudo is down.
 
+While the upstream is down, a reject or an alert outside a session is answered
+with the same error, but it is journalled first and delivered when the upstream
+returns: it reports something that has already happened. A client that sends it
+again afterwards gives the upstream a second copy. If it cannot be journalled,
+the client is told that it was not logged instead.
+
 This mirrors the choice `sudo_logsrvd` makes with `store_first` — its default
 relay streams upstream and refuses the command when the relay list is exhausted;
 its `store_first` mode behaves like this server's default.
@@ -337,6 +457,38 @@ reason starting `session refused by log server: `. Watch for it: the command
 may still have run. sudo sends the accept of a command without I/O logging and
 does not wait for the answer, and by default it ignores log errors. The record
 follows `alert_priority`, so `none` there drops it.
+
+A sub-command inside a session is logged as accepted before it is stored. If
+storing it then fails, the alert follows that line: the command is in the event
+log but not in the session.
+
+### Messages the server refuses
+
+Both modes apply the same checks before anything is stored, journalled or
+acknowledged, so a relay accepts nothing that the server it delivers to would
+refuse for its content. A refused message gets an error, the connection is
+closed, and no part of the message is kept. These match `sudo_logsrvd`:
+
+- an accept or reject needs `submit_time` and non-empty `submituser`,
+  `submithost`, `runuser` and `command`; a reject also needs a reason;
+- an alert needs `alert_time` and a reason, and, if it carries any info values,
+  the same four;
+- user, group and host names and paths have length limits, and `runuid` and
+  `rungid` must be valid IDs;
+- an exit needs a non-negative `exit_value`, and a signal of at most 10
+  characters from `A-Z`, `0-9`, `+` and `-`;
+- I/O, window size and suspend messages need a delay (I/O buffers also data),
+  and are refused in a session that records no I/O;
+- a delay, `run_time` or `resume_point` needs seconds of 0 or more and
+  nanoseconds below one second, and a window size rows and columns from 0 to
+  65535 (`sudo_logsrvd` has no upper bound). A session's elapsed time stops at
+  the largest value it can hold instead of wrapping;
+- an empty message is refused.
+
+One check is this server's own: the accept that starts a session is refused if a
+user, group, host or command name in it is `..`, which cannot be part of a log
+path. A relay cannot know the upstream's `iolog_dir` template or the state of
+its disk, so those can still make it refuse a journal (`*.log.rejected`).
 
 ### A note on relay TLS verification
 
@@ -397,6 +549,25 @@ Anything that read the `alerts`, `sub_commands` or `restarts` keys of
 `log.json` has to read `events.jsonl` instead. Sessions recorded by earlier
 releases keep those keys as they are, including after a restart, and
 `sudoreplay` still cannot read them.
+
+### Strings That Are Not UTF-8
+
+User names, commands, arguments, paths, environment entries and reasons are
+bytes, and need not be UTF-8. A byte that is not part of valid UTF-8 is never
+replaced or dropped:
+
+| Where | How the byte `0xff` appears |
+|---|---|
+| `log.json` (reject records too), `events.jsonl`, the `json` event log, the management API, client strings in the daemon's own log | the four characters `\xff` (`"\\xff"` in the raw JSON) |
+| the `sudo` format event log, the plain-text `log` file | octal, `#377` |
+| `iolog_dir` / `iolog_file` path components | the byte itself, as `sudo_logsrvd` writes it |
+
+Valid text is stored unchanged, backslashes included, so in the JSON forms a
+client that sends the characters `\xff` cannot be told from one that sends the
+byte; the `I/O` streams and the relay journal always keep the bytes as sent.
+Should two field names differ only in this way, the second gets a `#2` suffix
+rather than overwriting the first. A NUL byte, which no file name can hold,
+becomes `_` in a path component, as `/` does.
 
 ### One Writer per Session, and Restarts
 

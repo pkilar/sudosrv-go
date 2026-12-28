@@ -16,12 +16,12 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
-	"maps"
 	"net"
 	"net/http"
 	"os"
 	"strings"
 	"sudosrv/internal/config"
+	"sudosrv/internal/eventlog"
 	"sudosrv/internal/sessions"
 	"time"
 )
@@ -282,6 +282,8 @@ func summarize(info sessions.SessionInfo) sessionSummary {
 	// The string-typed assertion shorthand returns "" on miss, which is what
 	// the omitempty tags on these fields expect anyway, so no explicit ok-check
 	// is needed.
+	// Every string that came from a client is escaped on its way into a
+	// response; the registry keeps the bytes as they were sent.
 	out := sessionSummary{
 		SessionID:   info.SessionID,
 		ServerLogID: info.ServerLogID,
@@ -290,11 +292,15 @@ func summarize(info sessions.SessionInfo) sessionSummary {
 		SubmitTime:  info.SubmitTime,
 		RemoteAddr:  info.RemoteAddr,
 	}
-	out.SubmitUser, _ = info.Info["submituser"].(string)
-	out.SubmitHost, _ = info.Info["submithost"].(string)
-	out.RunUser, _ = info.Info["runuser"].(string)
-	out.Command, _ = info.Info["command"].(string)
-	out.TTYName, _ = info.Info["ttyname"].(string)
+	text := func(key string) string {
+		s, _ := info.Info[key].(string)
+		return eventlog.EscapeInvalidUTF8(s)
+	}
+	out.SubmitUser = text("submituser")
+	out.SubmitHost = text("submithost")
+	out.RunUser = text("runuser")
+	out.Command = text("command")
+	out.TTYName = text("ttyname")
 
 	if info.Provider != nil {
 		stats := info.Provider.LiveStats()
@@ -305,11 +311,12 @@ func summarize(info sessions.SessionInfo) sessionSummary {
 }
 
 func detail(info sessions.SessionInfo) sessionDetail {
-	// Defensive copy of the Info map: SessionInfo is stored by value in the
-	// registry but Info is a reference type, so a handler mutating the
-	// returned map would race with concurrent registry reads. maps.Clone
-	// keeps the API immutable from the caller's perspective.
-	infoCopy := maps.Clone(info.Info)
+	// Info is a reference to the registry's own map. EscapeInvalidUTF8Map
+	// returns a copy, so nothing done to a response can reach the registry.
+	var infoCopy map[string]any
+	if info.Info != nil {
+		infoCopy = eventlog.EscapeInvalidUTF8Map(info.Info)
+	}
 	out := sessionDetail{
 		SessionID:    info.SessionID,
 		ServerLogID:  info.ServerLogID,
@@ -326,7 +333,7 @@ func detail(info sessions.SessionInfo) sessionDetail {
 			MessagesReceived: s.MessagesReceived,
 			BytesReceived:    s.BytesReceived,
 			LastActivity:     s.LastActivity,
-			SessionDir:       s.SessionDir,
+			SessionDir:       eventlog.EscapeInvalidUTF8(s.SessionDir),
 			CacheFile:        s.CacheFile,
 			Phase:            s.Phase,
 		}

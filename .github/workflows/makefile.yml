@@ -36,22 +36,22 @@ jobs:
     # against (v1.36.12). It was previously installing protobuf-compiler as a
     # transitive dependency, which is why that is now requested directly.
     # protoc is pinned to the version the committed .pb.go was generated with
-    # (its header records `protoc v7.35.1`, i.e. protobuf release 35.1). The apt
+    # (its header records `protoc v7.37.1`, i.e. protobuf release 37.1). The apt
     # package is 3.21.12, so `make proto` used to regenerate that file with a
     # different compiler than it was committed with -- a silent source of diff
     # noise and, in principle, of generated-code drift. Keep this in step with
     # the stamp in pkg/sudosrv_proto/sudo_logsrv.pb.go.
     - name: Install protoc
       env:
-        PROTOC_VERSION: "35.1"
-        # SHA-256 of protoc-35.1-linux-x86_64.zip. This is not optional: the apt
+        PROTOC_VERSION: "37.1"
+        # SHA-256 of protoc-37.1-linux-x86_64.zip. This is not optional: the apt
         # package this replaced was signature-verified by apt, so fetching a
         # release asset over plain HTTPS and executing it would be a step DOWN in
         # supply-chain terms. Verifying the digest pins the artefact so a
         # replaced or tampered asset fails the build instead of running as part
         # of it. Regenerate with:
         #   curl -fsSL <url> | sha256sum
-        PROTOC_SHA256: "6930ebf62bd4ea607b98fff052596c6ee564b9835b4ce172c75a3f53ae9d91b7"
+        PROTOC_SHA256: "46f17ec11a31c78aee697c1e588924b8a3c85d72ffbd10690f6b617a331e4bd8"
       run: |
         set -euo pipefail
         curl -fsSL -o /tmp/protoc.zip \

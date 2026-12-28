@@ -199,7 +199,7 @@ principals, certificate restrictions and fresh proof of key possession before
 adopting the new expiration. Failed renewal leaves the current deadline intact;
 an expired session cannot be revived. Reminders are rescheduled after renewal.
 Nested logsh sessions (for example a login shell started in each tmux window)
-follow the outer session: they verify each renewed certificate against the
+follow the outer session, whether or not they keep a transcript of their own: they verify each renewed certificate against the
 original, adopt only later deadlines, and `cssh --extend` works from them too.
 A new nested session started after an extension is accepted even though its
 inherited certificate has expired. If the renewal socket cannot be created, the
@@ -256,6 +256,7 @@ force_command:
   routes:
     internal-sftp:
       exec: [/usr/libexec/openssh/sftp-server, -l, INFO]   # path is per-distro
+      record: false   # do not record the files themselves; see section 7
 ```
 
 The binary lives in `/usr/libexec/openssh` on RHEL and Fedora,
@@ -275,9 +276,9 @@ no regular expressions, no prefix matching, no case folding.
 
 | Client asked for | What runs |
 |---|---|
-| nothing | the account's own shell, as a login shell, with a full transcript |
+| nothing | the account's own shell, as a login shell; recorded in full, with or without a terminal |
 | `internal-sftp …` | the `sftp-server` binary named in the route |
-| anything else | `<shell> -c "<the client's command>"`, metadata-only record |
+| anything else | `<shell> -c "<the client's command>"`; recorded in full, with or without a terminal |
 
 Only `internal-sftp` genuinely needs a route, because it is implemented
 in-process inside `sshd` and has no binary to exec. A host whose `sshd_config`
@@ -345,19 +346,66 @@ FAIL  force_command.routes: /etc/ssh/sshd_config says 'Subsystem sftp internal-s
 
 | Session | Record |
 |---|---|
-| interactive | full `ttyout` transcript with timing, replayable with `sudoreplay` |
-| `ssh root@host cmd`, `scp`, `rsync` | attributable metadata: who, what command, when, exit status |
-| sftp | metadata, plus the sftp server's own per-operation syslog at `-l INFO` |
+| with a terminal | full `ttyout` transcript with timing, replayable with `sudoreplay` |
+| no terminal: `ssh -T host`, `ssh host bash`, `ssh host cmd`, `sh -s`, `scp`, `rsync`, and any command matched by a route | `stdin`, `stdout` and `stderr` byte for byte, with who, what command, when and exit status |
+| no terminal, command matched by a route with `record: false` | attributable metadata only: who, what command, when, exit status |
+| sftp through a route with `record: false` | metadata, plus the sftp server's own per-operation syslog at `-l INFO` |
 
-Which of the first two rows applies is decided by **whether a terminal is
-attached, never by whether a command was supplied**. `ssh -t root@host cmd`
-supplies a command *and* allocates a pty, so it gets the full transcript rather
-than a metadata record. That is deliberate: keying off the command would hand
-anyone who passed `-t` a fully interactive session that nothing recorded.
+Whether there is a transcript or three separate streams is decided by **whether a
+terminal is attached, never by whether a command was supplied**. `ssh -t
+root@host cmd` supplies a command *and* allocates a pty, so it gets the terminal
+transcript. That is deliberate: keying off the command would hand anyone who
+passed `-t` a fully interactive session that nothing recorded.
 
-Non-interactive sessions pass their streams through untouched — no pipe, no
-copying goroutine — so a large transfer is byte-exact and full speed, and does
-not produce a transcript the size of the payload.
+A shell started without a terminal is still a shell. It runs whatever arrives on
+stdin, so its streams are recorded unless the configuration says otherwise.
+`log_stdin`, `log_stdout` and `log_stderr` control this:
+
+| Setting | Shell, any unrouted command, and a routed one | Command matched by a route with `record: false` |
+|---|---|---|
+| unset (the default) | recorded | not recorded |
+| `false` | not recorded | not recorded |
+| `true` | recorded | not recorded |
+
+A route's program is recorded like anything else unless the route says
+`record: false`, which is for a program that moves bulk data and cannot be made
+to run anything else, such as `sftp-server`. **Do not set it for `git-shell`.**
+`git-shell` runs whatever the user has put in `~/git-shell-commands`, so
+`ssh host git-shell` can start any program, including a shell.
+
+`logsh -validate` warns about a stream set to `false`. It also warns about a route
+with `record: false` whose program is a shell or `git-shell`, or could be replaced
+by a user other than root because of who can write it or a directory above it.
+
+**Upgrading with your own routes.** Earlier releases did not record the streams of
+any routed command. They do now. To keep a transfer program unrecorded, add
+`record: false` to its route. This includes an `internal-sftp` route copied from an
+earlier example: without the setting, the files it transfers are recorded.
+
+Recorded streams reach the program and the client unchanged, end-of-file is
+passed on, a slow reader or log server holds the producer back, and exit status
+and signals are preserved. What does differ, and is worth knowing:
+
+- **Volume.** The log store grows by the size of the data moved, file transfers
+  included. With `server.journal_directory` set, so does the spool.
+- **Secrets.** Whatever is piped to a command is recorded as sent. The server's
+  password filter masks terminal input only.
+- **Pipes.** The program sees pipes where it would have seen `sshd`'s sockets.
+- **Order.** When stdout and stderr go to the same place (`2>&1`), the relative
+  order of the two is not guaranteed.
+- **Read-ahead.** Input is read before the program asks for it. In a loop such as
+  `while read h; do su - user -c ...; done < hosts`, redirect the command's
+  stdin from `/dev/null`.
+- **A reader that goes away.** The program gets a broken pipe, as it would
+  without logsh. If it carries on regardless for 5 seconds the session is hung
+  up (see the deployment guide).
+- **Background processes.** The session lasts until everything holding its output
+  has closed it, as it does for an `ssh` client. Input is no longer forwarded
+  once the command itself has exited.
+
+A route with `record: false` hands its program the client's own descriptors -- no
+pipe, no copying goroutine -- so an sftp transfer is full speed and does not
+produce a record the size of the payload.
 
 **`log_ttyin: false` does not mean keystrokes go unrecorded.** Terminal echo puts
 nearly everything typed into the `ttyout` stream regardless. What the setting
