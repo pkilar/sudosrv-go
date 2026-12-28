@@ -103,6 +103,13 @@ func TestExitWithoutRunTimeIsForwardedWithAZeroOne(t *testing.T) {
 // startReleasedC runs the installed sudo_logsrvd on a loopback port.
 func startReleasedC(t *testing.T) string {
 	t.Helper()
+	return startReleasedCWith(t, "", "")
+}
+
+// startReleasedCWith is startReleasedC with listen appended to the listen
+// address, "(tls)" for a TLS listener, and server added to the [server] section.
+func startReleasedCWith(t *testing.T, listen, server string) string {
+	t.Helper()
 	const binary = "/usr/bin/sudo_logsrvd"
 	if _, err := os.Stat(binary); err != nil {
 		t.Skipf("%s is not installed: %v", binary, err)
@@ -124,7 +131,7 @@ func startReleasedC(t *testing.T) string {
 		t.Fatalf("LookupGroupId: %v", err)
 	}
 	dir := t.TempDir()
-	conf := fmt.Sprintf("[server]\nlisten_address = %s\npid_file = %s/pid\nserver_log = stderr\n"+
+	conf := fmt.Sprintf("[server]\nlisten_address = %s"+listen+"\n"+server+"pid_file = %s/pid\nserver_log = stderr\n"+
 		"[iolog]\niolog_dir = %s/io\niolog_user = %s\niolog_group = %s\n"+
 		"[eventlog]\nlog_type = logfile\nlog_format = json\n[logfile]\npath = %s/events\n",
 		addr, dir, dir, me.Username, group.Name, dir)

@@ -575,6 +575,13 @@ of it, under different log IDs, some of them partial; the relay logs a `WARN`
 with the number of times the journal has been sent. (`sudo_logsrvd` as a relay
 never forwards a journal without an `ExitMessage`.)
 
+**Deleting a finished journal.** The final commit point of an I/O session covers
+its elapsed time, which its `ExitMessage` adds nothing to: a commit point sent
+before the upstream stored the exit looks the same. So after it the relay also
+waits for the upstream to close the connection, by the rules below. An error
+there parks the journal as `*.log.rejected`; anything else but a clean close
+keeps it for another attempt.
+
 The upstream acknowledges nothing for an event-only session (one with I/O
 logging off), a reject or an alert. After sending one the relay ends its side of
 the connection and waits for the upstream to close it. The upstream gets
@@ -748,8 +755,8 @@ included, cross the network unencrypted, and whoever answers can acknowledge
 them.
 
 **The relay trusts its upstream.** A journal is deleted on the upstream's word:
-its commit point says a session is stored, and nothing in the protocol lets the
-relay check that. An upstream that lies, is compromised, or is not the server
+its commit points, or a clean close, say a session is stored, and nothing in the
+protocol lets the relay check that. An upstream that lies, is compromised, or is not the server
 you meant to name can therefore make the relay delete the only copy of a
 session. `sudo_logsrvd` as a relay trusts its upstream in the same way. Verified
 TLS is what establishes which server is being trusted.

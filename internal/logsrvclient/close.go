@@ -146,10 +146,26 @@ func dialTLS(ctx context.Context, dialer *net.Dialer, addr string, config *tls.C
 	return conn, raw, nil
 }
 
-// AwaitClose ends an exchange the server never acknowledges, which is how an
-// event-only session goes: it ends its side of the stream and reads until the
-// server closes the connection. proc must come from Connect and have
-// been sent everything.
+// connectionOf finds the connection Connect opened under proc, looking through
+// decorators that have an Unwrap method.
+func connectionOf(proc protocol.Processor) (*upstreamConn, bool) {
+	for {
+		switch p := proc.(type) {
+		case *upstreamConn:
+			return p, true
+		case interface{ Unwrap() protocol.Processor }:
+			proc = p.Unwrap()
+		default:
+			return nil, false
+		}
+	}
+}
+
+// AwaitClose ends an exchange: it ends its side of the stream and reads until
+// the server closes the connection. It is all the answer there is for an
+// event-only session, which the server never acknowledges, and for an
+// ExitMessage, which a commit point does not show to be stored. proc must come
+// from Connect and have been sent everything.
 //
 // A nil error means the server closed without refusing, after its TCP stack had
 // acknowledged everything sent to it, the end of the stream included. Writing
@@ -174,7 +190,7 @@ func dialTLS(ctx context.Context, dialer *net.Dialer, addr string, config *tls.C
 // received everything and then failed to store it cannot be told from one that
 // stored it.
 func AwaitClose(ctx context.Context, proc protocol.Processor, cfg Config) error {
-	up, ok := proc.(*upstreamConn)
+	up, ok := connectionOf(proc)
 	if !ok {
 		return fmt.Errorf("cannot half-close a %T: it was not opened by Connect", proc)
 	}

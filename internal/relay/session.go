@@ -1016,15 +1016,19 @@ func deadLetter(filePath, suffix, reason string) {
 // the upstream's final commit point (logsrvd/logsrvd.c:296-305).
 //
 // What counts as acknowledgement depends on the session type, and the protocol
-// is asymmetric here:
+// is asymmetric here. Every retired journal has seen the upstream close the
+// connection (AwaitClose); what comes before that differs:
 //
 //   - I/O session (first Accept has expect_iobufs=true): the upstream returns a
 //     log_id for the accept (logsrvd/logsrvd_local.c:209-223, gated on
 //     new_session && log_io) and a final commit_point once the ExitMessage is
 //     stored (logsrvd/logsrvd.c handle_exit → state EXITED → commit_ev). The
-//     commit point is the durability signal, and we wait for it. A journal with
-//     no ExitMessage has no final one: the upstream confirms what there is of
-//     it (unfinished.go) before the journal is set aside.
+//     commit point is the durability signal, and we wait for it. It carries the
+//     session's elapsed time, which an interim one sent before the exit was
+//     stored can carry too, so the close that follows is waited for as well.
+//     A journal with no ExitMessage has no final commit point: the upstream
+//     confirms what there is of it (unfinished.go) before the journal is set
+//     aside.
 //   - Event-only session (expect_iobufs=false): the upstream acknowledges
 //     nothing — handle_exit goes straight to FINISHED with the comment "No
 //     commit point to send to client, we are finished." There is no reply to
@@ -1158,6 +1162,13 @@ func flushRecords(ctx context.Context, proc protocol.Processor, journal io.ReadS
 		// upstream emitted during the replay until the session is acknowledged.
 		if err := readUpstreamCommit(ctx, proc, cfg, elapsed); err != nil {
 			return fmt.Errorf("upstream did not acknowledge the session; keeping cache file: %w", err)
+		}
+		// The ExitMessage adds no time, so a commit point that covers the
+		// session can have been sent before the upstream stored the exit, and
+		// cannot show that it did. The upstream closes once it has stored the
+		// exit and sends an error if it could not.
+		if err := logsrvclient.AwaitClose(ctx, proc, clientConfig(cfg)); err != nil {
+			return fmt.Errorf("upstream did not take the end of the session; keeping cache file: %w", err)
 		}
 
 	case expectAck:

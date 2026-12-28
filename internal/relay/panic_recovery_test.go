@@ -33,6 +33,8 @@ func (p panicProcessor) WriteClientMessageContext(ctx context.Context, msg *pb.C
 	return p.Processor.WriteClientMessageContext(ctx, msg)
 }
 
+func (p panicProcessor) Unwrap() protocol.Processor { return p.Processor }
+
 func (p panicProcessor) Close() error {
 	p.closed.Add(1)
 	if p.Processor == nil {

@@ -34,6 +34,8 @@ type countedProcessor struct {
 	closed func()
 }
 
+func (p countedProcessor) Unwrap() protocol.Processor { return p.Processor }
+
 func (p countedProcessor) Close() error {
 	defer p.closed()
 	return p.Processor.Close()
