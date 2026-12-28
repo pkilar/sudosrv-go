@@ -9,19 +9,19 @@
 | Subsystem | Reqs | MATCH | INTENTIONAL | PARTIAL | DIVERGENT | ABSENT | NA |
 |---|--:|--:|--:|--:|--:|--:|--:|
 | [Daemon Architecture & Connection Lifecycle](01-architecture.md) | 45 | 14 | 3 | 15 | 5 | 6 | 2 |
-| [Wire Protocol & Message State Machine](02-protocol.md) | 54 | 30 | 5 | 11 | 6 | 0 | 2 |
+| [Wire Protocol & Message State Machine](02-protocol.md) | 54 | 31 | 5 | 11 | 5 | 0 | 2 |
 | [Configuration Surface & Defaults](03-configuration.md) | 69 | 16 | 17 | 10 | 8 | 13 | 5 |
 | [Local I/O Log Storage Format](04-local-storage.md) | 51 | 26 | 5 | 11 | 7 | 2 | 0 |
 | [Relay Mode & Store-and-Forward](05-relay.md) | 54 | 24 | 10 | 8 | 6 | 1 | 5 |
 | [TLS, Authentication & Security Posture](06-tls-and-security.md) | 41 | 13 | 2 | 14 | 3 | 8 | 1 |
 | [Producer-Side Recording & Timing](07-producer.md) | 8 | 7 | 0 | 0 | 1 | 0 | 0 |
-| **Total** | **322** | **130** | **42** | **69** | **36** | **30** | **15** |
+| **Total** | **322** | **131** | **42** | **69** | **35** | **30** | **15** |
 
-Severity of the 177 requirements that are not `MATCH`/`NA`:
+Severity of the 176 requirements that are not `MATCH`/`NA`:
 
 | breaking | high | medium | low | informational |
 |--:|--:|--:|--:|--:|
-| 0 | 0 | 0 | 137 | 40 |
+| 0 | 0 | 0 | 137 | 39 |
 
 ## Priority findings
 
@@ -108,7 +108,7 @@ Spec: [`02-protocol.md`](02-protocol.md)
 | `PROTO-017` | Local-mode `log_id` is base64(16-byte UUID ‖ iolog path rel… | MATCH | none | `internal/storage/session.go:315-340,350-351` | — |
 | `PROTO-018` | Store-and-forward mode emits a `log_id` of base64(UUID) wit… | MATCH | none | `internal/relay/session.go:156-158` | — |
 | `PROTO-019` | RejectMessage requires `submit_time`, a non-empty `reason`,… | MATCH | none | `internal/protocol/validate.go (validateReject)` | — |
-| `PROTO-020` | An event-only Accept (`expect_iobufs = false`) never produc… | DIVERGENT | informational | `internal/relay/session.go:581-586; internal/connection/hand…` | none observable — the extra message is written into a socket the client has stopped reading and is discarded when the client closes. |
+| `PROTO-020` | An event-only Accept (`expect_iobufs = false`) never produc… | MATCH | none | `internal/relay/session.go (HandleClientMessage); internal/s…` | — |
 | `PROTO-021` | RestartMessage is valid only in `INITIAL` and requires a no… | PARTIAL | low | `internal/storage/session.go (resumeDuration), internal/rela…` | Local mode refuses a missing or malformed resume_point as C does. Relay mode still treats resume_point as advisory and does not validate it. |
 | `PROTO-022` | A failed restart sends an `error` and closes; a successful… | DIVERGENT | low | `internal/connection/handler.go:673-676,691-694; internal/co…` | Diagnosability only, and only for sudo_sendlog -R since production sudo never sends RestartMessage: every handleRestart failure path returns an error and the caller sends one generic 'Inter… |
 | `PROTO-023` | Restart `log_id` decoding: 16-byte UUID prefix, path with n… | PARTIAL | low | `internal/storage/session.go:1366-1380,1508-1567,446,1035` | A C sudo_logsrvd pointed at a Go-written iolog tree refuses to restart those sessions ("unable to restart log"); sudoreplay never reads the uuid file so replay is unaffected. |

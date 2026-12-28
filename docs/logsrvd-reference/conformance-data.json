@@ -1290,10 +1290,10 @@
   },
   {
    "id": "PROTO-020",
-   "status": "DIVERGENT",
-   "severity": "informational",
-   "go_source": "internal/relay/session.go:581-586; internal/connection/hand…",
-   "notes": "none observable — the extra message is written into a socket the client has stopped reading and is discarded when the client closes."
+   "status": "MATCH",
+   "severity": "none",
+   "go_source": "internal/relay/session.go (HandleClientMessage); internal/storage/session.go (EventSession.store)",
+   "notes": ""
   },
   {
    "id": "PROTO-021",

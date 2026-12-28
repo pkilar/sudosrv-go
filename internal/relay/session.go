@@ -663,10 +663,14 @@ func (s *Session) HandleClientMessage(msg *pb.ClientMessage) (*pb.ServerMessage,
 
 	// Unconditional FINAL commit on Exit (matches C handle_exit). Exit carries no
 	// delay; without this the stock client stalls in CLOSING until
-	// log_server_timeout (default 30s).
+	// log_server_timeout (default 30s). With no I/O log there is none: C is
+	// finished, and the client reads no more (PROTO-020).
 	if isExitMessage(msg) {
 		if err := s.seal(); err != nil {
 			return nil, err
+		}
+		if s.eventOnly {
+			return nil, nil
 		}
 		return commitPointMsg(s.cumulativeDelay), nil
 	}

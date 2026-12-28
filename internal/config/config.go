@@ -239,8 +239,9 @@ type RelayConfig struct {
 	// upstream that C would have accepted is refused on every dial here. Go uses
 	// the system root store, so a private CA is handled by installing it there or
 	// by setting SSL_CERT_FILE — there is no relay CA-bundle key. Setting this to
-	// true reproduces C's posture and is warned about loudly at startup
-	// (cmd/sudosrv/main.go). Conformance: docs/logsrvd-reference/ TLS-027.
+	// true reproduces C's posture and is warned about loudly at startup and on
+	// reload (internal/relay/settings.go). Conformance:
+	// docs/logsrvd-reference/ TLS-027.
 	TLSSkipVerify bool   `yaml:"tls_skip_verify"`
 	TLSMinVersion string `yaml:"tls_min_version"` // "1.2" or "1.3" (default "1.3") for the upstream dial
 	// Relay TLS material. Each of these falls back to the [server] value when
@@ -303,9 +304,10 @@ type APIConfig struct {
 	// Default false.
 	AllowPlaintextNonLoopback bool `yaml:"allow_plaintext_non_loopback"`
 	// ExposeSensitiveFields adds to session responses what they leave out by
-	// default: the server's paths (session_dir, cache_file) and the
-	// environment variables in info. Every token holder sees them, for every
-	// host. The log_id is not among them.
+	// default: the UUID the session is stored under (storage_uuid), the
+	// server's paths (session_dir, cache_file) and the environment variables
+	// in info. Every token holder sees them, for every host. The log_id is not
+	// among them.
 	ExposeSensitiveFields bool `yaml:"expose_sensitive_fields"`
 }
 
