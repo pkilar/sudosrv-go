@@ -57,11 +57,14 @@ func runUnderShell(t *testing.T, line string) tracedRun {
 
 // cFailingExec has fail_exec(), an execve of sudo that the kernel refuses for
 // the size of its environment, and run(word), a command in a child. alarm ends
-// a program that waits for something that never comes.
+// a program that waits for something that never comes. Where the command does
+// not run, run says why on stderr, which the tests read with the output.
 const cFailingExec = `
 #define _GNU_SOURCE
+#include <errno.h>
 #include <pthread.h>
 #include <sched.h>
+#include <stdarg.h>
 #include <stdatomic.h>
 #include <stdio.h>
 #include <string.h>
@@ -80,13 +83,41 @@ static void fail_exec(void) {
 	execve(argv[0], argv, envp);
 }
 
+/* say writes a line to stderr with one write(2) and through no stream: a child
+ * of a process with threads must not wait for a lock that one of them held. */
+static void say(const char *fmt, ...) {
+	char line[160];
+	va_list ap;
+	int n;
+	va_start(ap, fmt);
+	n = vsnprintf(line, sizeof line, fmt, ap);
+	va_end(ap);
+	if (n >= (int)sizeof line)
+		n = sizeof line - 1;
+	if (n > 0 && write(2, line, n) < 0) {
+	}
+}
+
+/* What run says does not hold the word, which would read as the command having
+ * run. */
 static void run(const char *word) {
+	int status = 0;
 	pid_t p = fork();
+	if (p < 0) {
+		say("run: fork failed, errno %d\n", errno);
+		return;
+	}
 	if (p == 0) {
 		execl("/bin/echo", "echo", word, (char *)0);
+		say("run: exec of /bin/echo failed, errno %d\n", errno);
 		_exit(127);
 	}
-	waitpid(p, 0, 0);
+	if (waitpid(p, &status, 0) != p)
+		say("run: waitpid failed, errno %d\n", errno);
+	else if (WIFSIGNALED(status))
+		say("run: echo was killed by signal %d\n", WTERMSIG(status));
+	else if (!WIFEXITED(status) || WEXITSTATUS(status) != 0)
+		say("run: echo ended with wait status %#x\n", status);
 }
 `
 
@@ -586,17 +617,32 @@ static double now(void) {
 int main(void) {
 	char c;
 	int done[2];
+	pid_t first;
 	setpgid(0, 0);
 	fail_exec();
-	if (pipe(done) != 0)
+	if (pipe(done) != 0) {
+		say("chain: pipe failed, errno %d\n", errno);
 		return 2;
-	if (fork() == 0) {
+	}
+	first = fork();
+	if (first < 0)
+		say("chain: the first fork failed, errno %d\n", errno);
+	if (first == 0) {
 		double end = now() + 1.5;
+		/* Each process hands the count on to the next. */
+		int failed = 0, last = 0;
 		close(done[0]);
 		while (now() < end) {
-			if (fork() > 0)
+			pid_t p = fork();
+			if (p > 0)
 				_exit(0);
+			if (p < 0) {
+				failed++;
+				last = errno;
+			}
 		}
+		if (failed)
+			say("chain: %d forks failed, the last with errno %d\n", failed, last);
 		run("at-the-end-of-the-chain");
 		_exit(0);
 	}
@@ -608,7 +654,7 @@ int main(void) {
 `)
 	r := runUnderShell(t, bin)
 	if !strings.Contains(r.output, "at-the-end-of-the-chain") {
-		t.Fatalf("the command did not run: %q", r.output)
+		t.Fatalf("the command did not run: %q, outcome %+v, events:%s", r.output, r.outcome, r.dump())
 	}
 	// The chain goes on for longer than it is looked for.
 	said := slices.ContainsFunc(r.events, func(e ExecEvent) bool { return e.Missed == stillUnfollowed })
