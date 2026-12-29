@@ -63,11 +63,11 @@ graded and may have drifted since.
 
 All 320 requirements were re-verified against the current tree and every non-`MATCH`
 verdict independently challenged. Two requirements have since been appended (`PROTO-054`,
-`CONF-069`), for 322 in total: **138 `MATCH`**, 43 `INTENTIONAL`, 66 `PARTIAL`,
+`CONF-069`), for 322 in total: **139 `MATCH`**, 45 `INTENTIONAL`, 63 `PARTIAL`,
 32 `DIVERGENT`, 28 `ABSENT`, 15 `NA`.
 
 **Nothing is graded `medium`, `high` or `breaking`.** Every requirement that named a defect
-has been closed. What remains is `low` (128) or `informational` (41), and the largest
+has been closed. What remains is `low` (125) or `informational` (43), and the largest
 single movement has been from `PARTIAL`/`ABSENT` into `INTENTIONAL` — divergences that are
 now deliberate and have their reasons recorded in the code they describe.
 
@@ -82,7 +82,7 @@ Two structural facts bound everything else:
   prefix, a 2 MiB ceiling (C `logsrv_util.h:36`, Go `MaxMessageSize` in `processor.go`), and
   `IO_EVENT_*` 0–7 including the legacy `TTYOUT_1_8_7 = 6`.
 
-`PARTIAL` at 66 is the largest non-`MATCH` bucket, and that is expected rather than
+`PARTIAL` at 63 is the largest non-`MATCH` bucket, and that is expected rather than
 alarming: most are a supported main path plus an unimplemented option or edge case. Read
 the severity, not the verdict.
 
@@ -128,6 +128,54 @@ and so read the second `%` of a literal `%%` as the start of an escape: with
 the `strftime` pass then read `%a` as the abbreviated weekday and emitted `Thulice`.
 `expandIologTemplate` replaces it with a single left-to-right scan modelled directly on
 C's loop, which cannot re-read what it has written. See `IOLOG-006`.
+
+### `d58e85d86` → `d3470740f` (2026-11-16 → 2026-12-28)
+
+53 upstream commits, of which 10 touch `logsrvd/`, `lib/iolog/`, `lib/eventlog/` or the
+protocol documentation. Each was read and checked against this server. **None needed
+porting.** Every behaviour upstream added in this range was already here, most of it since
+the security fixes of December 2026, and each is pinned by a test:
+
+| Upstream | What C does now | Here | Requirement | Pinned by |
+|---|---|---|---|---|
+| `2ad8a3551` | refuses a negative `rows`, `cols` or `exit_value`, which sudo cannot read back | `validateWinsize`, `validateExit` | `PROTO-028`, `PROTO-040` (text) | `TestOutOfRangeDelaysAndSizesWriteNothing`, `TestInvalidMessagesAreRefusedAlikeAndNeverStored` |
+| `d8e07dd6a` | documents that an alert may arrive before any accept | accepted and logged before a session | `PROTO-041` (text) | `TestPreSessionAlertMessage` |
+| `7a5f9c1d0` | an alert outside a session finishes the exchange, as a reject does | `Handler.finished` | `ARCH-037`, `PROTO-041` (title + text) | `TestLoneRejectOrAlertCompletesTheExchange` |
+| `8f971e171` | refuses an alert in `FINISHED` | `dispatchMessage` | `ARCH-036`, `PROTO-041` (text) | `TestLoneRejectOrAlertCompletesTheExchange` |
+| `7a5f9c1d0` | with `store_first`, finishes and relays the journal of a lone reject or alert instead of losing it | `forwardRecord` | `RELAY-050` (title + text; `INTENTIONAL` → `MATCH`) | `TestRelayForwardsRejectsAndAlerts` |
+| `63745aa5f` | fills the event log of a resumed session from its stored info file, so its exit event names the command | `recallAccept` | `IOLOG-047` (text) | `TestEventsOfAResumedSessionKeepItsIdentity` |
+
+Five more fix faults of the C daemon that have no counterpart here:
+
+| Upstream | C fault | Why there is nothing to port |
+|---|---|---|
+| `7d1eeddb4` | an alert's event log was kept as the connection's, so an Accept after it logged no I/O and a second one crashed the daemon | a pre-session alert builds its record from its own info values and touches no session state; nothing may follow it either (`PROTO-041`) |
+| `0620bf232` | an unreachable relay host, or a shutdown during the relay connect, crashed the daemon on event pointers not yet allocated | no such pointers: an unreachable upstream leaves the journal queued, or with `require_upstream` refuses the session (`TestRelayJournalsRecordBeforeReturningWithUpstreamDown`, `TestRequireUpstreamRejectsWhenUnreachable`) |
+| `8ca2fba5d` | `new_logline()` reported success with nothing written to its buffer | the event line is a Go string: one without fields is empty, not a buffer that was never allocated |
+| `1600300b7` | `iolog_copy()` left its error string unset for a truncated I/O log | a restart here rewrites no stream; one that holds fewer bytes than the timing file records before the resume point is refused by name (`TestRestartOverAShortStreamIsRefused`) |
+| `d6437a020` | a `const` warning with OpenSSL 4 in `hostcheck.c` | C build only |
+
+Two of the C faults were recorded in these documents as things not to reproduce, and the
+text now says they are fixed: the `relay_shutdown()` crash noted under *Shutdown* in
+[`05-relay.md`](05-relay.md), and the loss of rejects and alerts that `RELAY-050` was
+written to describe.
+
+The remaining 43 commits are outside the daemon: the sudoers parser and its LDAP, SSSD and
+LDIF back ends, `cvtsudoers`, `glob`, sudo's own event loop and exec code, `sudo_noexec`,
+the build and CI. Those that touch code with a counterpart in this repository were checked
+too:
+
+- `24f016b49`, `3d19f16a6` (`sudoreplay`): a search expression in parentheses is now
+  evaluated on its own, and a transcript shorter than its timing file is reported as
+  "premature EOF". Both change the reader. What this server writes is unchanged.
+- `c16149f15` (`exec_pty`): sudo now restores the user's terminal on exit even when it
+  is not the foreground process group. `logsh` never made the restore conditional.
+- `de57233fd`, `bf299392a`, `cc856f0fc` (`lib/util/term.c`): `sudo_term_raw()` no longer
+  skips a terminal that already looks raw. `MakeRaw` in `internal/logshell` has no such
+  shortcut.
+- `b61bd4c88`, `eb36e7382` (`sudo_noexec`): its seccomp filter now knows the compat
+  system call ABIs. `logsh` installs no seccomp filter. It learns of an exec from the
+  kernel's exec event, which every ABI raises.
 
 ## Requirement IDs are a contract
 

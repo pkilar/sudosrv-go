@@ -250,14 +250,14 @@
    "status": "PARTIAL",
    "severity": "low",
    "go_source": "internal/connection/handler.go (dispatchMessage, Handle)",
-   "notes": "Every message type gets C's answer in every state it is read in, \"protocol error\" in a session without an I/O log included. Nothing is processed after the ExitMessage, where C still works through what arrived in the same read (an AlertMessage is recorded there, anything else refused). No stock client sends anything after it. The text is that of sudo's current source: sudo 1.9.17 answers \"invalid ClientMessage\" for every refused message instead, and closes a connection finished by a reject without answering what follows."
+   "notes": "Every message type gets C's answer in every state it is read in, \"protocol error\" in a session without an I/O log included. Nothing is processed after the ExitMessage, where C still works through what arrived in the same read (an AlertMessage is recorded there, or since upstream 8f971e171 refused if the session logged no I/O and so is already finished; anything else is refused). No stock client sends anything after it. The text is that of sudo's current source: sudo 1.9.17 answers \"invalid ClientMessage\" for every refused message instead, and closes a connection finished by a reject without answering what follows."
   },
   {
    "id": "ARCH-037",
    "status": "MATCH",
    "severity": "low",
    "go_source": "internal/connection/handler.go (dispatchMessage, Handle)",
-   "notes": "A connection finished by a reject is closed after one second, where C closes at once."
+   "notes": "A connection finished by a reject, or by an alert outside a session, is closed after one second, where C closes at once. Upstream 7a5f9c1d0 made the lone alert finish the exchange in C too."
   },
   {
    "id": "ARCH-038",
@@ -1124,8 +1124,8 @@
    "id": "IOLOG-047",
    "status": "MATCH",
    "severity": "low",
-   "go_source": "internal/storage/session.go:2067",
-   "notes": "A restart leaves log and log.json as they were and records itself in events.jsonl, a file C does not have. The exit then finalizes log.json."
+   "go_source": "internal/storage/session.go (NewRestartSession, OpeningAccept); internal/connection/handler.go (recallAccept)",
+   "notes": "A restart leaves log and log.json as they were and records itself in events.jsonl, a file C does not have. The exit then finalizes log.json. The exit event of a resumed session names the command from the stored accept, and a session whose log.json cannot be read is not resumed, both as in C since upstream 63745aa5f."
   },
   {
    "id": "IOLOG-048",
@@ -1349,7 +1349,7 @@
    "status": "DIVERGENT",
    "severity": "informational",
    "go_source": "internal/protocol/validate.go (validateWinsize)",
-   "notes": "Delay, sign and log_io are checked as in C. Rows or cols above 65535 are also refused; C accepts any non-negative value."
+   "notes": "Delay, sign and log_io are checked as in C, which checks the sign since upstream 2ad8a3551. Rows or cols above 65535 are also refused; C accepts any non-negative value."
   },
   {
    "id": "PROTO-029",
@@ -1433,14 +1433,14 @@
    "status": "MATCH",
    "severity": "none",
    "go_source": "internal/connection/handler.go; internal/protocol/validate.go (validateExit)",
-   "notes": "An ExitMessage outside RUNNING, before any accept included, gets \"state machine error\" and the connection is closed. The text is that of sudo's current source: sudo 1.9.17 answers \"invalid ClientMessage\" for every refused message instead, and closes a connection finished by a reject without answering what follows."
+   "notes": "A negative exit_value is refused, as in C since upstream 2ad8a3551. An ExitMessage outside RUNNING, before any accept included, gets \"state machine error\" and the connection is closed. The text is that of sudo's current source: sudo 1.9.17 answers \"invalid ClientMessage\" for every refused message instead, and closes a connection finished by a reject without answering what follows."
   },
   {
    "id": "PROTO-041",
    "status": "MATCH",
    "severity": "none",
-   "go_source": "internal/protocol/validate.go (validateAlert)",
-   "notes": "An AlertMessage without alert_time or a reason is refused, as is one whose info messages lack the required values."
+   "go_source": "internal/connection/handler.go (dispatchMessage); internal/protocol/validate.go (validateAlert)",
+   "notes": "An AlertMessage without alert_time or a reason is refused, as is one whose info messages lack the required values. An alert outside a session completes the exchange, and whatever follows it gets \"state machine error\", as in C since upstream 7a5f9c1d0 and 8f971e171."
   },
   {
    "id": "PROTO-042",
@@ -1878,10 +1878,10 @@
   },
   {
    "id": "RELAY-050",
-   "status": "INTENTIONAL",
-   "severity": "informational",
+   "status": "MATCH",
+   "severity": "none",
    "go_source": "internal/connection/handler.go (forwardRecord), internal/relay/record.go",
-   "notes": "C's store_first relay journals a reject or pre-session alert and never delivers it. This relay syncs the journal and forwards the record, retiring and parking it like an event-only session. With require_upstream set and the upstream down it refuses the record instead."
+   "notes": "A reject, or an alert outside a session, is journalled, synced and forwarded, then retired or parked like an event-only session. C does the same since upstream 7a5f9c1d0, having lost both before. With require_upstream set and the upstream down this relay refuses the record instead, an option C does not have."
   },
   {
    "id": "RELAY-051",

@@ -572,9 +572,14 @@ respectively (`logsrvd/logsrvd.c:926-940`) and are otherwise handled identically
 - **Severity if divergent:** medium
 
 Same three-stage validation as `IoBuffer` (the `log_io` warning text still reads
-`"unexpected IoBuffer"`). `rows` and `cols` are not range-checked. Critically, this message
-contributes its `delay` to the connection's elapsed time exactly as an `IoBuffer` does — see
-PROTO-030.
+`"unexpected IoBuffer"`). Critically, this message contributes its `delay` to the
+connection's elapsed time exactly as an `IoBuffer` does — see PROTO-030.
+
+A negative `rows` or `cols` is refused as `"invalid ChangeWindowSize"` since upstream
+`2ad8a3551`. Through sudo 1.9.18 neither was checked: `store_winsize_local()` wrote them
+to the timing file with `%d`, and `iolog_parse_timing()` refuses a negative field, so the
+session stopped being replayable at that record and could no longer be resumed. There is
+still no upper bound.
 
 ### PROTO-029 — CommandSuspend requires a valid delay and one of exactly five signal names
 
@@ -768,21 +773,37 @@ if (siglen > 10 || strspn(msg->signal,
         "ABCDEFGHIJKLMNOPQRSTUVWXYZ+-0123456789") != siglen)
 ```
 
-`exit_value`, `dumped_core` and `error` are not validated. The `error` string is currently
-discarded by the local store (`logsrvd/logsrvd_local.c:389`, `/* TODO: store the "error"
-string if present. */`).
+A negative `exit_value` is refused as `"invalid ExitMessage"` since upstream `2ad8a3551`.
+Through sudo 1.9.18 it was written to `log.json`, where `json_store_exit_value()` refuses
+it and with it the whole file. `dumped_core` and `error` are not validated. The `error`
+string is currently discarded by the local store (`logsrvd/logsrvd_local.c:389`,
+`/* TODO: store the "error" string if present. */`).
 
-### PROTO-041 — AlertMessage has no state restriction
+### PROTO-041 — AlertMessage is refused only in `FINISHED`; outside a session it finishes the exchange
 
 - **C source:** `logsrvd/logsrvd.c:698-716`
 - **Severity if divergent:** low
 
-Alone among the handlers, `handle_alert()` performs no state check. It requires
-`alert_time != NULL` and a non-empty `reason`; `info_msgs` is optional
-(`logsrvd/logsrvd_local.c:611-619` builds an event log only when the array is non-empty).
-An alert therefore may arrive before any Accept, between I/O buffers, or in any other state
-the server is still reading in. It generates no reply and does not advance the state
-machine.
+`handle_alert()` requires `alert_time != NULL` and a non-empty `reason`; `info_msgs` is
+optional (`logsrvd/logsrvd_local.c:611-619` builds an event log only when the array is
+non-empty). An alert may arrive before any Accept or between I/O buffers, and generates no
+reply. `sudo_logsrv.proto(5)` says so since upstream `d8e07dd6a`: *"It may be received at
+any time, even before a command is accepted."*
+
+Through sudo 1.9.18 the handler performed no state check and did not advance the state
+machine. Three upstream changes gave it both:
+
+- `8f971e171` — an alert in `FINISHED` is refused with `"state machine error"`. The state is
+  checked before the message itself: nothing may follow a finished exchange.
+- `7a5f9c1d0` — a successful alert received in `INITIAL` moves the connection to
+  `FINISHED`, exactly as a lone reject does (PROTO-019). The EOF that follows is then the
+  expected one (PROTO-049), and nothing else is accepted on the connection: an
+  `AcceptMessage` after a lone alert is a state machine error. An alert received in
+  `RUNNING` leaves the state alone.
+- `7d1eeddb4` — `store_alert_local()` no longer keeps the alert's event log as the
+  connection's. Before `7a5f9c1d0` an Accept could still follow a lone alert; it then
+  found an event log already present and created no I/O log, and a second Accept crashed
+  the daemon.
 
 ### PROTO-042 — An out-of-order message produces `"state machine error"` and closes the connection
 
