@@ -195,7 +195,7 @@ stateDiagram-v2
     [*] --> INITIAL: connection_closure_alloc()
     INITIAL --> RUNNING: AcceptMessage (expect_iobufs sets log_io)
     INITIAL --> RUNNING: RestartMessage (log_io forced true)
-    INITIAL --> FINISHED: RejectMessage
+    INITIAL --> FINISHED: RejectMessage, or AlertMessage outside a session
     RUNNING --> RUNNING: IoBuffer / winsize / suspend / sub-command Accept or Reject
     RUNNING --> EXITED: ExitMessage with log_io
     RUNNING --> FINISHED: ExitMessage without log_io
@@ -217,7 +217,8 @@ and `handle_reject()` reject only `EXITED` and `FINISHED`
 mid-session. `handle_exit()`, `handle_iobuf()`, `handle_winsize()` and `handle_suspend()`
 require exactly `RUNNING` (`logsrvd/logsrvd.c:593-597`, `744-748`, `792-796`, `828-832`).
 `handle_restart()` and `handle_client_hello()` require exactly `INITIAL`
-(`logsrvd/logsrvd.c:665-669`, `873-877`). A state violation sets
+(`logsrvd/logsrvd.c:665-669`, `873-877`). `handle_alert()` had no state check through
+sudo 1.9.18; since upstream `8f971e171` it rejects `FINISHED`. A state violation sets
 `closure->errstr = "state machine error"` and returns false, which the read loop turns
 into a `ServerMessage.error` followed by a close.
 
@@ -866,13 +867,14 @@ The server DOES enforce, before invoking the storage/relay vtable:
 | `IoBuffer` (all five streams) | `RUNNING` only, and `log_io` must be set |
 | `ChangeWindowSize` | `RUNNING` only, and `log_io` must be set |
 | `CommandSuspend` | `RUNNING` only, and `log_io` must be set |
-| `AlertMessage` | any state (no state check) |
+| `AlertMessage` | any except `FINISHED` (since upstream `8f971e171`; no state check through 1.9.18) |
 
 A violation sets errstr `"state machine error"` (or `"protocol error"` for I/O messages
 when `log_io` is false) and results in a `ServerMessage.error` followed by a close.
-`AlertMessage` is the only message with no state precondition at all.
+Through sudo 1.9.18 `AlertMessage` was the only message with no state precondition at
+all. Upstream `8f971e171` gave it one: the state in which nothing more is expected.
 
-### ARCH-037 — State transitions on Accept/Reject/Restart
+### ARCH-037 — State transitions on Accept/Reject/Alert/Restart
 
 - **C source:** `logsrvd/logsrvd.c:538-543`, `577-579`, `681-693`
 - **Severity if divergent:** high
@@ -883,6 +885,12 @@ The server DOES transition `INITIAL` → `RUNNING` on a successful `AcceptMessag
 
 It DOES transition `INITIAL` → `FINISHED` on a successful `RejectMessage`; a reject
 received in `RUNNING` leaves the state alone.
+
+Since upstream `7a5f9c1d0` it does the same on a successful `AlertMessage` received in
+`INITIAL`: an alert outside a session is not followed by anything else. An alert received
+in `RUNNING` leaves the state alone. Through sudo 1.9.18 `handle_alert()` set no state, so
+a lone alert left the connection in `INITIAL`: the client's EOF was logged as unexpected
+(PROTO-049), and with `store_first` the alert's journal was never relayed (RELAY-050).
 
 On `RestartMessage` it DOES force `log_io = true` before calling the handler, and
 transitions to `RUNNING` on success. On handler failure it does *not* close immediately:

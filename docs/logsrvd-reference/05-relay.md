@@ -172,6 +172,12 @@ the same "try the next relay" loop runs, and when the list is exhausted
 (`errno == ENOENT`) the client is sent
 `error = "unable to connect to relay host"`.
 
+(Through sudo 1.9.18 the client was not sent that. `schedule_error_message()` handed the
+relay read and write events to `sudo_ev_del()`, and `start_relay()` allocates those only
+once a connection has been made, so an unreachable relay host killed the daemon with
+`SIGSEGV`; with `store_first`, the journals left in `outgoing/` killed it again at
+startup. Upstream `0620bf232` checks that the events exist.)
+
 The relay list is in configuration order, one entry per *resolved address*, so a
 `relay_host` naming a dual-stack host produces several entries. The man page's "the first
 available relay host will be used" (`docs/sudo_logsrvd.conf.man.in:383-384`) is literally
@@ -473,11 +479,12 @@ until the 10-second `SHUTDOWN_TIMEO` watchdog (`logsrvd/logsrvd.h:47`,
 whichever directory they were in; `CONNECTING` is not the state at that point, so nothing
 is re-queued.
 
-(Implementation note, not a contract: `relay_shutdown()` dereferences
+(Implementation note, not a contract: through sudo 1.9.18 `relay_shutdown()` dereferenced
 `relay_closure->read_ev` unconditionally, and that pointer is `NULL` until
-`start_relay()` runs. A `SIGTERM` delivered while a relay connect or TLS handshake is
-still in flight will therefore crash the C daemon in `sudo_ev_pending()`
-(`lib/util/event.c:856-864`). A reimplementation should obviously not reproduce that.)
+`start_relay()` runs, so a `SIGTERM` delivered while a relay connect or TLS handshake was
+still in flight crashed the C daemon in `sudo_ev_pending()`
+(`lib/util/event.c:856-864`). Upstream `0620bf232` closes such a connection at once
+instead.)
 
 `SIGUSR1` dumps state including the outgoing queue via `logsrvd_queue_dump()`
 (`logsrvd/logsrvd_queue.c:270-283`, called from `logsrvd/logsrvd.c:1984`). `SIGHUP`
@@ -1079,22 +1086,28 @@ state still `RUNNING`. That is neither `FINISHED` (so the file is not unlinked) 
 on every subsequent daemon start, forever. There is no poison-message or dead-letter
 handling.
 
-### RELAY-050 — Reject-only and alert-only sessions are lost in `store_first` mode
+### RELAY-050 — Reject-only and alert-only exchanges are finished and relayed in `store_first` mode
 
 - **C source:** `logsrvd/logsrvd_journal.c:600-615`, `logsrvd/logsrvd_journal.c:638-653`, `logsrvd/logsrvd.c:279-296`, `logsrvd/logsrvd.c:1269-1270`
 - **Severity if divergent:** low
 
-`journal_reject()` and `journal_alert()` create and write the journal but never call
-`journal_finish()`, so the stream is never flushed and never rewound. When the connection
-closes, `connection_close()` still spawns a relay-only closure over the journal fd, but
-the descriptor's offset is 0 while the record is still sitting in the unflushed `stdio`
-buffer — the replay reads zero bytes, logs `unexpected EOF`, and tears the closure down at
-state `INITIAL`. The `fclose()` in `connection_closure_free()` then flushes the record to
-`<relay_dir>/incoming/<uuid>`, where nothing will ever look at it again (RELAY-047). The
-net effect in the C daemon is that a policy *rejection* relayed with `store_first = true`
-is never delivered upstream and leaks a file. This requirement exists so that a
-reimplementation which correctly relays rejects is recognized as an intentional
-improvement rather than a divergence to "fix".
+A reject or alert that arrives outside a session has no `ExitMessage` behind it, so the
+handler that creates its journal MUST also finish it: `journal_reject()` and
+`journal_alert()` call `journal_finish()` themselves when they created the journal
+(upstream `7a5f9c1d0`). `handle_reject()` and, since the same commit, `handle_alert()`
+then move the connection to `FINISHED` (ARCH-037), from where `connection_close()` relays
+the journal like any other (ARCH-042) and it is unlinked once relayed (RELAY-042). A
+reject or alert received inside a session is written to the session's journal, which is
+still left for `journal_exit()` to finish.
+
+Through sudo 1.9.18 neither handler finished the journal. The record sat in the unflushed
+`stdio` buffer while the replay that `connection_close()` started for a reject read the
+descriptor at offset 0, got zero bytes and logged `unexpected EOF`; the `fclose()` in
+`connection_closure_free()` then flushed the record to `<relay_dir>/incoming/<uuid>`,
+where nothing looks again (RELAY-047). A relaying daemon with `store_first = true`
+dropped every denied command and every alert, and leaked a file for each. This
+requirement was first written so that a reimplementation which relays them would be
+recognized as an intentional improvement; it is now what C does too.
 
 ### RELAY-051 — Shutdown does not drain relay connections
 

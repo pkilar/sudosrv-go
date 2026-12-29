@@ -12,16 +12,16 @@
 | [Wire Protocol & Message State Machine](02-protocol.md) | 54 | 32 | 6 | 9 | 5 | 0 | 2 |
 | [Configuration Surface & Defaults](03-configuration.md) | 69 | 18 | 17 | 9 | 8 | 12 | 5 |
 | [Local I/O Log Storage Format](04-local-storage.md) | 51 | 27 | 5 | 11 | 6 | 2 | 0 |
-| [Relay Mode & Store-and-Forward](05-relay.md) | 54 | 24 | 11 | 7 | 6 | 1 | 5 |
+| [Relay Mode & Store-and-Forward](05-relay.md) | 54 | 25 | 10 | 7 | 6 | 1 | 5 |
 | [TLS, Authentication & Security Posture](06-tls-and-security.md) | 41 | 14 | 3 | 14 | 2 | 7 | 1 |
 | [Producer-Side Recording & Timing](07-producer.md) | 8 | 8 | 0 | 0 | 0 | 0 | 0 |
-| **Total** | **322** | **138** | **46** | **63** | **32** | **28** | **15** |
+| **Total** | **322** | **139** | **45** | **63** | **32** | **28** | **15** |
 
-Severity of the 169 requirements that are not `MATCH`/`NA`:
+Severity of the 168 requirements that are not `MATCH`/`NA`:
 
 | breaking | high | medium | low | informational |
 |--:|--:|--:|--:|--:|
-| 0 | 0 | 0 | 125 | 44 |
+| 0 | 0 | 0 | 125 | 43 |
 
 ## Priority findings
 
@@ -73,7 +73,7 @@ Spec: [`01-architecture.md`](01-architecture.md)
 | `ARCH-034` | Periodic commit timer: 10 s, one-shot, re-armed by I/O | INTENTIONAL | informational | `internal/connection/commit_cadence.go` | One timer per I/O session, started by the first record and stopped once everything stored is acknowledged, but it lags C by one interval (see PROTO-033). A client that resumes after an abru… |
 | `ARCH-035` | `ExitMessage` handling: final commit point, or immediate fi… | MATCH | none | `internal/protocol/validate.go (validateExit)` | — |
 | `ARCH-036` | State admissibility per message type | PARTIAL | low | `internal/connection/handler.go (dispatchMessage, Handle)` | Every message type gets C's answer in every state it is read in, "protocol error" in a session without an I/O log included. Nothing is processed after the ExitMessage, where C still works t… |
-| `ARCH-037` | State transitions on Accept/Reject/Restart | MATCH | none | `internal/connection/handler.go (dispatchMessage, Handle)` | — |
+| `ARCH-037` | State transitions on Accept/Reject/Alert/Restart | MATCH | none | `internal/connection/handler.go (dispatchMessage, Handle)` | — |
 | `ARCH-038` | Error reporting shuts down reads and closes after the error… | PARTIAL | low | `internal/connection/handler.go:261-270, internal/connection…` | sudo shows the user 'Internal Server Error' for every server-side failure, so client-side diagnosis requires correlating with the server's own log. |
 | `ARCH-039` | Graceful shutdown on `SIGINT`/`SIGTERM` | INTENTIONAL | informational | `internal/server/server.go (gracefulShutdown); internal/conn…` | A connection with an I/O log gets a final commit_point once the session is closed and then, unlike C, the error "server shutting down" so that the close cannot pass for success. Unlike C th… |
 | `ARCH-040` | Shutdown terminates on last-connection-freed or a 10 s fail… | PARTIAL | low | `internal/server/server.go (gracefulShutdown, waitForGorouti…` | Every connection is woken when the shutdown starts, so an idle client does not hold it up. The failsafe is 30s, three times C's, followed by a bounded drain of the event log; the packaged u… |
@@ -116,7 +116,7 @@ Spec: [`02-protocol.md`](02-protocol.md)
 | `PROTO-025` | `resume_point` must land exactly on a timing-record boundary | MATCH | none | `internal/storage/session.go (computeResumeOffsetsAt, NewRes…` | — |
 | `PROTO-026` | A successful restart seeds the connection's elapsed time fr… | MATCH | none | `internal/storage/session.go (NewRestartSession, computeResu…` | — |
 | `PROTO-027` | IoBuffer is valid only in `RUNNING` with `log_io`, and must… | MATCH | none | `internal/storage/session.go writeIoEntry` | — |
-| `PROTO-028` | ChangeWindowSize is valid only in `RUNNING` with `log_io` a… | DIVERGENT | informational | `internal/protocol/validate.go (validateWinsize)` | Delay, sign and log_io are checked as in C. Rows or cols above 65535 are also refused; C accepts any non-negative value. |
+| `PROTO-028` | ChangeWindowSize is valid only in `RUNNING` with `log_io` a… | DIVERGENT | informational | `internal/protocol/validate.go (validateWinsize)` | Delay, sign and log_io are checked as in C, which checks the sign since upstream 2ad8a3551. Rows or cols above 65535 are also refused; C accepts any non-negative value. |
 | `PROTO-029` | CommandSuspend requires a valid delay and one of exactly fi… | PARTIAL | low | `internal/protocol/validate.go (validateSuspend)` | Delay and signal are checked as in C; the wire error is "Internal Server Error" rather than "invalid CommandSuspend". |
 | `PROTO-030` | Elapsed time accumulates delays from IoBuffer, ChangeWindow… | MATCH | none | `internal/storage/session.go:1207,1255,1277; internal/relay/…` | — |
 | `PROTO-031` | `commit_point` is one global cumulative value per connectio… | MATCH | none | `internal/storage/session.go:60-66,1238-1246; internal/relay…` | — |
@@ -129,7 +129,7 @@ Spec: [`02-protocol.md`](02-protocol.md)
 | `PROTO-038` | `sudo_sendlog` accepts a matching commit point in any state… | MATCH | none | `internal/storage/session.go:944-952; internal/relay/session…` | — |
 | `PROTO-039` | After an ExitMessage the server stops reading from the clie… | MATCH | none | `internal/connection/handler.go (Handle)` | — |
 | `PROTO-040` | ExitMessage is valid only in `RUNNING`; `run_time` is optio… | MATCH | none | `internal/connection/handler.go; internal/protocol/validate.…` | — |
-| `PROTO-041` | AlertMessage has no state restriction | MATCH | none | `internal/protocol/validate.go (validateAlert)` | — |
+| `PROTO-041` | AlertMessage is refused only in `FINISHED`; outside a sessi… | MATCH | none | `internal/connection/handler.go (dispatchMessage); internal/…` | — |
 | `PROTO-042` | An out-of-order message produces `"state machine error"` an… | MATCH | none | `internal/connection/handler.go` | — |
 | `PROTO-043` | Errors are sent at most once, and reads stop the moment one… | MATCH | none | `internal/connection/handler.go (Handle)` | — |
 | `PROTO-044` | `sudo_logsrvd` never sends an `abort` message | MATCH | none | `internal/connection/handler.go (Handle, dispatchMessage)` | — |
@@ -272,7 +272,7 @@ Spec: [`04-local-storage.md`](04-local-storage.md)
 | `IOLOG-044` | A completed log cannot be restarted | MATCH | none | `internal/storage/session.go:1561-1567` | — |
 | `IOLOG-045` | Uncompressed resume seeks; it does not truncate; the resume… | INTENTIONAL | low | `internal/storage/session.go (computeResumeOffsetsAt, openFo…` | Seeks to an exact record boundary as C does, and every iolog_seekto-equivalent failure refuses the restart and leaves the stored files untouched. Deviates from C, which never truncates: bef… |
 | `IOLOG-046` | Compressed logs are resumed by rewriting prefixes through a… | INTENTIONAL | low | `internal/storage/session.go:1569-1572` | A sendlog- or relay-originated RestartMessage against a compressed tree gets 'Internal Server Error' and a dropped connection. Unreachable from the production client. |
-| `IOLOG-047` | Restart does not rewrite `log`/`log.json`, but does finaliz… | MATCH | none | `internal/storage/session.go:2067` | — |
+| `IOLOG-047` | Restart does not rewrite `log`/`log.json`, but does finaliz… | MATCH | none | `internal/storage/session.go (NewRestartSession, OpeningAcce…` | — |
 | `IOLOG-048` | An aborted session leaves its files in place, writable and… | MATCH | none | `internal/storage/session.go:1720-1765; internal/connection/…` | — |
 | `IOLOG-049` | Re-used session directories are truncated per-file, not cle… | INTENTIONAL | low | `internal/storage/session.go` | As C for a template with nothing unique. With %{seq}, %{rand} or an XXXXXX suffix the session's directory is created exclusively, and an existing one is skipped rather than truncated into. |
 | `IOLOG-050` | Sub-commands in a session reuse the parent's `iolog_path` a… | PARTIAL | low | `internal/storage/session.go:1317-1362` | The essential property holds - no second session directory, parent's log_id reused, nothing on disk relocated. An auditor must subtract timestamps by hand to place the sub-command in the re… |
@@ -333,7 +333,7 @@ Spec: [`05-relay.md`](05-relay.md)
 | `RELAY-047` | Startup recovery scans only `outgoing/`, only UUID-named en… | DIVERGENT | low | `internal/relay/session.go:646-709; internal/server/server.g…` | A stray foo.log would be attempted and fail at parse. The substantive difference favours Go: sessions still open when the daemon died are recovered and their cached prefix delivered, wherea… |
 | `RELAY-048` | Startup fails if the outgoing directory cannot be opened | MATCH | none | `internal/relay/session.go:649-671; internal/server/server.g…` | — |
 | `RELAY-049` | An upstream that permanently rejects a journal causes indef… | INTENTIONAL | informational | `internal/relay/session.go (ErrUpstreamRejected, deadLetter)…` | This requirement documents a C behavior rather than a contract: a journal the upstream answers with an error stays in outgoing/ and is retried on every subsequent start, forever, with no po… |
-| `RELAY-050` | Reject-only and alert-only sessions are lost in `store_firs… | INTENTIONAL | informational | `internal/connection/handler.go (forwardRecord), internal/re…` | C's store_first relay journals a reject or pre-session alert and never delivers it. This relay syncs the journal and forwards the record, retiring and parking it like an event-only session.… |
+| `RELAY-050` | Reject-only and alert-only exchanges are finished and relay… | MATCH | none | `internal/connection/handler.go (forwardRecord), internal/re…` | — |
 | `RELAY-051` | Shutdown does not drain relay connections | MATCH | none | `internal/server/server.go:278-340; internal/relay/session.g…` | — |
 | `RELAY-052` | `SIGHUP` does not disturb in-flight relay connections | MATCH | none | `internal/server/server.go:342-384,386-400; internal/connect…` | — |
 | `RELAY-053` | `SIGUSR1` dumps the outgoing queue | ABSENT | low | `internal/server/signals.go (CatchStop); internal/api/server…` | kill -USR1 is silent. The optional management API (off by default) covers part of it: GET /api/v1/sessions gives the state and phase of each session, and GET /api/v1/relay counts the journa… |

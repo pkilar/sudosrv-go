@@ -1079,9 +1079,8 @@ discarded.
 - **C source:** `logsrvd/logsrvd_local.c:518-600,417-433`, `logsrvd/logsrvd.c:681-682`
 - **Severity if divergent:** medium
 
-`store_restart_local` allocates a bare `struct eventlog` with only `iolog_path` populated
-(`logsrvd/logsrvd_local.c:530-536`) and never calls `evlog_new`, `iolog_write_info_file`
-or `eventlog_accept`. The existing `log` and `log.json` are left exactly as the original
+`store_restart_local` never calls `evlog_new`, `iolog_write_info_file` or
+`eventlog_accept`. The existing `log` and `log.json` are left exactly as the original
 connection wrote them, and no accept event is emitted for the resumed connection.
 
 `handle_restart` nevertheless sets `closure->log_io = true`
@@ -1089,10 +1088,16 @@ connection wrote them, and no accept event is emitted for the resumed connection
 `log.json` exit append (IOLOG-026) and the `timing` chmod (IOLOG-027) on the resumed
 session.
 
-One consequence worth noting: because the restart `evlog` has `submituser == NULL`, an
-`eventlog_exit` on a restarted session (only reached when `log_exit = true`, which
-defaults to false at `logsrvd/logsrvd_conf.c:1708`) formats a log line with a NULL
-`submituser` at `lib/eventlog/eventlog.c:1217-1218`.
+Where the connection's `struct eventlog` comes from changed in upstream `63745aa5f`.
+Through sudo 1.9.18 `store_restart_local` allocated a bare one with only `iolog_path`
+populated (`logsrvd/logsrvd_local.c:530-536`), so an `eventlog_exit` on a restarted
+session (only reached when `log_exit = true`, which defaults to false at
+`logsrvd/logsrvd_conf.c:1708`) formatted its line from a NULL `submituser` at
+`lib/eventlog/eventlog.c:1217-1218`: a NULL dereference when logging in `sudo` format to
+syslog. It now reads the session's own info file back with `iolog_parse_loginfo()`,
+after the `uuid` and `timing` checks and before the I/O files are opened, and refuses the
+restart (`"unable to restart log"`) when that file cannot be parsed. The exit event of a
+resumed session therefore names the command that the original accept named.
 
 ### IOLOG-048 — An aborted session leaves its files in place, writable and unfinalized
 
