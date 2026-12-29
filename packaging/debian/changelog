@@ -5,7 +5,6 @@ sudosrv (0.0.0-1) unstable; urgency=medium
     deliberately implausible: a package built by running dpkg-buildpackage
     here directly must not look like a release.
 
-  [ UNRELEASED ]
   * ACTION REQUIRED: logsh.yaml is read strictly. record_users is mandatory
     ("record_users: []" records nobody) and unknown keys are errors, which
     make logsh refuse sessions. Run "logsh -validate" of the new release on
@@ -43,6 +42,14 @@ sudosrv (0.0.0-1) unstable; urgency=medium
     environment are no longer returned by default.
   * The configuration is installed 0640 root:sudosrv, and logrotate creates
     the event log 0640.
+  * logsh ends the session of a certificate issued with the
+    terminate-on-cert-expiry@cerberus extension when it expires, shows the
+    expiry time and reminders on a terminal (session_expiration_reminders,
+    session_expiration_timezone), and renews a session whose certificate
+    also carries permit-session-renewal@cerberus.
+  * The server refuses info values longer than sudo_logsrv.proto(5) allows:
+    255 bytes for user and group names, 1023 for submithost, 4095 for paths
+    and commands.
   * The full list is in docs/upgrade-notes.md of the source tree.
 
   * logsh can strip a Kerberos realm from a certificate key ID before it is
@@ -105,4 +112,4 @@ sudosrv (0.0.0-1) unstable; urgency=medium
     sudo_logsrv.proto protocol, local and relay modes, TLS, store-and-forward
     caching, sudoers-compatible log paths, systemd units.
 
- -- Paul Kilar <pkilar@gmail.com>  Fri, 04 Sep 2026 00:00:00 +0000
+ -- Paul Kilar <pkilar@gmail.com>  Mon, 28 Dec 2026 00:00:00 +0000

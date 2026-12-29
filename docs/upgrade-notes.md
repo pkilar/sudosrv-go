@@ -1,6 +1,6 @@
 # Upgrade notes
 
-## Unreleased
+## 0.5.0
 
 This release tightens the server, the relay and `logsh`. Some configurations
 that used to work are now refused, and some clients, scripts and monitoring
