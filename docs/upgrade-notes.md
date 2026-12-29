@@ -78,6 +78,16 @@ Check these before upgrading each host:
 - **Certificates** name their holder only while valid. `logsh` checks no
   revocation. Listing an account in `record_users` also records other local
   accounts with the same uid.
+- **A certificate can end its session.** A certificate issued with the
+  `terminate-on-cert-expiry@cerberus` extension has its session killed when it
+  expires, and is refused at login once it has expired, also where recording
+  fails open. Terminal sessions show the expiry time at login and reminders
+  before it: `session_expiration_reminders` (default `1h,15m,5m,1m`) and
+  `session_expiration_timezone` (default `UTC`) are new top-level keys of
+  `logsh.yaml`. Where the certificate also carries
+  `permit-session-renewal@cerberus`, `cssh --extend` renews the connected
+  session. Other certificates and plain keys are not affected. See the
+  [forced-command guide](logsh-forcecommand.md#terminate-sessions-when-their-certificate-expires).
 - **Command log.** With `command_log` enabled, a program run through `sudo`,
   `su` or another set-id program is no longer traced: the log says where it let
   go, in `FOLLOW=` and `EXEC=` fields, and when such a program replaces the
@@ -218,6 +228,10 @@ settings.
   server-owned keys, over-long keys or more than 1024 entries). Info entries that
   `sudo_logsrvd` ignores are left out with a warning. Out-of-state messages are
   answered with the error texts of the current `sudo_logsrvd` source.
+- **Field lengths are checked**, as `sudo_logsrv.proto(5)` documents them: 255
+  bytes for a user or group name, 1023 for `submithost`, and 4095 for `command`,
+  `runchroot`, `runcwd`, `source`, `submitcwd` and `ttyname`. A message with a
+  longer value is refused.
 - **Errors end the exchange.** An error reply closes the connection, and so does
   a lone reject or alert. A message that cannot be stored fails the session
   instead of being acknowledged.
@@ -252,6 +266,10 @@ settings.
   `<log_directory>/aa/bb/cc/<session-uuid>`. Reject records are there too, or at
   `aa/bb/<uuid>` under an older session. Update scripts that expire or collect
   by depth.
+- **A `%` in a substituted value stays a `%`.** A value put into `iolog_dir` or
+  `iolog_file` for a `%{...}` escape, such as a user name, was read again as a
+  time code, so a client that called itself `%H` chose the directory its
+  sessions went to. It is now kept as it is.
 - **Symlinks** below `log_directory` that are absolute or lead out of it now
   refuse the session. Use a bind mount to keep part of the tree elsewhere.
 - **A completed `timing` file** has the `iolog_mode` permissions without the write
@@ -282,7 +300,9 @@ settings.
 - **Records change.** `COMMAND=` now includes the arguments, spaces in the
   command path are written `#040`, `;` in other values `#073`, and the JSON
   format adds `runargv`, `runenv`, `submitenv` and the integer lists.
-  Environments can hold secrets. DEL, C1 controls, U+2028 and U+2029 are escaped.
+  Environments can hold secrets. DEL, C1 controls, U+2028 and U+2029 are escaped,
+  and so are control characters in the user name that starts a line of the
+  `sudo` format.
 - **New records.** Sub-command accepts and rejects, in-session alerts, the exit
   of a resumed session, refused commands (`session refused by log server: ...`)
   and sessions that could not be sealed or completed
